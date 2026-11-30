@@ -11,7 +11,7 @@
  * their reciprocal square roots in scalar code on a local buffer, with the
  * generic path's expression; pass 2 scales each row and converts to FP16. Input
  * and output may be the same tensor: a unit reads and writes only its own vectors. */
-static void l2norm_scalar(const Qnn16Tensor *x, const Qnn16Tensor *out, float epsilon, uint32_t part, uint32_t parts);
+static void l2norm_scalar(const Qnn16Tensor *x, const Qnn16Tensor *out, float epsilon, uint32_t part, uint32_t parts) __attribute__((unused));
 
 int qnn16_tile_l2norm(const Qnn16Tensor *x, const Qnn16Tensor *out, float epsilon, uint32_t part, uint32_t parts) {
     if (!whole_pairs(x) || !whole_pairs(out))
@@ -20,14 +20,19 @@ int qnn16_tile_l2norm(const Qnn16Tensor *x, const Qnn16Tensor *out, float epsilo
         x->dims.c != out->dims.c || x->padding.b != out->padding.b || x->padding.h != out->padding.h ||
         x->padding.w != out->padding.w)
         return 0;
-    if (x->dims.c % 32u) { /* partial last channel group, e.g. the skeleton head's c = 24 */
+#ifdef Q16_L2NORM_SCALAR_PARTIAL
+    if (x->dims.c % 32u) { /* partial last channel group, bit-identical to the generic path */
         l2norm_scalar(x, out, epsilon, part, parts);
         return 1;
     }
+#endif
+    /* Partial last channel group (c not a multiple of 32: the skeleton head's c = 24, and the transposed
+     * correlation normalization [1,64,24,24] of the temporal skeleton, 2.9M cycles each on the scalar form):
+     * the same HVX arithmetic, storing only the live channels so padding channels keep their contents. */
     const Map mx = map_of(x), mo = map_of(out);
     const uint32_t bx = x->padding.b, bo = out->padding.b;
     const int32_t p0 = (int32_t)(x->padding.w >> 1);
-    const uint32_t pairs = x->dims.w >> 1, groups = x->dims.c / 32u;
+    const uint32_t pairs = x->dims.w >> 1, groups = (x->dims.c + 31u) / 32u;
     const uint32_t units = x->dims.b * pairs * groups;
     const HVX_Vector one = Q6_V_vsplat_R(0x3c003c00), zero = Q6_V_vzero();
     for (uint32_t u = part; u < units; u += parts) {
@@ -54,8 +59,11 @@ int qnn16_tile_l2norm(const Qnn16Tensor *x, const Qnn16Tensor *out, float epsilo
             const HVX_Vector lo = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(w), f0);
             const HVX_Vector hi = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(w), f1);
             HVX_Vector *dst = vec(&mo, bo + b, fy, pair, g);
-            if (dst)
-                *dst = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+            const HVX_Vector y = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+            if (dst && x->dims.c >= 32u * (g + 1u))
+                *dst = y;
+            else
+                store_live(dst, y, 3u, channel_mask(out, g));
         }
     }
     return 1;

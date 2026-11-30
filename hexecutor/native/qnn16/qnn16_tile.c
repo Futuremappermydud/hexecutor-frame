@@ -20,9 +20,15 @@ static Ep epilogue(const uint8_t *fi, uint32_t tables, uint32_t g) {
     if (tables == 2) {
         const HVX_Vector t2 = *(const HVX_UVector *)(t + 256u);
         e.hi = Q6_Vh_vshuffo_VhVh(t2, t2);
-    } else
+        e.clamp = 1;
+    } else if (tables == 1 && ((*(const uint16_t *)(t + 128u)) & 0x0200u)) {
+        /* 1-table fused ReLU: low half of table 1 words carries the HMX 0x0200 flag. */
+        e.hi = Q6_V_vsplat_R(0x7bff7bff);
+        e.clamp = 1;
+    } else {
         e.hi = Q6_V_vzero();
-    e.clamp = tables == 2;
+        e.clamp = 0;
+    }
     return e;
 }
 static inline HVX_Vector finish(HVX_Vector lo, HVX_Vector hi, const Ep *e) {
@@ -1131,6 +1137,49 @@ int qnn16_tile_swish(const Qnn16Tensor *X, const Qnn16Tensor *Y, uint32_t part, 
                 }
             }
     return 1;
+}
+/* sigmoid(s x) for s = 1 (sigmoid) or 2 (tanh's argument): t = min(|x|, 16 / s), u = s t / 16. */
+static inline __attribute__((always_inline)) HVX_Vector sigmoid_scaled_hf(HVX_Vector x, const SwishK *k, int tanh_form) {
+    const HVX_Vector z = Q6_V_vzero();
+    const HVX_Vector t = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fff7fff)),
+                                            Q6_V_vsplat_R(tanh_form ? 0x48004800 : 0x4c004c00)); /* 8 or 16 */
+    const HVX_VectorPair uw = Q6_Wqf32_vmpy_VhfVhf(t, Q6_V_vsplat_R(tanh_form ? 0x30003000 : 0x2c002c00)); /* 1/8, 1/16 */
+    const HVX_VectorPred n0 = Q6_Q_vcmp_gt_VwVw(z, Q6_Vw_vasl_VwR(x, 16)), n1 = Q6_Q_vcmp_gt_VwVw(z, x);
+    const HVX_Vector one = qf_of_sf(k->one);
+    HVX_Vector lo = swish_core(one, Q6_V_lo_W(uw), n0, k);
+    HVX_Vector hi = swish_core(one, Q6_V_hi_W(uw), n1, k);
+    if (tanh_form) {
+        lo = Q6_Vqf32_vsub_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vqf32(lo, lo), k->one);
+        hi = Q6_Vqf32_vsub_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vqf32(hi, hi), k->one);
+    }
+    return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+}
+static int tile_sigmoid_form(const Qnn16Tensor *X, const Qnn16Tensor *Y, uint32_t part, uint32_t parts, int tanh_form) {
+    if (!same_grid(X, Y) || !whole_pairs(X) || !whole_pairs(Y) || (X->dims.c & 31u))
+        return 0;
+    const SwishK k = swish_k();
+    const Map mx = map_of(X), my = map_of(Y);
+    const uint32_t p0 = Y->padding.w / 2u, np = Y->dims.w / 2u;
+    const int32_t dp = ((int32_t)X->padding.w - (int32_t)Y->padding.w) / 2;
+    uint32_t slot = 0;
+    for (uint32_t g = 0; g < X->dims.c / 32u; g++)
+        for (uint32_t b = 0; b < Y->dims.b; b++)
+            for (uint32_t y = 0; y < Y->dims.h; y++) {
+                PART_ROW(slot);
+                for (uint32_t i = 0; i < np; i++) {
+                    HVX_Vector *o = vec(&my, b + Y->padding.b, y + Y->padding.h, (int32_t)(p0 + i), g);
+                    if (o)
+                        *o = sigmoid_scaled_hf(ld(&mx, b + X->padding.b, y + X->padding.h, (int32_t)(p0 + i) + dp, g), &k,
+                                               tanh_form);
+                }
+            }
+    return 1;
+}
+int qnn16_tile_sigmoid(const Qnn16Tensor *X, const Qnn16Tensor *Y, uint32_t part, uint32_t parts) {
+    return tile_sigmoid_form(X, Y, part, parts, 0);
+}
+int qnn16_tile_tanh(const Qnn16Tensor *X, const Qnn16Tensor *Y, uint32_t part, uint32_t parts) {
+    return tile_sigmoid_form(X, Y, part, parts, 1);
 }
 int qnn16_tile_add_swish(const Qnn16Tensor *X, const Qnn16Tensor *Y, uint32_t part, uint32_t parts) {
     /* out c = SiLU(in c + in (c + 32)), the sum kept in float32 precision. */

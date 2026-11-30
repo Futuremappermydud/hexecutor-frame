@@ -52,6 +52,7 @@ int qnn16_tensor_decimate(Qnn16Tensor *out, const Qnn16Tensor *in, uint32_t sy, 
 int qnn16_tensor_add_swish(Qnn16Tensor *out, const Qnn16Tensor *in);
 int qnn16_tensor_swish(Qnn16Tensor *out, const Qnn16Tensor *in);
 int qnn16_tensor_sigmoid(Qnn16Tensor *out, const Qnn16Tensor *in, uint16_t *scratch);
+int qnn16_tensor_tanh(Qnn16Tensor *out, const Qnn16Tensor *in);
 int qnn16_tensor_minmax(Qnn16Tensor *out, const Qnn16Tensor *in, uint16_t *scratch,
                         float lo, float hi);
 int qnn16_tensor_mul(Qnn16Tensor *out, const Qnn16Tensor *a, const Qnn16Tensor *b,

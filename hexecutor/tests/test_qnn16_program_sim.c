@@ -298,7 +298,7 @@ static uint32_t compare_op(Q16Exec *e, uint32_t i) {
         if (o->kind == Q16_S2D || o->kind == Q16_MINMAX || o->kind == Q16_X2S || o->kind == Q16_TRANSPOSE ||
                     o->kind == Q16_FORMAT || o->kind == Q16_CONCAT || o->kind == Q16_IM2COL ||
                     o->kind == Q16_SHUFFLE || o->kind == Q16_RESHAPE || o->kind == Q16_DECIMATE ||
-                    o->kind == Q16_RESIZE_NEAREST || o->kind == Q16_CAST_F16
+                    o->kind == Q16_RESIZE_NEAREST || o->kind == Q16_CAST_F16 || o->kind == Q16_CONV_U16
                 ? ref[k] != got[k] : (d > m * (1.0f / 256.0f) + (1.0f / 4096.0f) || d != d))
             bad++;
     }
@@ -311,6 +311,106 @@ static uint32_t compare_op(Q16Exec *e, uint32_t i) {
     free(ref);
     free(got);
     return err;
+}
+
+/* ---- Integer kinds (U8 output, or OUTPUT_U8): raw-byte check. ----
+ * Random bytes in every U8 operand's storage (whole blocks), then the portable
+ * path (Q16_EXEC_NO_TILE) and the fast path from the same VTCM and exchange
+ * state. All of VTCM and the exchange area must end byte-identical, except the
+ * staging blocks a CONV_U8 lists at words[p5 .. p5+p6) (ADD/MUL_U8: p6, p7) and the completion tile:
+ * this catches wrong logical values, changed padding lanes and stray writes. */
+static void fuzz_raw_u8(const Q16Program *p, uint8_t *vtcm, uint32_t id) {
+    const Q16Tensor *t = &p->tensors[id];
+    if (id == Q16P_NONE || (t->dtype != Q16_U8 && t->dtype != Q16_U16) || t->direct == 2u)
+        return;
+    if (t->direct) {
+        for (uint32_t i = 0; i < t->bytes; i++)
+            vtcm[t->offset + i] = (uint8_t)rng();
+        return;
+    }
+    for (uint32_t b = 0; b < t->block_count; b++) {
+        const uint32_t off = p->words[t->block_first + b];
+        if (off != Q16P_NONE)
+            for (uint32_t i = 0; i < 2048u; i++)
+                vtcm[off + i] = (uint8_t)rng();
+    }
+}
+static int int_kind(const Q16Program *p, const Q16Op *o) {
+    if (o->kind == Q16_OUTPUT_U8 || o->kind == Q16_ZAP_U8)
+        return 1;
+    /* W8A16 integer kinds with HVX forms (qnn_a16/a16_fast.c); CONV_U16's HMX form is QNN-exact
+     * instead (whole-program check against QNN's outputs). */
+    if (o->kind == Q16_LINCLIP_U16 || o->kind == Q16_ADD_U16 || o->kind == Q16_MUL_EW_U16 ||
+        o->kind == Q16_INPUT_U16 || o->kind == Q16_INPUT_PAD_U16 || o->kind == Q16_OUTPUT_U16 ||
+        (o->kind == Q16_S2D && o->x < p->header->tensors && p->tensors[o->x].dtype == Q16_U16) ||
+        (o->kind == Q16_SLICE && o->x < p->header->tensors && p->tensors[o->x].dtype == Q16_U16) ||
+        (o->kind == Q16_CONCAT && o->out < p->header->tensors && p->tensors[o->out].dtype == Q16_U16))
+        return 1;
+    return o->kind >= Q16_A16_FIRST && o->out != Q16P_NONE && o->out < p->header->tensors &&
+           p->tensors[o->out].dtype == Q16_U8;
+}
+static uint8_t *int_snap_vtcm, *int_snap_exch, *int_ref_vtcm, *int_ref_exch;
+static uint32_t compare_int_op(Q16Exec *e, uint32_t i) {
+    const Q16Program *p = e->program;
+    const Q16Op *o = &p->ops[i];
+    const uint32_t vb = Q16P_VTCM_BYTES, xb = p->header->exchange_bytes;
+    if (!int_snap_vtcm) {
+        int_snap_vtcm = memalign(128, vb);
+        int_ref_vtcm = memalign(128, vb);
+        int_snap_exch = memalign(128, xb + 128u);
+        int_ref_exch = memalign(128, xb + 128u);
+    }
+    if (o->kind == Q16_CONCAT_U8 || o->kind == Q16_CONCAT)
+        for (uint32_t k = 0; k < o->p[2]; k++)
+            fuzz_raw_u8(p, e->vtcm, p->words[o->p[1] + k]);
+    else if (o->kind != Q16_INPUT_U8 && o->kind != Q16_ZAP_U8 && o->kind != Q16_INPUT_U16 &&
+             o->kind != Q16_INPUT_PAD_U16) {
+        fuzz_raw_u8(p, e->vtcm, o->x);
+        if (o->kind == Q16_ADD_U8 || o->kind == Q16_MUL_U8 || o->kind == Q16_ADD_U16 || o->kind == Q16_MUL_EW_U16)
+            fuzz_raw_u8(p, e->vtcm, o->y);
+    }
+    memcpy(int_snap_vtcm, e->vtcm, vb);
+    memcpy(int_snap_exch, e->exchange, xb);
+    e->flags = Q16_EXEC_NO_TILE;
+    uint32_t err = q16_exec_op(e, i);
+    memcpy(int_ref_vtcm, e->vtcm, vb);
+    memcpy(int_ref_exch, e->exchange, xb);
+    memcpy(e->vtcm, int_snap_vtcm, vb);
+    memcpy(e->exchange, int_snap_exch, xb);
+    e->flags = 0;
+    const uint32_t m0 = e->matrix_ops;
+    uint64_t t = pcycles();
+    err |= q16_exec_op(e, i);
+    t = pcycles() - t;
+    /* Staging blocks may hold anything afterwards: copy them from the result. */
+    const uint32_t sw = o->kind == Q16_CONV_U8 ? o->p[5] : o->p[6];
+    const uint32_t sn = o->kind == Q16_CONV_U8 ? o->p[6] : o->kind == Q16_ADD_U8 || o->kind == Q16_MUL_U8 ? o->p[7] : 0u;
+    if (sn)
+        for (uint32_t k = 0; k < sn; k++) {
+            const uint32_t off = p->words[sw + k];
+            if (off < vb)
+                memcpy(int_ref_vtcm + off, e->vtcm + off, 2048u);
+        }
+    memcpy(int_ref_vtcm + Q16P_COMPLETION_OFFSET, e->vtcm + Q16P_COMPLETION_OFFSET, 2048u);
+    uint32_t dv = 0, dx = 0, first = 0xffffffffu;
+    for (uint32_t k = 0; k < vb; k++)
+        if (int_ref_vtcm[k] != e->vtcm[k]) {
+            if (!dv)
+                first = k;
+            dv++;
+        }
+    for (uint32_t k = 0; k < xb; k++)
+        dx += int_ref_exch[k] != e->exchange[k];
+    compared++;
+    if (dv || dx || err)
+        compare_failures++;
+    printf("compare op %u kind %u: %u VTCM bytes differ (first 0x%x), %u exchange bytes differ, err %u, "
+           "fast %llu pcycles, matrix %u\n",
+           (unsigned)i, (unsigned)o->kind, (unsigned)dv, (unsigned)first, (unsigned)dx, (unsigned)err,
+           (unsigned long long)t, (unsigned)(e->matrix_ops - m0));
+    if (dv && first != 0xffffffffu)
+        printf("  at 0x%x: ref %02x got %02x\n", (unsigned)first, int_ref_vtcm[first], e->vtcm[first]);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -427,6 +527,10 @@ int main(int argc, char **argv) {
                 continue;
             if (k == nseen && nseen < 4096u)
                 seen[nseen++] = sig;
+            if (int_kind(&program, o)) {
+                compare_int_op(&e, i);
+                continue;
+            }
             fuzz_inputs(&program, e.vtcm, o);
             const Q16Tensor *xt = &program.tensors[o->x == Q16P_NONE ? o->out : o->x], *yt = &program.tensors[o->out];
             printf("fuzz op %u: x %s [%u %u %u %u] -> out %s [%u %u %u %u]\n", (unsigned)i,
@@ -452,7 +556,7 @@ int main(int argc, char **argv) {
                         k == Q16_FORMAT || k == Q16_CAST_F32 || k == Q16_AVGPOOL || k == Q16_CONCAT || k == Q16_IM2COL ||
                         k == Q16_SHUFFLE || k == Q16_RESHAPE || k == Q16_RESIZE_BILINEAR || k == Q16_RESIZE_NEAREST ||
                         k == Q16_DECIMATE || k == Q16_SOFTMAX || k == Q16_REDUCE_SUM || k == Q16_REDUCE_MEAN || k == Q16_L2NORM || k == Q16_CAST_F16 ||
-                        k == Q16_SLICE_F32 || k == Q16_WELFORD_MERGE))
+                        k == Q16_SLICE_F32 || k == Q16_WELFORD_MERGE || k == Q16_CONV_U16))
             err = compare_op(&e, i);
         else if (stop == 0xffffffffu)
             err = q16_exec_run(&e, i, &ran);
@@ -480,6 +584,16 @@ int main(int argc, char **argv) {
         FILE *f = fopen(path, "wb");
         const Q16Io *io = &program.io[h->inputs + i];
         if (!f || fwrite(exchange + io->offset, 1, io->bytes, f) != io->bytes) {
+            printf("FAIL cannot write %s\n", path);
+            return 1;
+        }
+        fclose(f);
+    }
+    if (stop != 0xffffffffu) { /* --stop N: also save VTCM after the first N operations */
+        char path[512];
+        snprintf(path, sizeof path, "%s/vtcm.bin", argv[3]);
+        FILE *f = fopen(path, "wb");
+        if (!f || fwrite((const void *)base, 1, Q16P_VTCM_BYTES, f) != Q16P_VTCM_BYTES) {
             printf("FAIL cannot write %s\n", path);
             return 1;
         }

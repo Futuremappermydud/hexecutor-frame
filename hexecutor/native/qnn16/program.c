@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
 /* Q16P structural validation, shared by the host preflight and the DSP. */
 #include "program.h"
+#include "../qnn_a16/a16.h"
+#include "../qnn_a8/a8.h"
 #include <stddef.h>
 
 static int span(uint64_t at, uint64_t n, uint64_t size) { return at <= size && n <= size - at; }
@@ -20,6 +22,10 @@ static int u16_extent_ok(Qnn16Shape shape) {
 }
 static uint32_t blocks_of(Qnn16Shape f) {
     return f.b * ((f.h + 7u) / 8u) * ((f.w + 3u) / 4u) * ((f.c + 31u) / 32u);
+}
+/* U8 Crouton blocks hold 8 rows x 8 columns x 32 channels. */
+static uint32_t blocks_of_u8(Qnn16Shape f) {
+    return f.b * ((f.h + 7u) / 8u) * ((f.w + 7u) / 8u) * ((f.c + 31u) / 32u);
 }
 
 uint32_t q16_tensor_elements(const Q16Tensor *t) { return (uint32_t)elements64(t->dims); }
@@ -46,10 +52,13 @@ static uint32_t conv_scratch(const Q16Program *p, const Q16Op *o) {
 }
 
 uint32_t q16_op_scratch(const Q16Program *p, const Q16Op *o) {
+    if (o->kind == Q16_S2D && o->x < p->header->tensors && p->tensors[o->x].dtype == Q16_U16 &&
+        o->out < p->header->tensors) /* raw U16 gather of input and output (exec.c s2d_u16) */
+        return align128(elements64(p->tensors[o->x].dims) * 2u) + align128(elements64(p->tensors[o->out].dims) * 2u);
     switch (o->kind) {
     case Q16_DW1X1: case Q16_DW3X3: case Q16_CONV3X3: case Q16_DW3X3_S2: case Q16_PW1X1: case Q16_PW_SWISH: case Q16_PW_TANH: case Q16_CONV3X3_S2: case Q16_S2D:
         return conv_scratch(p, o);
-    case Q16_MINMAX: case Q16_SIGMOID: case Q16_SWISH: case Q16_RESHAPE: case Q16_SLICE:
+    case Q16_MINMAX: case Q16_SIGMOID: case Q16_TANH: case Q16_SWISH: case Q16_RESHAPE: case Q16_SLICE:
     case Q16_SHUFFLE: case Q16_TRANSPOSE: case Q16_AVGPOOL: case Q16_X2S: case Q16_FORMAT: case Q16_ADD_SWISH:
         return logical(p, o->x) + logical(p, o->out);
     case Q16_REDUCE_SUM: case Q16_REDUCE_MEAN:
@@ -79,6 +88,10 @@ uint32_t q16_op_scratch(const Q16Program *p, const Q16Op *o) {
     case Q16_CONV1X1: /* block pointer tables; 8 bytes per pointer on any host */
         return align128(8u * ((uint64_t)o->p[0] * o->p[1] + (uint64_t)o->p[0] * o->p[2])) + 128u;
     default:
+        if (o->kind >= Q16_A16_FIRST && o->kind < Q16_A16_END)
+            return q16_a16_scratch(p, o);
+        if (o->kind >= Q16_A8_FIRST && o->kind < Q16_KIND_END)
+            return q16_a8_scratch(p, o);
         return 0;
     }
 }
@@ -86,6 +99,15 @@ uint32_t q16_op_scratch(const Q16Program *p, const Q16Op *o) {
 static int tensor_ok(const Q16Program *p, uint32_t id) { return id < p->header->tensors; }
 static int is_f16(const Q16Program *p, uint32_t id) {
     return tensor_ok(p, id) && p->tensors[id].dtype == Q16_F16;
+}
+/* Same-type FP16 operands, or U16 Crouton operands (byte-identical 2-byte block layout). */
+static int f16_or_u16_pair(const Q16Program *p, uint32_t x, uint32_t out) {
+    if (!tensor_ok(p, x) || !tensor_ok(p, out))
+        return 0;
+    const Q16Tensor *a = &p->tensors[x], *b = &p->tensors[out];
+    if (a->dtype == Q16_F16 && b->dtype == Q16_F16)
+        return 1;
+    return a->dtype == Q16_U16 && b->dtype == Q16_U16 && !a->direct && !b->direct;
 }
 static int is_raw(const Q16Program *p, uint32_t id) {
     return tensor_ok(p, id) && p->tensors[id].direct && p->tensors[id].dtype == Q16_RAW;
@@ -278,7 +300,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
     case Q16_AFFINE:
         return is_f16(p, o->x) && (is_f16(p, o->out) || is_f32(p, o->out)) && same(TX.dims, TO.dims);
     case Q16_RESIZE_NEAREST:
-        return is_f16(p, o->x) && is_f16(p, o->out) && TX.dims.b == TO.dims.b && TX.dims.c == TO.dims.c &&
+        return f16_or_u16_pair(p, o->x, o->out) && TX.dims.b == TO.dims.b && TX.dims.c == TO.dims.c &&
                o->p[0] < TX.dims.h && o->p[1] < TX.dims.w &&
                (TO.dims.h - 1u) / 2u < TX.dims.h - o->p[0] &&
                (TO.dims.w - 1u) / 2u < TX.dims.w - o->p[1];
@@ -451,7 +473,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
                weights(p, o->y, o->z, (uint64_t)ng * kg * 9u * 2048u, ng, o->p[0]);
     }
     case Q16_S2D:
-        return is_f16(p, o->x) && is_f16(p, o->out) && TX.dims.c &&
+        return f16_or_u16_pair(p, o->x, o->out) && TX.dims.c &&
                TO.dims.c == 4u * ((TX.dims.c + 31u) / 32u * 32u) && TO.dims.b == TX.dims.b;
     case Q16_DW3X3_S2: {
         if (!is_f16(p, o->x) || !is_f16(p, o->out))
@@ -570,18 +592,22 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
     case Q16_GELU_U16:
         return u16_same_tiles(p, o->x, o->out) && positive_f32_bits(o->p[0]) &&
                positive_f32_bits(o->p[1]) && o->p[2] <= UINT16_MAX && o->p[3] <= UINT16_MAX;
-    case Q16_MINMAX: case Q16_SIGMOID: case Q16_SWISH: case Q16_SOFTMAX:
+    case Q16_MINMAX: case Q16_SIGMOID: case Q16_TANH: case Q16_SWISH: case Q16_SOFTMAX:
         return is_f16(p, o->x) && is_f16(p, o->out) && same(TX.dims, TO.dims);
     case Q16_CAST_F32:
         return is_f16(p, o->x) && is_f32(p, o->out) && same(TX.dims, TO.dims);
     case Q16_CAST_F16:
         return is_f32(p, o->x) && is_f16(p, o->out) && same(TX.dims, TO.dims);
     case Q16_MUL:
-        return is_f16(p, o->x) && is_f16(p, o->y) && is_f16(p, o->out) && same(TX.dims, TO.dims) &&
-               (T[o->y].dims.b == 1 || T[o->y].dims.b == TX.dims.b) &&
-               (T[o->y].dims.h == 1 || T[o->y].dims.h == TX.dims.h) &&
-               (T[o->y].dims.w == 1 || T[o->y].dims.w == TX.dims.w) &&
-               (T[o->y].dims.c == 1 || T[o->y].dims.c == TX.dims.c);
+        return is_f16(p, o->x) && is_f16(p, o->y) && is_f16(p, o->out) &&
+               (TX.dims.b == 1 || TX.dims.b == TO.dims.b) &&
+               (TX.dims.h == 1 || TX.dims.h == TO.dims.h) &&
+               (TX.dims.w == 1 || TX.dims.w == TO.dims.w) &&
+               (TX.dims.c == 1 || TX.dims.c == TO.dims.c) &&
+               (T[o->y].dims.b == 1 || T[o->y].dims.b == TO.dims.b) &&
+               (T[o->y].dims.h == 1 || T[o->y].dims.h == TO.dims.h) &&
+               (T[o->y].dims.w == 1 || T[o->y].dims.w == TO.dims.w) &&
+               (T[o->y].dims.c == 1 || T[o->y].dims.c == TO.dims.c);
     case Q16_REDUCE_SUM: case Q16_REDUCE_MEAN:
         return is_f16(p, o->x) && is_f16(p, o->out) &&
                (TO.dims.b == 1 || TO.dims.b == TX.dims.b) &&
@@ -646,7 +672,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
     }
     case Q16_SLICE: {
         uint32_t axis = o->p[0];
-        if (!is_f16(p, o->x) || !is_f16(p, o->out) || axis > 3)
+        if (!f16_or_u16_pair(p, o->x, o->out) || axis > 3)
             return 0;
         for (uint32_t a = 0; a < 4; a++)
             if (a != axis && dim(TX.dims, a) != dim(TO.dims, a))
@@ -677,6 +703,13 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
     case Q16_X2S:
         return is_f16(p, o->x) && is_f16(p, o->out) && !(TX.dims.c % 4u) && TO.dims.b == TX.dims.b &&
                TO.dims.h == 2u * TX.dims.h && TO.dims.w == 2u * TX.dims.w && TO.dims.c == TX.dims.c / 4u;
+    case Q16_FILL:
+        if (!o->p[1] || !span(o->p[0], o->p[1], h->words) || o->p[2] > 0xffffu)
+            return 0;
+        for (uint32_t i = 0; i < o->p[1]; i++)
+            if (!vtcm_block(p->words[o->p[0] + i]))
+                return 0;
+        return 1;
     case Q16_ZAP:
         if (!span(o->p[0], o->p[1], h->words) || o->p[2] > 8 || o->p[3] > 4)
             return 0;
@@ -685,6 +718,10 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
                 return 0;
         return 1;
     default:
+        if (o->kind >= Q16_A16_FIRST && o->kind < Q16_A16_END)
+            return q16_a16_op_ok(p, o);
+        if (o->kind >= Q16_A8_FIRST && o->kind < Q16_KIND_END)
+            return q16_a8_op_ok(p, o);
         return 0;
     }
 #undef TX
@@ -731,15 +768,15 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
     }
     for (uint32_t i = 0; i < h->tensors; i++) {
         const Q16Tensor *t = &p->tensors[i];
-        if (t->dtype > Q16_U16 || t->reserved[0] || t->reserved[1] ||
-            (t->dtype == Q16_U16 && !u16_extent_ok(t->full)))
+        if (t->dtype > Q16_U8 || t->reserved[0] || t->reserved[1] ||
+            ((t->dtype == Q16_U16 || t->dtype == Q16_U8) && !u16_extent_ok(t->full)))
             return Q16_RANGE;
         for (uint32_t a = 0; a < 4; a++)
             if (dim(t->dims, a) > dim(t->full, a) ||
                 (uint64_t)dim(t->padding, a) + dim(t->dims, a) > dim(t->full, a))
                 return Q16_SHAPE;
         if (t->direct) {
-            uint32_t esize = t->dtype == Q16_RAW ? 1u : t->dtype == Q16_F32 ? 4u : 2u;
+            uint32_t esize = t->dtype == Q16_RAW || t->dtype == Q16_U8 ? 1u : t->dtype == Q16_F32 ? 4u : 2u;
             if (t->block_first || t->block_count || !t->bytes ||
                 (t->dtype == Q16_U16 && (t->offset & 1u)) ||
                 (t->direct != 1u && (t->direct != 2u || h->version < Q16P_ARENA_VERSION)) ||
@@ -747,8 +784,9 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
                 (t->dtype != Q16_RAW && t->bytes < elements64(t->full) * esize))
                 return Q16_RANGE;
         } else {
-            if ((t->dtype != Q16_F16 && t->dtype != Q16_U16) || t->offset || t->bytes ||
-                t->block_count != blocks_of(t->full) || !span(t->block_first, t->block_count, h->words))
+            if ((t->dtype != Q16_F16 && t->dtype != Q16_U16 && t->dtype != Q16_U8) || t->offset || t->bytes ||
+                t->block_count != (t->dtype == Q16_U8 ? blocks_of_u8(t->full) : blocks_of(t->full)) ||
+                !span(t->block_first, t->block_count, h->words))
                 return Q16_RANGE;
             for (uint32_t k = 0; k < t->block_count; k++) {
                 uint32_t off = p->words[t->block_first + k];

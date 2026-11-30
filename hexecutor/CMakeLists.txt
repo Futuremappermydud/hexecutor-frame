@@ -19,6 +19,8 @@ add_library(hexecutor_host
     native/tensor/graph.c
     native/tensor/session.c
     native/qnn16/program.c
+    native/qnn_a16/a16_program.c
+    native/qnn_a8/a8_program.c
     native/program/nprg2_runtime.c)
 target_include_directories(hexecutor_host PUBLIC include)
 target_include_directories(hexecutor_host PRIVATE native/program native)

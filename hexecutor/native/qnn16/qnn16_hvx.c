@@ -138,6 +138,15 @@ int qnn16_tensor_sigmoid(Qnn16Tensor *out,const Qnn16Tensor *in,uint16_t *scratc
  }
  return 0;
 }
+int qnn16_tensor_tanh(Qnn16Tensor *out,const Qnn16Tensor *in){
+ if(!out||!in||!same_shape(out->dims,in->dims)||!valid_tensor(out)||!valid_tensor(in))return -1;
+ Cur ko,ki;
+ for(uint32_t b=0;b<in->dims.b;b++)for(uint32_t y=0;y<in->dims.h;y++)for(uint32_t x=0;x<in->dims.w;x++){
+  cur_pixel(&ko,out,b,y,x);cur_pixel(&ki,in,b,y,x);
+  for(uint32_t c=0;c<in->dims.c;c++){float v=hf(load_h(cur_at(&ki,c)));store_h(cur_at(&ko,c),fh(tanhf(v)));}
+ }
+ return 0;
+}
 int qnn16_tensor_softmax(Qnn16Tensor *out,const Qnn16Tensor *in){
  if(!out||!in||!same_shape(out->dims,in->dims)||!valid_tensor(out)||!valid_tensor(in))return -1;
  for(uint32_t b=0;b<in->dims.b;b++)for(uint32_t y=0;y<in->dims.h;y++)for(uint32_t x=0;x<in->dims.w;x++){
@@ -207,18 +216,21 @@ int qnn16_tensor_minmax(Qnn16Tensor *out,const Qnn16Tensor *in,uint16_t *scratch
  return 0;
 }
 int qnn16_tensor_mul(Qnn16Tensor *out,const Qnn16Tensor *a,const Qnn16Tensor *b,uint16_t *sa,uint16_t *sb){
- (void)sa;(void)sb;if(!out||!a||!b||!same_shape(out->dims,a->dims)||
-  !(b->dims.b==1||b->dims.b==a->dims.b)||!(b->dims.h==1||b->dims.h==a->dims.h)||
-  !(b->dims.w==1||b->dims.w==a->dims.w)||!(b->dims.c==1||b->dims.c==a->dims.c)||
+ (void)sa;(void)sb;if(!out||!a||!b||
+  !(a->dims.b==1||a->dims.b==out->dims.b)||!(a->dims.h==1||a->dims.h==out->dims.h)||
+  !(a->dims.w==1||a->dims.w==out->dims.w)||!(a->dims.c==1||a->dims.c==out->dims.c)||
+  !(b->dims.b==1||b->dims.b==out->dims.b)||!(b->dims.h==1||b->dims.h==out->dims.h)||
+  !(b->dims.w==1||b->dims.w==out->dims.w)||!(b->dims.c==1||b->dims.c==out->dims.c)||
   !valid_tensor(out)||!valid_tensor(a)||!valid_tensor(b))return -1;
  const int scalar=scalar_shape(b->dims);
  const float bs=scalar?hf(load_h(tensor_ptr((Qnn16Tensor*)b,0,0,0,0))):0.f;
  Cur ko,ka,kb;
- for(uint32_t n=0;n<a->dims.b;n++)for(uint32_t y=0;y<a->dims.h;y++)for(uint32_t x=0;x<a->dims.w;x++){
-  cur_pixel(&ko,out,n,y,x);cur_pixel(&ka,a,n,y,x);
+ for(uint32_t n=0;n<out->dims.b;n++)for(uint32_t y=0;y<out->dims.h;y++)for(uint32_t x=0;x<out->dims.w;x++){
+  cur_pixel(&ko,out,n,y,x);
+  cur_pixel(&ka,a,a->dims.b==1?0:n,a->dims.h==1?0:y,a->dims.w==1?0:x);
   if(!scalar)cur_pixel(&kb,b,b->dims.b==1?0:n,b->dims.h==1?0:y,b->dims.w==1?0:x);
-  for(uint32_t c=0;c<a->dims.c;c++){
-   float av=hf(load_h(cur_at(&ka,c))),bv=scalar?bs:hf(load_h(cur_at(&kb,b->dims.c==1?0:c)));
+  for(uint32_t c=0;c<out->dims.c;c++){
+   float av=hf(load_h(cur_at(&ka,a->dims.c==1?0:c))),bv=scalar?bs:hf(load_h(cur_at(&kb,b->dims.c==1?0:c)));
    store_h(cur_at(&ko,c),fh(av*bv));
   }
  }

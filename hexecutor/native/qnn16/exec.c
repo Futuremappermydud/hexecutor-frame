@@ -6,6 +6,9 @@
  * scratch, run the scalar handler and scatter the result back to QNN's
  * placement, so every tensor keeps the address QNN gave it. */
 #include "program.h"
+#include "../qnn_a16/a16.h"
+#include "../qnn_a8/a8.h"
+#include "qnn16_ext.h"
 #include "qnn16_f32.h"
 #ifdef __HVX__
 #include <hexagon_types.h>
@@ -111,19 +114,17 @@ static void pw_xsb_task(void *ctx, uint32_t part, uint32_t parts) {
     uint32_t kb = t[o->x].dims.c / 32u, nb = t[o->out].dims.c / 32u;
     float scale;
     memcpy(&scale, &o->p[0], sizeof(scale));
-    /* Fi lane scales are constant across the 19 token tiles. Decode them once
-     * per output block, not once for every tile assigned to this worker. */
-    for (uint32_t n = 0; n < nb; ++n) {
-        const int32_t *fi = epilogue + n * 128u;
-        float scales[32];
-        for (uint32_t j = 0; j < 32u; ++j) {
-            uint32_t lane = (j & 1u) * 64u + (j & ~1u);
-            const int exponent = ((uint32_t)fi[lane] >> 10) & 31u;
-            const uint32_t mantissa = 1024u + ((uint32_t)fi[lane + 1u] & 1023u);
-            scales[j] = o->p[2] ? ldexpf((float)mantissa, exponent - 26) : scale;
-        }
-        for (uint32_t m = part; m < 19u; m += parts) {
+    for (uint32_t m = part; m < 19u; m += parts)
+        for (uint32_t n = 0; n < nb; ++n) {
             uint16_t *out = (uint16_t *)(e->vtcm + c[m * nb + n]);
+            const int32_t *fi = epilogue + n * 128u;
+            float scales[32];
+            for (uint32_t j = 0; j < 32u; ++j) {
+                uint32_t lane = (j & 1u) * 64u + (j & ~1u);
+                const int exponent = ((uint32_t)fi[lane] >> 10) & 31u;
+                const uint32_t mantissa = 1024u + ((uint32_t)fi[lane + 1u] & 1023u);
+                scales[j] = o->p[2] ? ldexpf((float)mantissa, exponent - 26) : scale;
+            }
             for (uint32_t pair = 0; pair < 16u; ++pair) {
 #ifdef __HVX__
                 U16DotLanes sums[4];
@@ -167,7 +168,6 @@ static void pw_xsb_task(void *ctx, uint32_t part, uint32_t parts) {
 #endif
             }
         }
-    }
 }
 
 static void pw_xpb_task(void *ctx, uint32_t part, uint32_t parts) {
@@ -427,6 +427,8 @@ static void small_task(void *ctx, uint32_t part, uint32_t parts) {
     case Q16_X2S: ok = qnn16_tile_x2s(&j->x, &j->y, part, parts); break;
     case Q16_AVGPOOL: ok = part ? 1 : qnn16_tile_avgpool(&j->x, &j->y, o->p[0], o->p[1]); break;
     case Q16_SWISH: ok = qnn16_tile_swish(&j->x, &j->y, part, parts); break;
+    case Q16_SIGMOID: ok = qnn16_tile_sigmoid(&j->x, &j->y, part, parts); break;
+    case Q16_TANH: ok = qnn16_tile_tanh(&j->x, &j->y, part, parts); break;
     case Q16_ADD_SWISH: ok = qnn16_tile_add_swish(&j->x, &j->y, part, parts); break;
     case Q16_INSTANCE_NORM:
         ok = qnn16_tile_instance_norm(&j->x, &j->y, j->moments, j->scale, j->bias, part, parts);
@@ -648,6 +650,29 @@ static uint32_t tile_run(Q16Exec *e, uint32_t first, uint32_t *ran) {
     return Q16_OK;
 }
 #endif
+/* Q16_FILL: whole 2 KiB VTCM blocks set to a 16-bit pattern, blocks split over the parts. */
+typedef struct {
+    uint8_t *vtcm;
+    const uint32_t *offsets;
+    uint32_t count, pattern;
+} FillJob;
+static void fill_task(void *ctx, uint32_t part, uint32_t parts) {
+    const FillJob *j = (const FillJob *)ctx;
+#ifdef __HVX__
+    const HVX_Vector v = Q6_Vh_vsplat_R((int)(j->pattern & 0xffffu));
+    for (uint32_t i = part; i < j->count; i += parts) {
+        HVX_Vector *block = (HVX_Vector *)(j->vtcm + j->offsets[i]);
+        for (uint32_t k = 0; k < 16u; k++)
+            block[k] = v;
+    }
+#else
+    for (uint32_t i = part; i < j->count; i += parts) {
+        uint16_t *block = (uint16_t *)(j->vtcm + j->offsets[i]);
+        for (uint32_t k = 0; k < 1024u; k++)
+            block[k] = (uint16_t)j->pattern;
+    }
+#endif
+}
 #ifdef __HVX__
 static void stage_task(void *ctx, uint32_t part, uint32_t parts) {
     if (!qnn16_tile_stage3x3_fast((const Qnn16StageJob *)ctx, part, parts))
@@ -673,43 +698,90 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     uint32_t chunk = count / K;
     if (chunk > tiles)
         chunk = tiles;
+    const uint32_t vh = y.dims.h & 7u, vw = y.dims.w & 3u, th = (y.dims.h + 7u) / 8u;
+    /* Partial tiles (vh || vw) normally get their HMX output in spare staging blocks (VTCM); an HVX pass then
+     * copies only the in-tensor lanes into the real blocks, so lanes outside the tensor are never touched. Scalar
+     * VTCM copies are slow on silicon (a scalar stash took the 256-channel FP16 convs from ~40k to ~500k cycles).
+     * A pool too small for one partial tile plus its temporaries keeps the scalar stash in the scratch arena. */
+    const int vtcm_tmp = (vh || vw) && count >= K + n;
+    const uint32_t pool = vtcm_tmp ? (count < chunk * (K + n) ? count : chunk * (K + n)) : chunk * K;
     const uint8_t **a = (const uint8_t **)cursor;
     uint8_t **scratch = (uint8_t **)(cursor + 8u * chunk * K);
-    uint8_t **c = (uint8_t **)(cursor + 16u * chunk * K);
-    /* Partial tiles: their output blocks are saved here and the lanes outside the tensor put back. */
-    const uint32_t vh = y.dims.h & 7u, vw = y.dims.w & 3u;
-    uint8_t *stash = cursor + 16u * chunk * K + 8u * chunk * n;
-    if ((vh || vw) && 16u * chunk * K + 8u * chunk * n + (uint64_t)chunk * n * 2048u > q16_op_scratch(p, o))
+    uint8_t **c = (uint8_t **)(cursor + 8u * chunk * K + 8u * pool);
+    const uint64_t arrays = 8ull * chunk * K + 8ull * pool + 8ull * chunk * n;
+    /* Scalar stash: partial output blocks are saved here and the lanes outside the tensor put back. */
+    uint8_t *stash = (uint8_t *)(((uintptr_t)(cursor + arrays) + 127u) & ~(uintptr_t)127u);
+    const uint64_t op_scratch = q16_op_scratch(p, o);
+    if (arrays > op_scratch ||
+        ((vh || vw) && !vtcm_tmp && (uint64_t)(stash - cursor) + (uint64_t)chunk * n * 2048u > op_scratch))
         return 0;
-    for (uint32_t i = 0; i < chunk * K; i++)
+    for (uint32_t i = 0; i < pool; i++)
         scratch[i] = e->vtcm + p->words[o->p[3] + i];
     Qnn16StageJob job = {&x, &y, a, scratch, 0, 0, kg, stride2};
-    for (uint32_t first = 0; first < tiles; first += chunk) {
-        const uint32_t m = tiles - first < chunk ? tiles - first : chunk;
+    for (uint32_t first = 0; first < tiles;) {
+        uint32_t m = tiles - first < chunk ? tiles - first : chunk;
+        if (vtcm_tmp) {
+            uint32_t used = 0, k = 0;
+            for (; k < m; k++) {
+                const uint32_t t = first + k, ty = (t / tw) % th, tx = t % tw;
+                const uint32_t need = K + ((ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w) ? 0u : n);
+                if (used + need > count)
+                    break;
+                used += need;
+            }
+            m = k;
+        }
         job.first = first;
         job.tiles = m;
         if (e->parallel)
             e->parallel(stage_task, &job);
         else
             stage_task(&job, 0, 1);
-        for (uint32_t i = 0; i < m * n; i++)
+        uint32_t spare = m * K;
+        for (uint32_t i = 0; i < m * n; i++) {
             c[i] = e->vtcm + y.block_offsets[(first + i / n) * n + i % n];
-        if (vh || vw)
-            for (uint32_t i = 0; i < m * n; i++)
+            const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
+            if (vtcm_tmp && !(ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w))
+                c[i] = scratch[spare++];
+            else if ((vh || vw) && !vtcm_tmp && !(ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w))
+                /* The stash is in the scratch arena (L1 write-back DDR on the engine): scalar only. */
                 memcpy(stash + i * 2048u, c[i], 2048u);
+        }
         Qnn16Conv1x1 leaf = {a, (const uint8_t *)at(e, o->y), (const uint8_t *)at(e, o->z), (uint8_t *const *)c,
                              m, K, n, tables, acc[tables - 1u]};
         e->conv1x1(&leaf);
         if (e->finish)
             e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
-        if (vh || vw)
+        if (vtcm_tmp) {
+            /* Row r is 256 bytes = two vectors; vector v holds columns 2v (low halfword of each channel word)
+             * and 2v + 1 (high halfword). */
+            const HVX_VectorPred even = Q6_Q_vand_VR(Q6_V_vsplat_R(-1), 0x0000ffffu);
             for (uint32_t i = 0; i < m * n; i++) {
-                const uint32_t t = first + i / n, ty = (t / tw) % ((y.dims.h + 7u) / 8u), tx = t % tw;
+                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
                 const uint32_t rows = ty * 8u + 8u <= y.dims.h ? 8u : y.dims.h - ty * 8u;
                 const uint32_t cols = tx * 4u + 4u <= y.dims.w ? 4u : y.dims.w - tx * 4u;
                 if (rows == 8u && cols == 4u)
                     continue;
-                /* Block layout: row r is 256 bytes; columns (2k, 2k + 1) share 128 bytes, 4 per channel. */
+                HVX_Vector *dst = (HVX_Vector *)(e->vtcm + y.block_offsets[(first + i / n) * n + i % n]);
+                const HVX_Vector *src = (const HVX_Vector *)c[i];
+                for (uint32_t r = 0; r < rows; r++)
+                    for (uint32_t v = 0; v < 2u; v++) {
+                        const uint32_t lo = 2u * v;
+                        if (cols >= lo + 2u)
+                            dst[2u * r + v] = src[2u * r + v];
+                        else if (cols == lo + 1u)
+                            dst[2u * r + v] = Q6_V_vmux_QVV(even, src[2u * r + v], dst[2u * r + v]);
+                    }
+            }
+        } else if (vh || vw) {
+            for (uint32_t i = 0; i < m * n; i++) {
+                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
+                const uint32_t rows = ty * 8u + 8u <= y.dims.h ? 8u : y.dims.h - ty * 8u;
+                const uint32_t cols = tx * 4u + 4u <= y.dims.w ? 4u : y.dims.w - tx * 4u;
+                if (rows == 8u && cols == 4u)
+                    continue;
+                /* Block layout: row r is 256 bytes; columns (2k, 2k + 1) share 128 bytes, 4 per channel.
+                 * Scalar copies: HVX loads would bypass L1 and could read the stash stale. */
                 for (uint32_t r = 0; r < 8u; r++) {
                     uint8_t *dst = c[i] + r * 256u;
                     const uint8_t *src = stash + i * 2048u + r * 256u;
@@ -729,6 +801,8 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
                     }
                 }
             }
+        }
+        first += m;
     }
     e->matrix_ops++;
     return 1;
@@ -803,10 +877,45 @@ static int hmx_pw(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     return 1;
 }
 #endif
+/* U16 space-to-depth as raw 16-bit moves (the float path would canonicalize
+ * codes that look like FP16 NaNs). Geometry of qnn16_s2d_f32, except that a tap
+ * outside the logical input but inside its padded storage reads that storage,
+ * as QAIRT does (the padding holds the producer's border). Taps outside the
+ * full extent are 0; the builder only emits this for zero-point-0 inputs. */
+static uint32_t s2d_u16(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
+    const Q16Tensor *T = e->program->tensors;
+    const Q16Tensor *xt = &T[o->x];
+    const Qnn16Shape xs = xt->dims, ys = T[o->out].dims;
+    uint16_t *y = take(&cursor, &T[o->out]);
+    (void)take(&cursor, xt);
+    for (uint32_t b = 0; b < ys.b; b++)
+        for (uint32_t oy = 0; oy < ys.h; oy++)
+            for (uint32_t ox = 0; ox < ys.w; ox++) {
+                uint16_t *out = y + (((uint64_t)b * ys.h + oy) * ys.w + ox) * ys.c;
+                for (uint32_t j = 0; j < ys.c; j++)
+                    out[j] = 0;
+                for (uint32_t q = 0; q < 4; q++) {
+                    int64_t iy = (int64_t)2 * oy + (q >> 1), ix = (int64_t)2 * ox - (q & 1u);
+                    int64_t fy = iy + xt->padding.h, fx = ix + xt->padding.w;
+                    if (fy < 0 || fy >= xt->full.h || fx < 0 || fx >= xt->full.w)
+                        continue;
+                    for (uint32_t ch = 0; ch < xs.c; ch++) {
+                        uint32_t at_c = ((ch / 32u) * 4u + q) * 32u + ch % 32u;
+                        /* Unsigned wrap: q16x_ptr adds the padding back. */
+                        if (at_c < ys.c)
+                            out[at_c] = (uint16_t)q16x_get_u16(e, o->x, b, (uint32_t)iy, (uint32_t)ix, ch);
+                    }
+                }
+            }
+    return scatter(e, o->out, y) ? Q16_OPERATOR : Q16_OK;
+}
+
 /* Gather to float32, prepare weights, compute and scatter, each stage split
  * by rows over the workers. Mirrors conv_scratch in program.c. */
 static uint32_t conv_op(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     const Q16Tensor *T = e->program->tensors;
+    if (o->kind == Q16_S2D && T[o->x].dtype == Q16_U16)
+        return s2d_u16(e, o, cursor);
 #ifdef __HVX__
     if (!(e->flags & Q16_EXEC_NO_TILE) && (o->kind == Q16_CONV3X3 || o->kind == Q16_CONV3X3_S2) &&
         hmx_conv3(e, o, cursor))
@@ -1038,6 +1147,22 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
     const Q16Tensor *T = p->tensors;
     uint8_t *cursor = e->scratch + (p->header->version >= Q16P_ARENA_VERSION ? p->header->reserved[0] : 0u);
     int bad = 0;
+    /* W8A16 HVX forms (qnn_a16/a16_fast.c): U16 S2D/CONCAT/SLICE, LINCLIP, ADD, INPUT, OUTPUT and the
+     * a16 kinds. The kind test keeps the call off every other op (FP16 programs measured slower with
+     * an unconditional call). */
+    {
+        const uint32_t k = o->kind;
+        const int a16 = (k >= Q16_A16_FIRST && k < Q16_A16_END) || k == Q16_LINCLIP_U16 || k == Q16_ADD_U16 ||
+                        k == Q16_INPUT_U16 || k == Q16_OUTPUT_U16 ||
+                        ((k == Q16_S2D || k == Q16_SLICE) && T[o->x].dtype == Q16_U16) ||
+                        (k == Q16_CONCAT && T[o->out].dtype == Q16_U16);
+#ifndef A16_NO_HOOK /* timing experiments only */
+        if (a16 && !(e->flags & Q16_EXEC_NO_TILE) && q16_a16_fast(e, o))
+            return Q16_OK;
+#else
+        (void)a16;
+#endif
+    }
     switch (o->kind) {
     case Q16_COPY:
         if (e->parallel && o->p[1] >= Q16_PARALLEL_COPY_BYTES) {
@@ -1203,9 +1328,13 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         bad |= qnn16_tensor_minmax(&out, &in, 0, lo, hi);
         break;
     }
-    case Q16_SIGMOID: {
+    case Q16_SIGMOID: case Q16_TANH: {
         Qnn16Tensor out = view(e, o->out), in = view(e, o->x);
-        bad |= qnn16_tensor_sigmoid(&out, &in, 0);
+#ifdef __HVX__
+        if (!(e->flags & Q16_EXEC_NO_TILE) && small_op(e, o))
+            break;
+#endif
+        bad |= o->kind == Q16_TANH ? qnn16_tensor_tanh(&out, &in) : qnn16_tensor_sigmoid(&out, &in, 0);
         break;
     }
     case Q16_REDUCE_SUM: case Q16_REDUCE_MEAN: {
@@ -1321,6 +1450,21 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         break;
     }
     case Q16_MOVE:
+#ifdef __HVX__
+        if (!(e->flags & Q16_EXEC_NO_TILE) && T[o->x].direct == 1u && T[o->out].direct == 1u) {
+            uint8_t *dst = (uint8_t *)at(e, o->out);
+            const uint8_t *src = (const uint8_t *)at(e, o->x);
+            uint32_t n = T[o->x].bytes;
+            if (!(n & 127u) && !((uintptr_t)dst & 127u) && !((uintptr_t)src & 127u) &&
+                (dst + n <= src || src + n <= dst)) {
+                HVX_Vector *d = (HVX_Vector *)dst;
+                const HVX_Vector *s = (const HVX_Vector *)src;
+                for (uint32_t k = 0; k < n / 128u; k++)
+                    d[k] = s[k];
+                break;
+            }
+        }
+#endif
         memmove(at(e, o->out), at(e, o->x), T[o->x].bytes);
         break;
     case Q16_WELFORD_MERGE: {
@@ -1725,6 +1869,42 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
     }
     case Q16_SLICE: case Q16_SHUFFLE: case Q16_TRANSPOSE: case Q16_AVGPOOL: case Q16_X2S: {
 #ifdef __HVX__
+        if (!(e->flags & Q16_EXEC_NO_TILE) && o->kind == Q16_SLICE && o->p[0] == 3u &&
+            !T[o->x].direct && !T[o->out].direct && T[o->x].dims.c <= 32u && T[o->out].dims.c <= 32u &&
+            T[o->x].block_count == T[o->out].block_count &&
+            !T[o->x].padding.b && !T[o->x].padding.h && !T[o->x].padding.w && !T[o->x].padding.c &&
+            !T[o->out].padding.b && !T[o->out].padding.h && !T[o->out].padding.w && !T[o->out].padding.c &&
+            T[o->x].dims.b == T[o->out].dims.b && T[o->x].dims.h == T[o->out].dims.h &&
+            T[o->x].dims.w == T[o->out].dims.w &&
+            /* Whole-vector stores: the blocks must not hold another tensor's lanes (in-place concat views). */
+            T[o->x].full.b == T[o->x].dims.b && T[o->x].full.h == T[o->x].dims.h &&
+            T[o->x].full.w == T[o->x].dims.w && T[o->x].full.c == T[o->x].dims.c &&
+            T[o->out].full.b == T[o->out].dims.b && T[o->out].full.h == T[o->out].dims.h &&
+            T[o->out].full.w == T[o->out].dims.w && T[o->out].full.c == T[o->out].dims.c) {
+            const uint32_t shift = 4u * o->p[1];
+            const HVX_Vector zero = Q6_V_vzero();
+            const uint32_t *sb = p->words + T[o->x].block_first;
+            const uint32_t *db = p->words + T[o->out].block_first;
+            for (uint32_t b = 0; b < T[o->out].block_count; b++) {
+                if (sb[b] == Q16P_NONE || db[b] == Q16P_NONE) continue;
+                HVX_Vector *d = (HVX_Vector *)(e->vtcm + db[b]);
+                const HVX_Vector *s = (const HVX_Vector *)(e->vtcm + sb[b]);
+                for (int k = 0; k < 16; k++)
+                    d[k] = Q6_V_valign_VVR(zero, s[k], shift);
+            }
+            break;
+        }
+        if (!(e->flags & Q16_EXEC_NO_TILE) && o->kind == Q16_TRANSPOSE &&
+            T[o->x].direct == 1u && T[o->out].direct == 1u &&
+            !T[o->x].padding.b && !T[o->x].padding.h && !T[o->x].padding.w && !T[o->x].padding.c &&
+            !T[o->out].padding.b && !T[o->out].padding.h && !T[o->out].padding.w && !T[o->out].padding.c &&
+            T[o->x].dims.b == T[o->x].full.b && T[o->x].dims.h == T[o->x].full.h &&
+            T[o->x].dims.w == T[o->x].full.w && T[o->x].dims.c == T[o->x].full.c &&
+            T[o->out].dims.b == T[o->out].full.b && T[o->out].dims.h == T[o->out].full.h &&
+            T[o->out].dims.w == T[o->out].full.w && T[o->out].dims.c == T[o->out].full.c) {
+            qnn16_transpose_f16((uint16_t *)at(e, o->out), (const uint16_t *)at(e, o->x), T[o->x].dims, o->p);
+            break;
+        }
         if (!(e->flags & Q16_EXEC_NO_TILE) &&
             (o->kind == Q16_X2S || o->kind == Q16_TRANSPOSE || o->kind == Q16_AVGPOOL || o->kind == Q16_SHUFFLE)) {
             if (small_op(e, o))
@@ -1750,6 +1930,14 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         bad |= scatter(e, o->out, y);
         break;
     }
+    case Q16_FILL: {
+        FillJob fj = {e->vtcm, p->words + o->p[0], o->p[1], o->p[2]};
+        if (e->parallel)
+            e->parallel(fill_task, &fj);
+        else
+            fill_task(&fj, 0, 1);
+        break;
+    }
     case Q16_ZAP: {
         uint8_t *blocks[64];
         for (uint32_t i = 0; i < o->p[1]; i += 64) {
@@ -1765,6 +1953,10 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         break;
     }
     default:
+        if (o->kind >= Q16_A16_FIRST && o->kind < Q16_A16_END)
+            return q16_a16_exec(e, o, cursor);
+        if (o->kind >= Q16_A8_FIRST && o->kind < Q16_KIND_END)
+            return q16_a8_exec(e, o, cursor);
         return Q16_OPERATOR;
     }
     return bad ? Q16_OPERATOR : Q16_OK;

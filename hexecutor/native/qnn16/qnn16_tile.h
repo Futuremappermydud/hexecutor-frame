@@ -80,6 +80,9 @@ int qnn16_tile_welford(const Qnn16Tensor *x, float *out);
 int qnn16_tile_instance_norm(const Qnn16Tensor *x, const Qnn16Tensor *out, const float *moments, const uint16_t *scale,
                              const float *bias, uint32_t part, uint32_t parts);
 int qnn16_tile_swish(const Qnn16Tensor *x, const Qnn16Tensor *out, uint32_t part, uint32_t parts);
+/* sigmoid / tanh (tanh = 2 sigmoid(2x) - 1 in qf32) on the SiLU core; within about one FP16 unit. */
+int qnn16_tile_sigmoid(const Qnn16Tensor *x, const Qnn16Tensor *out, uint32_t part, uint32_t parts);
+int qnn16_tile_tanh(const Qnn16Tensor *x, const Qnn16Tensor *out, uint32_t part, uint32_t parts);
 int qnn16_tile_add_swish(const Qnn16Tensor *x, const Qnn16Tensor *out, uint32_t part, uint32_t parts);
 /* ---- Further tile forms, one source file each (qnn16_tile_<name>.c). Every
  * function returns 1 when it handled its share (rows part::parts) and 0 when
