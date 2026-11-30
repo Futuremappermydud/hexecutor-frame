@@ -124,6 +124,14 @@ struct HandViewerXr::Impl {
     XrSessionState state = XR_SESSION_STATE_UNKNOWN;
     XrEnvironmentBlendMode blend = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
     PFN_xrConvertTimespecTimeToTimeKHR convertTime = nullptr;
+    PFN_xrConvertTimeToTimespecTimeKHR convertTimeBack = nullptr;
+    // XR_FB_display_refresh_rate (enabled only when a rate was requested).
+    float wantedRate = 0;
+    std::atomic<float> currentRate{0};
+    bool renderHidden = false;  // render while shouldRender is false (timing checks with nobody wearing the headset)
+    PFN_xrEnumerateDisplayRefreshRatesFB enumerateRates = nullptr;
+    PFN_xrGetDisplayRefreshRateFB getRate = nullptr;
+    PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
     std::atomic<bool> running{false};  // also read by headPoseAt on the worker
     mutable std::mutex capturePoseMutex;
     uint64_t spaceChanges=0;
@@ -204,13 +212,23 @@ struct HandViewerXr::Impl {
         std::vector<const char*> extensions{XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
         const bool timespec=has(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
         if (timespec) extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+        const bool refresh=wantedRate>0 && has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+        if (refresh) extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+        else if (wantedRate>0) std::cerr << "[Hand OpenXR] XR_FB_display_refresh_rate unavailable; keeping the runtime's refresh rate\n";
         XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
         std::strncpy(info.applicationInfo.applicationName,appName,sizeof(info.applicationInfo.applicationName)-1);
         info.applicationInfo.apiVersion = XR_MAKE_VERSION(1,0,0);
         info.enabledExtensionCount = uint32_t(extensions.size()); info.enabledExtensionNames = extensions.data();
         check(xrCreateInstance(&info,&instance),"xrCreateInstance");
-        if (timespec) convertTime=proc<PFN_xrConvertTimespecTimeToTimeKHR>(instance,"xrConvertTimespecTimeToTimeKHR");
-        else std::cerr << "[Hand OpenXR] XR_KHR_convert_timespec_time unavailable; joints follow the head\n";
+        if (timespec) {
+            convertTime=proc<PFN_xrConvertTimespecTimeToTimeKHR>(instance,"xrConvertTimespecTimeToTimeKHR");
+            convertTimeBack=proc<PFN_xrConvertTimeToTimespecTimeKHR>(instance,"xrConvertTimeToTimespecTimeKHR");
+        } else std::cerr << "[Hand OpenXR] XR_KHR_convert_timespec_time unavailable; joints follow the head\n";
+        if (refresh) {
+            enumerateRates=proc<PFN_xrEnumerateDisplayRefreshRatesFB>(instance,"xrEnumerateDisplayRefreshRatesFB");
+            getRate=proc<PFN_xrGetDisplayRefreshRateFB>(instance,"xrGetDisplayRefreshRateFB");
+            requestRate=proc<PFN_xrRequestDisplayRefreshRateFB>(instance,"xrRequestDisplayRefreshRateFB");
+        }
         XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO}; get.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         check(xrGetSystem(instance,&get,&system),"xrGetSystem");
     }
@@ -416,12 +434,18 @@ struct HandViewerXr::Impl {
             if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING &&
                 reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event)->referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL)
                 ++spaceChanges;
+            if (event.type==XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+                const auto& change=*reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&event);
+                currentRate=change.toDisplayRefreshRate;
+                std::cout << "[Hand OpenXR] display refresh " << change.fromDisplayRefreshRate << " -> " << change.toDisplayRefreshRate << " Hz\n";
+            }
             if (event.type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;
                 std::cout << "[Hand OpenXR] state=" << state << '\n';
                 if (state==XR_SESSION_STATE_READY && !running) {
                     XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO}; begin.primaryViewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     check(xrBeginSession(session,&begin),"xrBeginSession"); running=true;
+                    applyRefreshRate();
                 } else if (state==XR_SESSION_STATE_STOPPING && running) {
                     running=false;
                     const std::lock_guard<std::mutex> lock(capturePoseMutex);
@@ -433,6 +457,56 @@ struct HandViewerXr::Impl {
         }
         if (result!=XR_EVENT_UNAVAILABLE) check(result,"xrPollEvent");
         return true;
+    }
+    // SteamVR picks a per-app default (steamvr.defaultPerAppRefreshRate, 72 Hz on Frame), which a 30 Hz camera cannot
+    // divide evenly: results were then held for 2 or 3 display frames in turn. It applies that rate ~0.1 s after the
+    // app connects, after a request made at session begin, so an accepted request is repeated (at most once a second,
+    // 10 times) while the predicted display period says the display runs at another rate. SteamVR 2026-11 refuses
+    // every rate but the current one (it lists only that); there the per-app preferredRefreshRate setting is the way
+    // (run_viewer_full_v3_sync.sh sets it with vrcmd), and a refusal stops the requests.
+    float requestTarget=0;
+    int rateRequests=0;
+    uint64_t lastRateRequest=0;
+    void requestRefresh(float hz, const char* why) {
+        float before=0; if (getRate) getRate(session,&before);
+        const XrResult result=requestRate(session,hz);
+        std::cout << "[Hand OpenXR] " << why << ": display " << before << " Hz, requested " << hz << " Hz";
+        if (XR_FAILED(result)) {
+            requestTarget=0;
+            uint32_t count=0;
+            std::vector<float> rates;
+            if (enumerateRates && XR_SUCCEEDED(enumerateRates(session,0,&count,nullptr)) && count) {
+                rates.resize(count);
+                if (XR_FAILED(enumerateRates(session,count,&count,rates.data()))) rates.clear();
+            }
+            std::cout << ": refused (" << result << "), runtime lists";
+            for (const float rate : rates) std::cout << ' ' << rate;
+            std::cout << "; set the runtime's per-app refresh rate instead";
+        }
+        std::cout << '\n';
+    }
+    void applyRefreshRate() {
+        if (!requestRate || !(wantedRate>0)) return;
+        requestTarget=wantedRate; rateRequests=0; lastRateRequest=monotonicNow();
+        requestRefresh(wantedRate,"session begin");
+    }
+    void keepRefreshRate(uint64_t now, XrDuration period) {
+        if (period<=0) return;
+        const float hz=float(1e9/double(period));
+        currentRate=hz;
+        if (!requestRate || !(requestTarget>0) || std::abs(hz-requestTarget)<1.f) return;
+        if (rateRequests>=10 || now-lastRateRequest<1000000000ull) return;
+        ++rateRequests; lastRateRequest=now;
+        requestRefresh(requestTarget,"display period differs");
+    }
+    uint64_t monotonicFrom(XrTime time) const {
+        timespec t{};
+        if (!convertTimeBack || XR_FAILED(convertTimeBack(instance,time,&t))) return 0;
+        return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);
+    }
+    static uint64_t monotonicNow() {
+        timespec t{}; clock_gettime(CLOCK_MONOTONIC,&t);
+        return uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec);
     }
     bool locate(XrTime time, XrPosef& pose, bool requireTracked=false) const {
         XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
@@ -535,16 +609,21 @@ struct HandViewerXr::Impl {
         }
         return n;
     }
-    void render(const HandScene& scene) {
-        if (!running) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); return; }
+    XrFrameTiming render(const SceneSource& source) {
+        XrFrameTiming timing;
+        if (!running) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); return timing; }
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO}; XrFrameState frame{XR_TYPE_FRAME_STATE};
         check(xrWaitFrame(session,&wait,&frame),"xrWaitFrame");
+        timing.wait_ns=monotonicNow();
+        timing.display_ns=monotonicFrom(frame.predictedDisplayTime);
+        timing.period_ns=frame.predictedDisplayPeriod>0 ? uint64_t(frame.predictedDisplayPeriod) : 0;
+        keepRefreshRate(timing.wait_ns,frame.predictedDisplayPeriod);
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO}; check(xrBeginFrame(session,&begin),"xrBeginFrame");
         std::array<XrView,2> views{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};
         std::array<XrCompositionLayerProjectionView,2> projection_views{{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}}};
         XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         bool submitted=false;
-        if (frame.shouldRender) {
+        if (frame.shouldRender || renderHidden) {
             XrViewLocateInfo locate_info{XR_TYPE_VIEW_LOCATE_INFO}; locate_info.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             locate_info.displayTime=frame.predictedDisplayTime; locate_info.space=local;
             XrViewState located{XR_TYPE_VIEW_STATE}; uint32_t count=0;
@@ -553,7 +632,6 @@ struct HandViewerXr::Impl {
             if (count==2 && (located.viewStateFlags&valid)==valid) {
                 auto& f=in_flight[frames%2];
                 check(vkWaitForFences(device,1,&f.fence,VK_TRUE,2000000000ull),"vkWaitForFences");
-                const size_t vertices=build(scene,frame.predictedDisplayTime,f.mapped);
                 std::array<uint32_t,2> index{};
                 for (int i=0;i<2;++i) {
                     XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -561,6 +639,9 @@ struct HandViewerXr::Impl {
                     XrSwapchainImageWaitInfo ready{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; ready.timeout=XR_INFINITE_DURATION;
                     check(xrWaitSwapchainImage(eyes[i].swapchain,&ready),"xrWaitSwapchainImage");
                 }
+                // Latch the scene only now: everything that can block has already returned.
+                timing.latch_ns=monotonicNow();
+                const size_t vertices=build(source(timing),frame.predictedDisplayTime,f.mapped);
                 check(vkResetFences(device,1,&f.fence),"vkResetFences");
                 check(vkResetCommandBuffer(f.command,0),"vkResetCommandBuffer");
                 VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; cb.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -609,6 +690,7 @@ struct HandViewerXr::Impl {
         end.layerCount=submitted?1:0; end.layers=submitted?&layer:nullptr;
         check(xrEndFrame(session,&end),"xrEndFrame");
         if (++frames%600==0) std::cout << "[Hand OpenXR] submitted=" << frames << " visible=" << frame.shouldRender << '\n';
+        return timing;
     }
 };
 HandViewerXr::HandViewerXr() : impl_(std::make_unique<Impl>()) {}
@@ -621,4 +703,10 @@ uint64_t HandViewerXr::referenceSpaceChanges() const { return impl_->spaceChange
 bool HandViewerXr::headPoseAt(uint64_t ns, HeadPose& pose, bool requireTracked) const {
     return impl_->headPoseAt(ns,pose,requireTracked);
 }
-void HandViewerXr::render(const HandScene& scene) { impl_->render(scene); }
+void HandViewerXr::requestRefreshRate(float hz) { impl_->wantedRate=hz>0 ? hz : 0; }
+void HandViewerXr::renderWhenHidden(bool on) { impl_->renderHidden=on; }
+float HandViewerXr::refreshRate() const { return impl_->currentRate; }
+XrFrameTiming HandViewerXr::render(const SceneSource& source) { return impl_->render(source); }
+void HandViewerXr::render(const HandScene& scene) {
+    impl_->render([&](const XrFrameTiming&) -> const HandScene& { return scene; });
+}
