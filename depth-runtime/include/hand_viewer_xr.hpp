@@ -6,12 +6,15 @@
 #include <string>
 #include <vector>
 
+namespace hand_prediction { class AdaptiveRigidPredictor; }
+
 struct HandSkeleton {
     // MediaPipe uses 21 joints; Mercury uses OpenXR's 26-joint order.
     std::array<std::array<float,3>,26> joints{};
     std::array<float,26> radii{};
     int joint_count = 21;
     bool right = false;
+    std::shared_ptr<const hand_prediction::AdaptiveRigidPredictor> reprojection;
 };
 
 struct HandScene {
@@ -21,11 +24,16 @@ struct HandScene {
     bool local_space = true;
     std::array<std::string, 3> hud{};
     std::array<uint8_t, 3> hud_color{110, 215, 255};
+    double reprojection_max_seconds = 0.075;
+    uint64_t reprojection_space = 0;
 };
 
 struct HeadPose {
     std::array<float,4> orientation{0,0,0,1};  // x, y, z, w
     std::array<float,3> position{};
+    // OpenXR timestamp and LOCAL space generation for reprojection.
+    int64_t xr_time = 0;
+    uint64_t space_generation = 0;
 };
 
 // One OpenXR frame, on CLOCK_MONOTONIC nanoseconds (0 = unknown or not reached).

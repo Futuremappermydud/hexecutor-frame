@@ -1,5 +1,6 @@
 // Native stereo NIR capture stream -> hand tracker -> transparent OpenXR layer.
 #include "hand_viewer_xr.hpp"
+#include "hand_pose_predictor.hpp"
 #include "nirhands/pipeline.hpp"
 #include "hexecutor/executor.hpp"
 
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <thread>
 #include <time.h>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
@@ -80,6 +82,12 @@ double percentile(std::vector<double> v, double q) {
     std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
     return v[k];
 }
+using hand_prediction::AdaptiveRigidPredictor;
+struct ReprojectionTrack {
+    std::shared_ptr<const AdaptiveRigidPredictor> predictor;
+    int age = -1;
+    int64_t last_seen = 0;
+};
 bool read_bytes(void* dst, size_t n) {
     auto* p=static_cast<uint8_t*>(dst);
     while (n && !stop) {
@@ -98,6 +106,14 @@ std::array<float,3> rotate(const std::array<float,4>& q, std::array<float,3> v) 
     const std::array<float,3> t{2*(u[1]*v[2]-u[2]*v[1]), 2*(u[2]*v[0]-u[0]*v[2]), 2*(u[0]*v[1]-u[1]*v[0])};
     for (int k=0;k<3;++k) v[k]+=q[3]*t[k]+u[(k+1)%3]*t[(k+2)%3]-u[(k+2)%3]*t[(k+1)%3];
     return v;
+}
+std::array<float,3> place_joint(const nirhands::Vec3& joint, const HeadPose* head) {
+    std::array<float,3> p{float(joint[0]),float(joint[1]),float(joint[2])};
+    if (head) {
+        p=rotate(head->orientation,p);
+        for (int k=0;k<3;++k) p[k]+=head->position[k];
+    }
+    return p;
 }
 }
 // Head pose (unit quaternion x,y,z,w + position) as a rigid transform: p_world = R p_head + t.
@@ -138,6 +154,8 @@ int main(int argc, char** argv) {
     double npu_budget=0;  // --npu-budget MS: Models::set_npu_fallback (hybrid)
     int fallback_threads=2;
     double max_wake_seconds=1.0;  // --max-wake-seconds S: Artifacts::max_wake_seconds (long wakes need XRService off the CDSP)  // --fallback-threads N: hybrid ORT session 2 (DSP-busy fallback, third track)  // --hybrid: with --qnn16-dir, the second hand and the detector run on ORT (--threads each)
+    bool predict_reproj=true;
+    double predict_max_seconds=AdaptiveRigidPredictor::kMaxHorizon;
     nirhands::TrackerConfig tracker;
     try {
         for (int i=1;i<argc;++i) {
@@ -162,6 +180,16 @@ int main(int argc, char** argv) {
             else if (a=="--device-config") device=value();
             else if (a=="--threads") threads=std::stoi(value());
             else if (a=="--seconds") seconds=std::stoi(value());
+            else if (a=="--predict-reproj") predict_reproj=true;
+            else if (a=="--no-predict-reproj") predict_reproj=false;
+            else if (a=="--predict-max-ms") {
+                const auto arg=value();
+                size_t parsed=0;
+                const double ms=std::stod(arg,&parsed);
+                if (parsed!=arg.size() || !std::isfinite(ms) || ms<0 || ms>75)
+                    throw std::runtime_error("--predict-max-ms must be between 0 and 75");
+                predict_max_seconds=ms/1000;
+            }
             else if (a=="--output") {
                 const std::string o=value();
                 if (o=="skeleton") tracker.output=nirhands::TrackerConfig::Output::Skeleton;
@@ -180,6 +208,7 @@ int main(int argc, char** argv) {
             else if (a=="--help") { std::cout << "frame_nir_hand_viewer --models DIR [--qnn16-dir DIR --loader ELF --engine ELF --bootstrap ELF --chunk-probe ELF] [--threads N] [--seconds N] [--hybrid [--npu-budget MS] [--fallback-threads N]] [--async-detect] [--no-tentative-when-full] [--head-frame-smoothing] [--no-gate] [--old-tracker] [--max-wake-seconds S]\n"
                                                  "  [--output skeleton|heatmap|combined] [--heatmap-weight W]\n"
                                                  "  [--exposure-offset-ms MS (12)] [--refresh-rate HZ (120, 0 = runtime's)] [--latch-wait-ms MS (2, 0 = off)] [--timing-every N (60)] [--early-latch] [--render-hidden] [--no-defer-detector]\n"
+                                                 "  [--predict-reproj (default) | --no-predict-reproj] [--predict-max-ms 0..75]\n"
                                                  "  skeleton models only; combined = wearer's bones, finger angles (1-W) skeleton + W heatmap (W=0.5)\n"; return 0; }
             else throw std::runtime_error("unknown option " + a);
         }
@@ -284,6 +313,8 @@ int main(int argc, char** argv) {
                     if (kp_batch>1) nets->set_npu_batch(kp_batch);
                 }
                 nirhands::Pipeline pipeline(rig,nets,tracker);
+                std::unordered_map<int, ReprojectionTrack> reprojection_tracks;
+                uint64_t reprojection_space=0;
                 cpu_set_t inference; CPU_ZERO(&inference);
                 for (int cpu=2; cpu<8; ++cpu) CPU_SET(cpu, &inference);
                 if (qnn16_dir.empty() || hybrid) pthread_setaffinity_np(pthread_self(), sizeof(inference), &inference);
@@ -311,14 +342,40 @@ int main(int argc, char** argv) {
                     const auto result=pipeline.step({nirhands::Image{pair->image[0].data(),W,H},nirhands::Image{pair->image[1].data(),W,H}}, double(pair->header.left_ns)*1e-9,
                                                     scene->local_space && !head_frame_smoothing ? &world_from_head : nullptr);
                     const uint64_t stepped_ns=clock_ns(CLOCK_MONOTONIC);
+                    const bool reproject=predict_reproj && scene->local_space && head.xr_time!=0;
+                    if (!reproject || reprojection_space!=head.space_generation)
+                        for (auto& entry:reprojection_tracks) entry.second.predictor.reset();
+                    reprojection_space=head.space_generation;
+                    scene->reprojection_space=reprojection_space;
+                    scene->reprojection_max_seconds=predict_max_seconds;
                     for (const auto& hand:result.hands) {
                         HandSkeleton skeleton; skeleton.right=hand.is_right; skeleton.joint_count=21;
-                        for (int j=0;j<21;++j) {
-                            auto p=std::array<float,3>{float(hand.joints[j][0]),float(hand.joints[j][1]),float(hand.joints[j][2])};
-                            if (scene->local_space) { p=rotate(head.orientation,p); for (int k=0;k<3;++k) p[k]+=head.position[k]; }
-                            skeleton.joints[j]=p;
+                        for (int j=0;j<21;++j)
+                            skeleton.joints[j]=place_joint(hand.joints[j],scene->local_space ? &head : nullptr);
+                        if (predict_reproj) {
+                            auto& track=reprojection_tracks[hand.id];
+                            track.last_seen=captured;
+                            // The pipeline can return a held track after rejecting a measurement.
+                            // Its age advances only when it accepts fresh joints.
+                            if (reproject && track.age!=hand.age) {
+                                AdaptiveRigidPredictor::Joints raw;
+                                for (size_t j=0;j<raw.size();++j) {
+                                    const auto p=world_from_head*hand.raw[j];
+                                    raw[j]={p[0],p[1],p[2]};
+                                }
+                                auto next=track.predictor ? std::make_shared<AdaptiveRigidPredictor>(*track.predictor)
+                                                          : std::make_shared<AdaptiveRigidPredictor>();
+                                if (next->update(head.xr_time,raw)) track.predictor=std::move(next);
+                            }
+                            track.age=hand.age;
+                            skeleton.reprojection=track.predictor;
                         }
                         scene->hands.push_back(skeleton);
+                    }
+                    for (auto it=reprojection_tracks.begin();it!=reprojection_tracks.end();) {
+                        if (captured-it->second.last_seen>AdaptiveRigidPredictor::kResetGapNs)
+                            it=reprojection_tracks.erase(it);
+                        else ++it;
                     }
                     static uint64_t step_count = 0;
                     const uint64_t now_mono = clock_ns(CLOCK_MONOTONIC);
