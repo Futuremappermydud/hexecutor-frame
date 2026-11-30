@@ -27,11 +27,7 @@ sys.path.insert(0, str(REPO / "hexecutor/offline"))
 from test_qnn16_io_qd import metadata_names, model_inputs  # noqa: E402
 
 VTCM = 8 << 20
-KINDS = ["COPY", "ZERO", "CONV1X1", "DW1X1", "DW3X3", "CONV3X3", "S2D", "DW3X3_S2", "IM2COL",
-         "INPUT", "OUTPUT", "FORMAT", "CAST_F32", "CAST_F16", "MUL", "MINMAX", "SIGMOID",
-         "RESHAPE", "CONCAT", "SLICE", "SHUFFLE", "TRANSPOSE", "AVGPOOL", "X2S", "ZAP", "PW1X1", "SWISH", "WELFORD_PARTIAL", "CONV3X3_S2", "WELFORD_MERGE", "MOVE", "ADD_SWISH", "GROUP_MOMENTS", "DECIMATE", "SLICE_F32", "INSTANCE_NORM", "RESIZE_BILINEAR", "SOFTMAX", "PW_SWISH", "REDUCE_SUM", "RESIZE_NEAREST",
-         "L2NORM", "REDUCE_MEAN", "PW_TANH", "AFFINE", "INPUT_U16", "OUTPUT_U16", "SLICE_U16", "SPILL_FILL", "REARRANGE_U16", "MOMENTS_U16", "NORMVALS_U16", "NORMALIZE_U16", "PW_XSB_U16", "LINCLIP_U16", "PACK_XPB_U16", "XPB_BIAS", "XPB_FI", "PW_XPB_U16",
-         "SOFTMAX_U16", "MUL_U16", "ADD_U16", "GELU_U16"]
+from qnn16_program import KINDS  # noqa: E402  (one op-kind list: the builder's)
 
 
 def build(tmp):
@@ -41,6 +37,7 @@ def build(tmp):
                     str(native / "program.c"), str(native / "exec.c"), str(native / "reference.c"),
                     str(native / "qnn16_f32.c"),
                     str(native / "qnn16_hvx.c"),
+                    *map(str, sorted((REPO / "hexecutor/native").glob("qnn_a*/*.c"))),
                     str(REPO / "hexecutor/tests/qnn16_host_run.c"), "-lm", "-o", str(so)], check=True)
     lib = C.CDLL(str(so))
     lib.q16_host_open.argtypes = [C.c_void_p, C.c_uint32, C.c_uint32, C.POINTER(C.c_uint32)]

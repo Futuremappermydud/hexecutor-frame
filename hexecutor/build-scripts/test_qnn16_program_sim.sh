@@ -26,7 +26,7 @@ docker run --rm --pull never --platform linux/amd64 \
 tools=/sdk/tools/HEXAGON_Tools/19.0.07/Tools
 q=hexecutor/native/qnn16
 $tools/bin/hexagon-clang -mv75 -mhmx -mhvx -mhvx-length=128b -O2 -ffp-contract=off -fno-strict-aliasing -I$q \
-  ${QNN16_SIM_CFLAGS:-} hexecutor/tests/test_qnn16_program_sim.c $q/program.c $q/exec.c $q/qnn16_f32.c $q/qnn16_hvx.c $q/qnn16_tile*.c \
+  ${QNN16_SIM_CFLAGS:-} hexecutor/tests/test_qnn16_program_sim.c $q/program.c $q/exec.c $q/qnn16_f32.c $q/qnn16_hvx.c $q/qnn16_tile*.c hexecutor/native/qnn_a16/*.c hexecutor/native/qnn_a8/*.c hexecutor/native/qnn_a8/*.S hexecutor/native/qnn_a16/*.S \
   $q/qnn16_hmx.S -lhexagon -o hexecutor/native/build/qnn16/$ELF
 $tools/bin/hexagon-sim -mv75 --quiet ${QNN16_SIM_FLAGS:-} hexecutor/native/build/qnn16/$ELF -- "$@"
 ' sh $emu $compare "$prefix.q16p" "$prefix.q16c" "$out" "$@"

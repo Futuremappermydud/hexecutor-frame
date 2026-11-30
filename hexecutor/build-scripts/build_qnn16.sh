@@ -18,6 +18,6 @@ cc=/sdk/tools/HEXAGON_Tools/19.0.07/Tools/bin/hexagon-clang
 flags="-mv75 -mhmx -mhvx -mhvx-length=128b -O2 -G0 -ffreestanding -fno-builtin -ffp-contract=off -fno-strict-aliasing -Wall -Wextra -DQDO_SCALAR_CACHE=0 -DQDO_SLOTS=$SLOTS $QNN16_DEFINES"
 # No autovectorization: scratch is L1-cached and HVX accesses bypass L1.
 $cc $flags -fno-vectorize -fno-slp-vectorize -ffunction-sections -fdata-sections -nostdlib -Wl,--gc-sections,-T,qd_graph_dsp.ld \
-  qnn16/engine.c qnn16/program.c qnn16/exec.c qnn16/qnn16_f32.c qnn16/qnn16_hvx.c qnn16/qnn16_tile*.c qnn16/qnn16_hmx.S tensor/session.c \
+  qnn16/engine.c qnn16/program.c qnn16/exec.c qnn16/qnn16_f32.c qnn16/qnn16_hvx.c qnn16/qnn16_tile*.c qnn_a16/*.c qnn_a8/*.c qnn_a8/*.S qnn_a16/*.S qnn16/qnn16_hmx.S tensor/session.c \
   -Wl,--start-group -lhexagon -lgcc -lc -lm -Wl,--end-group -o build/$OUT/engine.elf
 '

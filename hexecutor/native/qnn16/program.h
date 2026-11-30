@@ -109,9 +109,35 @@ enum {
     Q16_MUL_U16, /* Crouton x and channel-broadcast y; p0 multiplier, p1/p2 zero points, p3/p4 biases */
     Q16_ADD_U16, /* Crouton x/y/out; p0/p1 multipliers, p2 shift minus 1, p3 signed offset */
     Q16_GELU_U16, /* Crouton x/out; p0/p1 input/inverse output scales, p2/p3 zero points */
+    Q16_TANH,   /* x, out FP16: tanh (2026-11-21, temporal skeleton GRU candidate) */
+    Q16_FILL,   /* no tensors; every 2 KiB VTCM block at words[p0 .. p0+p1) set to the 16-bit pattern p2
+                 * (QAIRT's DMA fill of shared zero-point padding blocks in quantized graphs) */
+    /* W8A16 integer path: handlers in hexecutor/native/qnn_a16 (contracts in qnn_a16/a16.h). */
+    Q16_CONV_U16,      /* x U16 Crouton, y int8 tiles (raw), z Fi (raw), out U16 Crouton; p0 kernel 1|3,
+                        * p1 stride 1|2, p2 packed input channels, p3 packed output channels, p4 out zero point */
+    Q16_MUL_EW_U16,    /* x, y, out same-shape U16 (all Crouton or all direct); p0..p4 as Q16_MUL_U16 */
+    Q16_INPUT_PAD_U16, /* out direct U16; p0 slot, p1 y0, p2 x0 (int32, may be negative), p3 batch origin,
+                        * p4 float32 scale bits, p5 zero point (also the fill value outside the input) */
+    Q16_A16_END,
+    /* W8A8 integer path: handlers in hexecutor/native/qnn_a8 (contracts in qnn_a8/a8.h). */
+    Q16_INPUT_U8 = Q16_A16_END,
+    Q16_OUTPUT_U8,
+    Q16_FORMAT_U8,
+    Q16_CONCAT_U8,
+    Q16_SLICE_U8,
+    Q16_S2D_U8,
+    Q16_RESIZE_NEAREST_U8,
+    Q16_ZAP_U8,
+    Q16_CONV_U8,
+    Q16_LINCLIP_U8,
+    Q16_ADD_U8,
+    Q16_MUL_U8,
     Q16_KIND_END
 };
-enum { Q16_F16 = 0, Q16_F32 = 1, Q16_RAW = 2, Q16_U16 = 3 };
+#define Q16_A16_FIRST Q16_CONV_U16
+#define Q16_A8_FIRST Q16_INPUT_U8
+/* Q16_U8: one byte per element; Crouton blocks are 8 rows x 8 columns x 32 channels. */
+enum { Q16_F16 = 0, Q16_F32 = 1, Q16_RAW = 2, Q16_U16 = 3, Q16_U8 = 4 };
 enum {
     Q16_OK = 0,
     Q16_HEADER,
@@ -131,9 +157,10 @@ typedef struct {
 } Q16Header; /* 128 bytes */
 
 /* direct=1: contiguous NHWC at VTCM `offset`, `bytes` long; v2 direct=2:
- * contiguous in the persistent prefix of scratch at `offset`. Otherwise 16-bit
- * crouton blocks: words[block_first .. +block_count) hold VTCM offsets in
- * [b][h/8][w/4][c/32] order of `full`, Q16P_NONE for an absent block. */
+ * contiguous in the persistent prefix of scratch at `offset`. Otherwise crouton
+ * blocks: words[block_first .. +block_count) hold VTCM offsets in
+ * [b][h/8][w/4][c/32] order of `full` ([b][h/8][w/8][c/32] for Q16_U8),
+ * Q16P_NONE for an absent block. */
 typedef struct {
     uint32_t direct, dtype, offset, bytes, block_first, block_count;
     Qnn16Shape dims, full, padding;

@@ -14,16 +14,19 @@ Offline development only: no device access and no model execution.
 """
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 import struct
 
+import numpy as np
+
 try:
-    from .qnn16_oracle import load, map_entries, read_trace, read_worker_checkpoints
+    from .qnn16_oracle import block_table, load, map_entries, read_trace, read_worker_checkpoints, read_writes
 except ImportError:
-    from qnn16_oracle import load, map_entries, read_trace, read_worker_checkpoints
+    from qnn16_oracle import block_table, load, map_entries, read_trace, read_worker_checkpoints, read_writes
 
 BLOCK = 2048
 VTCM = 8 << 20
@@ -34,7 +37,12 @@ KINDS = ["COPY", "ZERO", "CONV1X1", "DW1X1", "DW3X3", "CONV3X3", "S2D", "DW3X3_S
          "INPUT", "OUTPUT", "FORMAT", "CAST_F32", "CAST_F16", "MUL", "MINMAX", "SIGMOID",
          "RESHAPE", "CONCAT", "SLICE", "SHUFFLE", "TRANSPOSE", "AVGPOOL", "X2S", "ZAP", "PW1X1", "SWISH", "WELFORD_PARTIAL", "CONV3X3_S2", "WELFORD_MERGE", "MOVE", "ADD_SWISH", "GROUP_MOMENTS", "DECIMATE", "SLICE_F32", "INSTANCE_NORM", "RESIZE_BILINEAR", "SOFTMAX", "PW_SWISH", "REDUCE_SUM", "RESIZE_NEAREST",
          "L2NORM", "REDUCE_MEAN", "PW_TANH", "AFFINE", "INPUT_U16", "OUTPUT_U16", "SLICE_U16", "SPILL_FILL", "REARRANGE_U16", "MOMENTS_U16", "NORMVALS_U16", "NORMALIZE_U16", "PW_XSB_U16", "LINCLIP_U16", "PACK_XPB_U16", "XPB_BIAS", "XPB_FI", "PW_XPB_U16",
-         "SOFTMAX_U16", "MUL_U16", "ADD_U16", "GELU_U16"]
+         "SOFTMAX_U16", "MUL_U16", "ADD_U16", "GELU_U16", "TANH", "FILL",
+         # W8A16 (hexecutor/native/qnn_a16, offline/qnn_a16.py)
+         "CONV_U16", "MUL_EW_U16", "INPUT_PAD_U16",
+         # W8A8 (hexecutor/native/qnn_a8, offline/qnn_a8.py)
+         "INPUT_U8", "OUTPUT_U8", "FORMAT_U8", "CONCAT_U8", "SLICE_U8", "S2D_U8", "RESIZE_NEAREST_U8",
+         "ZAP_U8", "CONV_U8", "LINCLIP_U8", "ADD_U8", "MUL_U8"]
 KIND = {name: i + 1 for i, name in enumerate(KINDS)}
 SKIP = ("@DmaCheckpointSet", "@DmaCheckpointWait", "@SyncOp", "@Dummy", "Const", "Shape")
 
@@ -67,6 +75,10 @@ def _tanh_ok(halves):
     return (halves[9], halves[11]) == (0x3C00, 0xBC00) and 0.5 < slope < 1.5
 
 
+QAIRT_250_TANH = (0x2097, 0x21A4, 0x0000, 0x35E8, 0x3C55, 0x3C6C, 0x3BB5, 0x0000, 0x0000, 0x3C00, 0x0000, 0xBC00,
+                  0x0000, 0x0000)
+
+
 def context_tanh_parameters(binary):
     """QAIRT 2.50's piecewise-tanh parameters, read from the context binary.
 
@@ -81,6 +93,11 @@ def context_tanh_parameters(binary):
             if _tanh_ok(halves):
                 found.setdefault(halves[6], halves)
         at += 1
+    if not found:
+        # Some contexts (temporal skeleton, 2026-11-21) serialize no copy at all. The table is a fixed QAIRT 2.50
+        # constant; use the one read from the full_v2 context (lowering uses only its slope and clamps; the
+        # simulator check against ONNX Runtime validates the result).
+        return QAIRT_250_TANH
     if len(found) != 1:
         raise ValueError(f"{binary}: expected one tanh slope among the context's tanh tables, found {len(found)}")
     return next(iter(found.values()))
@@ -139,6 +156,8 @@ class Lowering:
             return 1
         if t.get("dtype") == "uint16":
             return 3
+        if t.get("dtype") == "uint8":
+            return 4
         if t.get("element_bytes") == 2:
             return 0
         raise ValueError(f"tensor {t['id']} ({t['class_name']}) is neither FP16 nor float32")
@@ -159,7 +178,7 @@ class Lowering:
         if len(dims) != 4:
             raise ValueError(f"tensor {tid} is not rank 4")
         dtype = self.dtype(t)
-        esize = (2, 4, t.get("element_bytes") or 1, 2)[dtype]
+        esize = (2, 4, t.get("element_bytes") or 1, 2, 1)[dtype]
         direct = store.get("direct")
         if direct:
             pool = direct["pool"]
@@ -182,27 +201,37 @@ class Lowering:
                 self.arena_bytes = max(self.arena_bytes, align(offset + nbytes))
                 row = [2, dtype, offset, nbytes, 0, 0]
         else:
-            if dtype not in (0, 3) or t["class_name"][0] not in "Cc":
-                raise ValueError(f"tensor {tid} ({t['class_name']}) is not a supported 16-bit crouton tensor")
-            count = full[0] * -(-full[1] // 8) * -(-full[2] // 4) * -(-full[3] // 32)
+            if dtype not in (0, 3, 4) or t["class_name"][0] not in "Cc":
+                raise ValueError(f"tensor {tid} ({t['class_name']}) is not a supported crouton tensor")
+            # U8 Crouton blocks are 8 columns wide, 2-byte blocks 4.
+            count = full[0] * -(-full[1] // 8) * -(-full[2] // (8 if dtype == 4 else 4)) * -(-full[3] // 32)
             start = store.get("slice_offset", 0)
             blocks = store.get("blocks") or []
             # QAIRT also places small indirect Const tensors (e.g. a 12-wide soft-argmax grid) in pool 2.
             if any(ent and (ent.get("pool") == 3 or (ent.get("pool") == 2 and tid in self.dumps))
                    for ent in blocks[start:start + count]):
-                if tid in self.produced or start or len(self.dumps.get(tid, b"")) != count * BLOCK:
+                captured = len(self.dumps.get(tid, b""))
+                # The U8 capture size comes from a 2-byte storage estimate; its first blocks are the tensor.
+                if tid in self.produced or start or captured != count * BLOCK and not (
+                        dtype == 4 and captured > count * BLOCK):
                     raise ValueError(f"tensor {tid}: indirect constant capture is missing or unsupported")
-                raw = self.dumps[tid]
+                raw = self.dumps[tid][:count * BLOCK]
                 compact = bytearray()
-                nbw, nbc = -(-full[2] // 4), -(-full[3] // 32)
+                u8 = dtype == 4  # U8 blocks: [8 rows][8 columns][32 channels], one byte each
+                bw = 8 if u8 else 4
+                nbw, nbc = -(-full[2] // bw), -(-full[3] // 32)
                 for b in range(dims[0]):
                     for y in range(dims[1]):
                         for x in range(dims[2]):
                             for c in range(dims[3]):
                                 fb, fy, fx, fc = b + pad[0], y + pad[1], x + pad[2], c + pad[3]
-                                block = ((fb * -(-full[1] // 8) + fy // 8) * nbw + fx // 4) * nbc + fc // 32
-                                within = (((fy % 8) * 2 + (fx % 4) // 2) * 32 + fc % 32) * 4 + (fx % 2) * 2
-                                compact.extend(raw[block * BLOCK + within:block * BLOCK + within + 2])
+                                block = ((fb * -(-full[1] // 8) + fy // 8) * nbw + fx // bw) * nbc + fc // 32
+                                if u8:
+                                    within = ((fy % 8) * 8 + fx % 8) * 32 + fc % 32
+                                    compact.extend(raw[block * BLOCK + within:block * BLOCK + within + 1])
+                                else:
+                                    within = (((fy % 8) * 2 + (fx % 4) // 2) * 32 + fc % 32) * 4 + (fx % 2) * 2
+                                    compact.extend(raw[block * BLOCK + within:block * BLOCK + within + 2])
                 self.dumps[tid] = bytes(compact)
                 nbytes = len(compact)
                 offset = self.indirect_arena
@@ -348,8 +377,17 @@ class Lowering:
         base = name.split("@")[0]
         ins, outs = node["inputs"], node["outputs"]
         T = self.T
+        if name == "@DmaCheckpointWait" and node["sequence"] in getattr(self, "fills", {}):
+            for blocks, pattern in self.fills[node["sequence"]]:
+                first = len(self.words)
+                self.words.extend(blocks)
+                self.op("FILL", p=(first, len(blocks), pattern))
         if name.startswith(SKIP):
             return
+        # Integer-path handlers claim their nodes first (W8A16, then W8A8).
+        for extension in EXTENSIONS:
+            if extension.lower(self, node):
+                return
         if name == "layernorm_q16_2d_moments_reshaped.tcm@Fi.CH":
             src, dst = T[ins[0]], T[outs[0]]
             if src["dtype"] != "uint16" or src["class_name"] != "CH" or dst["dtype"] != "int32" or dst["class_name"] != "Fi":
@@ -585,8 +623,9 @@ class Lowering:
                     raise ValueError("fused tanh tables are not a constant copy")
                 raw = self.dumps[producer["inputs"][0]]
                 halves = struct.unpack("<14H", self.dumps[ins[4]])
-                if not _tanh_ok(halves) and T[ins[4]].get("storage", {}).get("direct", {}).get("pool") == 2:
-                    # Direct pool-2 copy: not reachable from the run-list arguments (see context_tanh_parameters).
+                if not _tanh_ok(halves) and T[ins[4]].get("storage", {}).get("direct", {}).get("pool") in (2, 3):
+                    # Direct pool-2 / pool-3 copy: not reachable from the run-list arguments, so the capture holds
+                    # unrelated bytes (see context_tanh_parameters; pool 3 seen in the temporal skeleton).
                     if self.context_binary is None:
                         raise ValueError(f"conv {node['sequence']}: pool-2 tanh parameters need the context binary")
                     halves = context_tanh_parameters(self.context_binary)
@@ -630,7 +669,8 @@ class Lowering:
             self.op("S2D", self.tensor(ins[0]), out=self.tensor(outs[0]))
             return
         if base == "ConvLayer.opt.inconv_im2col_cast.tcm":
-            self.op("IM2COL", self.contiguous_f32(ins[0]), out=self.tensor(outs[0]))
+            kind = "CAST_F16" if T[ins[0]]["shape"]["dimensions"] == T[outs[0]]["shape"]["dimensions"] else "IM2COL"
+            self.op(kind, self.contiguous_f32(ins[0]), out=self.tensor(outs[0]))
             return
         if base in ("*InputSlicePad", "*InputSlice"):
             pad, start = self.s4(node, 0), self.s4(node, 1)
@@ -673,9 +713,13 @@ class Lowering:
         if base.startswith("Cast_fp32_to_fp16"):
             self.op("CAST_F16", self.contiguous_f32(ins[0]), out=self.tensor(outs[0]))
             return
-        if base in ("Mul.fp16", "Mul.fp16_no_bc"):
+        if base in ("Mul.fp16", "Mul.fp16_no_bc", "Mul.fp16_special"):
+            # Mul.fp16_special: QAIRT's variant for small flat operands of equal shape (temporal skeleton
+            # [1,1,1,32] running-scale factor); the engine MUL covers it.
             if base == "Mul.fp16_no_bc" and self.dumps[ins[2]] != bytes(4):
                 raise ValueError("unsupported Mul.fp16_no_bc options")
+            if base == "Mul.fp16_special" and T[ins[0]]["shape"]["dimensions"] != T[ins[1]]["shape"]["dimensions"]:
+                raise ValueError("Mul.fp16_special with broadcasting is not supported")
             self.op("MUL", self.tensor(ins[0]), self.tensor(ins[1]), out=self.tensor(outs[0]))
             return
         if base.startswith("ReluMinMax.fp16"):
@@ -687,6 +731,9 @@ class Lowering:
             return
         if base.startswith("Sigmoid.fp16"):
             self.op("SIGMOID", self.tensor(ins[0]), out=self.tensor(outs[0]))
+            return
+        if base.startswith("Tanh.fp16"):
+            self.op("TANH", self.tensor(ins[0]), out=self.tensor(outs[0]))
             return
         if base == "reduce_sum.fp16.tcm.crouton":
             self.op("REDUCE_SUM", self.tensor(ins[0]), out=self.tensor(outs[0]))
@@ -712,11 +759,24 @@ class Lowering:
             self.op("AFFINE", self.tensor(ins[0]), out=self.tensor(outs[0]),
                     p=(struct.unpack("<I", struct.pack("<f", scale))[0], struct.unpack("<I", self.dumps[ins[2]])[0]))
             return
+        if (base == "Add.fp16" and T[ins[1]]["shape"]["dimensions"] == [1, 1, 1, 1] and ins[1] in self.dumps
+                and ins[1] not in self.produced):
+            # Only a constant addend can be baked in; a produced one falls through and is rejected.
+            bias = float(struct.unpack("<e", self.dumps[ins[1]][:2])[0])
+            self.op("AFFINE", self.tensor(ins[0]), out=self.tensor(outs[0]),
+                    p=(0x3F800000, struct.unpack("<I", struct.pack("<f", bias))[0]))
+            return
         if base == "fp16_flat_output_scalar_fm.tcm":
             # float32 out = FP16 x times one FP16 scalar.
             scale = struct.unpack("<e", self.dumps[ins[1]])[0]
             self.op("AFFINE", self.tensor(ins[0]), out=self.contiguous_f32(outs[0]),
                     p=(struct.unpack("<I", struct.pack("<f", scale))[0], 0))
+            return
+        if base == "fp16_flat_output_scalar_fam.tcm":
+            # float32 out = FP16 x times one FP16 scalar plus one float32 bias.
+            scale = struct.unpack("<e", self.dumps[ins[1]])[0]
+            self.op("AFFINE", self.tensor(ins[0]), out=self.contiguous_f32(outs[0]),
+                    p=(struct.unpack("<I", struct.pack("<f", scale))[0], struct.unpack("<I", self.dumps[ins[2]])[0]))
             return
         if base == "InstanceNorm_sf.fp16.tcm":
             self.op("INSTANCE_NORM", self.tensor(ins[0]), self.contiguous_f32(ins[1]),
@@ -809,12 +869,27 @@ class Lowering:
                         start, dst["shape"]["dimensions"], src["shape"]["dimensions"])):
                     raise ValueError("U16 SlicePad crop is outside the input")
                 self.op("SLICE_U16", self.tensor(ins[0]), out=self.tensor(outs[0]), p=start)
+            elif (not any(pad) and not any(end) and T[ins[0]].get("dtype") == 8 and T[outs[0]].get("dtype") == 8
+                  and (T[ins[0]].get("storage") or {}).get("direct") and (T[outs[0]].get("storage") or {}).get("direct")):
+                src, dst = T[ins[0]], T[outs[0]]
+                idims, odims = src["shape"]["dimensions"], dst["shape"]["dimensions"]
+                if (start[2:] != [0, 0] or odims[2:] != idims[2:]
+                        or (odims[0] != 1 and (start[1] != 0 or odims[1] != idims[1]))):
+                    raise ValueError("unsupported FP16 SlicePad offsets")
+                src_idx = self.tensor(ins[0])
+                dst_idx = self.tensor(outs[0])
+                row = self.tensor_rows[src_idx]
+                byte_off = ((start[0] * idims[1] + start[1]) * idims[2] * idims[3]) * 2
+                nbytes = odims[0] * odims[1] * odims[2] * odims[3] * 2
+                alias = len(self.tensor_rows)
+                self.tensor_rows.append([row[0], 0, row[2] + byte_off, nbytes, 0, 0] + odims + odims + [0] * 4 + [0, 0])
+                self.op("MOVE", alias, out=dst_idx)
             else:
                 if any(pad) or any(end) or any(start[:3]):
                     raise ValueError("unsupported SlicePad offsets")
                 self.op("SLICE_F32", self.contiguous_f32(ins[0]), out=self.contiguous_f32(outs[0]), p=(start[3],))
             return
-        if base == "Reshape":
+        if base in ("Reshape", "Reshape_B2W.tcm"):
             self.op("RESHAPE", self.tensor(ins[0]), out=self.tensor(outs[0]))
             return
         if base in ("Concat", "Concat_1h"):
@@ -863,6 +938,10 @@ class Lowering:
             else:
                 perm = self.const_values(ins[2 if base.startswith("Transpose_impl") else 1], "i")
             if sorted(perm) != [0, 1, 2, 3]:
+                idims, odims = T[ins[0]]["shape"]["dimensions"], T[outs[0]]["shape"]["dimensions"]
+                if sum(d > 1 for d in idims) <= 1 and sum(d > 1 for d in odims) <= 1:
+                    self.op("RESHAPE", self.tensor(ins[0]), out=self.tensor(outs[0]))
+                    return
                 raise ValueError(f"transpose {node['sequence']}: perm {perm}")
             self.op("TRANSPOSE", self.tensor(ins[0]), out=self.tensor(outs[0]), p=perm)
             return
@@ -944,6 +1023,52 @@ def find_context_binary(context_dir, graph):
     return None
 
 
+def zero_point_fills(graph, rows, entries, trace_dir):
+    """{DmaCheckpointWait sequence: [(VTCM blocks, 16-bit pattern)]} for quantized padding (any zero point).
+
+    In quantized graphs QAIRT points the border entries of a padded tensor's
+    block table (an @DummyOp placement output) at one shared block and fills it
+    with the zero point by DMA; the fill lands at a @DmaCheckpointWait. The
+    trace's write log (QD_WRITES) gives where and when: a candidate block
+    written wholly with the zero-point pattern at a checkpoint. FP16 graphs
+    have no candidates and need no write log.
+    """
+    T = {t["id"]: t for t in graph["tensors"]}
+    candidates = {}
+    for node in graph["nodes"]:
+        if not node["type_name"].startswith("@DummyOp"):
+            continue
+        for tid in node["outputs"]:
+            t = T[tid]
+            quant = t.get("quantization")
+            # Zero-point-0 tensors use the same shared block, DMA-filled with zeros;
+            # VTCM does not start zeroed on the DSP, so those fills are emitted too.
+            if not quant or t.get("dtype") not in ("uint8", "uint16") or not (t.get("storage") or {}).get("blocks"):
+                continue
+            zero = quant["zero_point"]
+            pattern = zero * 0x0101 if t["dtype"] == "uint8" else zero
+            table, _ = block_table(t)
+            for off, n in Counter(b for b in table if b is not None).items():
+                if n > 1:  # shared border block
+                    candidates.setdefault(off, set()).add(pattern)
+    if not candidates:
+        return {}
+    by_seq = {row[0]: entries.get((row[1], row[2])) for row in rows}
+    fills = {}
+    for w in read_writes(trace_dir):
+        off = int(w["block"]) * BLOCK
+        if off not in candidates:
+            continue
+        node = by_seq.get(int(w["seq"]))
+        halves = np.frombuffer(w["data"].tobytes(), np.uint16)
+        value = int(halves[0])
+        if node is None or node["type_name"] != "@DmaCheckpointWait" or value not in candidates[off] \
+                or not (halves == value).all():
+            continue
+        fills.setdefault(node["sequence"], {}).setdefault(value, []).append(off)
+    return {seq: [(blocks, value) for value, blocks in groups.items()] for seq, groups in fills.items()}
+
+
 def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, context_binary=None):
     graph = load(Path(context_dir) / "graph.json")
     if context_binary is not None:
@@ -954,6 +1079,14 @@ def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, conte
     rows = read_trace(trace_dir)
     entries = map_entries(graph, rows, known, read_worker_checkpoints(trace_dir))
     L = Lowering(graph, read_dumps(tensors_path), context_binary)
+    L.fills = zero_point_fills(graph, rows, entries, trace_dir)
+    if any(t.get("dtype") in ("uint8", "uint16") and t.get("quantization") for t in graph["tensors"]):
+        # Quantized graphs read padding QAIRT never writes because VTCM starts zeroed in
+        # its simulator (zero fills are invisible in the write log). The DSP's VTCM does
+        # not start zeroed, so clear it first. TODO: narrow to the blocks that need it.
+        first = len(L.words)
+        L.words.extend(range(0, COMPLETION, BLOCK))
+        L.op("FILL", p=(first, COMPLETION // BLOCK, 0))
     seen = set()
     for row in rows:
         node = entries[(row[1], row[2])]
@@ -1037,7 +1170,7 @@ def scratch_bytes(L):
             if kind == "S2D":
                 oc = 0
             n = f32(elements(R[x])) + f32(elements(R[out])) + f32(w) + 3 * f32(oc)
-        elif kind in ("MINMAX", "SIGMOID", "SWISH", "RESHAPE",
+        elif kind in ("MINMAX", "SIGMOID", "TANH", "SWISH", "RESHAPE",
                       "SLICE", "SHUFFLE", "TRANSPOSE", "AVGPOOL", "X2S", "FORMAT", "ADD_SWISH"):
             n = logical(x) + logical(out)
         elif kind in ("REDUCE_SUM", "REDUCE_MEAN"):
@@ -1063,9 +1196,20 @@ def scratch_bytes(L):
         elif kind == "CONV1X1":
             n = align(8 * (o[5] * o[6] + o[5] * o[7])) + 128
         else:
-            n = 0
+            # Integer-path kinds: each extension mirrors its own q16_*_scratch.
+            n = max([ext.scratch(L, o, kind) or 0 for ext in EXTENSIONS if hasattr(ext, "scratch")] + [0])
         need = max(need, n)
     return align(need, 4096)
+
+
+# Integer-path lowerings. Each module's lower(L, node) returns True when it
+# emitted the node's ops; they only use the Lowering instance they are given.
+try:
+    from . import qnn_a16, qnn_a8
+except ImportError:
+    import qnn_a16
+    import qnn_a8
+EXTENSIONS = (qnn_a16, qnn_a8)
 
 
 def main():

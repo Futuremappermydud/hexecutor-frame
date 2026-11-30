@@ -19,8 +19,9 @@ void qnn16_prepare_epilogue(Qnn16Epilogue e, const uint8_t *fi, uint32_t tables,
         const uint8_t *table = fi + (c / 32u) * tables * 256u;
         uint32_t lane = c % 32u;
         e.bias[c] = hf(fi_word_half(table, 32u + lane, 1));
-        /* A second table clamps at zero and its words' high halves (6.0). */
-        e.lo[c] = tables == 2 ? 0.0f : -BIG;
+        /* A second table clamps at [0, hi] (e.g. ReLU6); 1-table ReLU sets bit 0x0200 in table 1's low half. */
+        int relu = tables == 1 && (fi_word_half(table, 32u + lane, 0) & 0x0200u);
+        e.lo[c] = (tables == 2 || relu) ? 0.0f : -BIG;
         e.hi[c] = tables == 2 ? hf(fi_word_half(table + 256u, lane, 1)) : BIG;
     }
 }

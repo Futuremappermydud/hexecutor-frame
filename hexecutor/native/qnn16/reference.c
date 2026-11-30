@@ -42,6 +42,9 @@ void q16_conv1x1_reference(const Qnn16Conv1x1 *j) {
                             v = 0;
                         if (v > (float)hh)
                             v = (float)hh;
+                    } else if (j->tables == 1 && ((uint16_t)bw & 0x0200u)) {
+                        if (v < 0)
+                            v = 0;
                     }
                     _Float16 r = (_Float16)v;
                     memcpy(out + (((px / 2) * 32 + co) * 2 + px % 2) * 2u, &r, 2);
