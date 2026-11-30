@@ -44,7 +44,12 @@ int main(int argc, char** argv) {
     try {
         std::string models_dir, xrservice = "/persist/xrservice.json", device = "/persist/device_config.json", input;
         int max_pairs = 0, threads = 2;
-        bool quiet = false, check_cpu = false;
+        bool quiet = false, check_cpu = false, hybrid = false, async_detect = false;
+        double npu_budget = 0;
+        bool no_tentative_full = false, no_gate = false;
+        std::string tracker_overrides;
+        int fallback_threads = 2;
+        double max_wake_seconds = 1.0;
         std::string qnn16_dir;
 #ifdef NIRHANDS_QNN16
         hexecutor::Artifacts artifacts;
@@ -59,13 +64,21 @@ int main(int argc, char** argv) {
             else if (a == "--max-pairs") max_pairs = std::stoi(next());
             else if (a == "--threads") threads = std::stoi(next());
             else if (a == "--quiet") quiet = true;
+            else if (a == "--no-gate") no_gate = true;  // TrackerConfig::plausibility_gate = false
+            else if (a == "--tracker") tracker_overrides = next();  // diagnostics: "max_speed_mps=0,associate_m=0.2,..."
             else if (a == "--qnn16-dir") qnn16_dir = next();
             else if (a == "--check-cpu") check_cpu = true;
+            else if (a == "--hybrid") hybrid = true;
+            else if (a == "--async-detect") async_detect = true;  // TrackerConfig::async_detect
+            else if (a == "--no-tentative-when-full") no_tentative_full = true;  // TrackerConfig::tentative_when_full
+            else if (a == "--npu-budget") npu_budget = std::stod(next());  // Models::set_npu_fallback (--hybrid)
+            else if (a == "--fallback-threads") fallback_threads = std::stoi(next());  // ORT session 2 (--hybrid)  // second hand and detector on ORT (Models hybrid constructor)
 #ifdef NIRHANDS_QNN16
             else if (a == "--loader") artifacts.loader = next();
             else if (a == "--engine") artifacts.engine = next();
             else if (a == "--bootstrap") artifacts.bootstrap = next();
             else if (a == "--chunk-probe") artifacts.chunk_probe = next();
+            else if (a == "--max-wake-seconds") max_wake_seconds = std::stod(next());  // Artifacts::max_wake_seconds
 #endif
             else throw std::runtime_error("unknown argument " + a);
         }
@@ -100,6 +113,9 @@ int main(int argc, char** argv) {
                 const auto prefix = (std::filesystem::path(qnn16_dir) / name).string();
                 programs.push_back(hexecutor::load_qnn16_program(prefix + ".q16p", prefix + ".q16c"));
             }
+            const int kp_batch = (!programs[1].inputs.empty() && !programs[1].inputs[0].shape.empty())
+                                     ? int(programs[1].inputs[0].shape[0]) : 1;
+            artifacts.max_wake_seconds = max_wake_seconds;
             session = std::make_unique<hexecutor::Session>(std::move(programs), artifacts);
             if (check_cpu) {
                 cpu = std::make_shared<nirhands::Models>(models_dir, threads);
@@ -109,7 +125,7 @@ int main(int argc, char** argv) {
                         return *pending;
                     });
             }
-            models = std::make_shared<nirhands::Models>(models_dir, [&](size_t index, const std::vector<nirhands::Models::Buffer>& inputs,
+            nirhands::Models::Run runner = [&](size_t index, const std::vector<nirhands::Models::Buffer>& inputs,
                                                                        const nirhands::Geometry* geometry) {
                 // The pipeline runs two hands concurrently; one DSP session, one ORT slot and the
                 // difference counters are shared, so serialize the whole call.
@@ -130,30 +146,74 @@ int main(int argc, char** argv) {
                         note(0, reinterpret_cast<const float*>(out[0].data()), nhwc.data(), nhwc.size());
                 } else {
                     const int K = cpu->keypoint_size();
-                    const auto* nhwc = static_cast<const float*>(inputs[0].data);
                     std::vector<float> nchw(size_t(2) * K * K);
-                    for (int y = 0; y < K; ++y) for (int x = 0; x < K; ++x) for (int c = 0; c < 2; ++c)
-                        nchw[(c * K + y) * K + x] = nhwc[(y * K + x) * 2 + c];
+                    bool second_valid = false;
+                    if (cpu->npu_split()) {
+                        // split_v1 trunk inputs (mono16, crops_vm, mono8[, off_axis_map]); --check-cpu runs one hand
+                        // per call, so crops_vm [2,K,K,1] is already the [2,K,K] crop pair.
+                        if (inputs.size() < 3 || inputs[1].bytes != nchw.size() * sizeof(float))
+                            throw std::runtime_error("--check-cpu supports split programs with one hand per call");
+                        std::memcpy(nchw.data(), inputs[1].data, inputs[1].bytes);
+                        second_valid = *static_cast<const float*>(inputs[0].data) == 0;
+                    } else {
+                        const auto* nhwc = static_cast<const float*>(inputs[0].data);
+                        for (int y = 0; y < K; ++y) for (int x = 0; x < K; ++x) for (int c = 0; c < 2; ++c)
+                            nchw[(c * K + y) * K + x] = nhwc[(y * K + x) * 2 + c];
+                        second_valid = *static_cast<const float*>(inputs[1].data) != 0;
+                    }
                     float kp[2 * nirhands::kJoints], disp[nirhands::kJoints], vis[nirhands::kJoints];
                     if (!geometry) throw std::runtime_error("keypoint callback has no crop geometry");
-                    cpu->keypoints(0, nchw.data(), *static_cast<const float*>(inputs[1].data) != 0, *geometry, kp, disp, vis);
+                    cpu->keypoints(0, nchw.data(), second_valid, *geometry, kp, disp, vis);
                     // Decode the NPU outputs exactly as the pipeline will (a skeleton model's six raw
                     // outputs go through the host FK), then compare final values with the CPU's.
                     float nkp[2 * nirhands::kJoints], ndisp[nirhands::kJoints], nvis[nirhands::kJoints];
                     pending = &out;
-                    decoder->keypoints(0, nchw.data(), *static_cast<const float*>(inputs[1].data) != 0, *geometry, nkp, ndisp, nvis);
+                    decoder->keypoints(0, nchw.data(), second_valid, *geometry, nkp, ndisp, nvis);
                     pending = nullptr;
                     note(1, nkp, kp, 2 * nirhands::kJoints);
                     note(2, ndisp, disp, nirhands::kJoints);
                     note(3, nvis, vis, nirhands::kJoints);
                 }
                 return out;
-            });
+            };
+            if (hybrid && check_cpu) throw std::runtime_error("--hybrid and --check-cpu are exclusive");
+            models = hybrid ? std::make_shared<nirhands::Models>(models_dir, runner, threads, true, 2, fallback_threads)
+                            : std::make_shared<nirhands::Models>(models_dir, runner);
+            if (kp_batch > 1) models->set_npu_batch(kp_batch);
 #else
             throw std::runtime_error("built without NIRHANDS_QNN16");
 #endif
         }
-        nirhands::Pipeline pipe(rig, models);
+        if (npu_budget > 0) models->set_npu_fallback(npu_budget, max_wake_seconds);
+        nirhands::TrackerConfig tracker;
+        tracker.async_detect = async_detect;
+        tracker.tentative_when_full = !no_tentative_full;
+        tracker.plausibility_gate = !no_gate;
+        for (size_t pos = 0; pos < tracker_overrides.size();) {
+            const size_t end = std::min(tracker_overrides.find(',', pos), tracker_overrides.size());
+            const std::string kv = tracker_overrides.substr(pos, end - pos);
+            pos = end + 1;
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) throw std::runtime_error("bad --tracker entry " + kv);
+            const std::string k = kv.substr(0, eq);
+            const double v = std::stod(kv.substr(eq + 1));
+            if (k == "max_speed_mps") tracker.max_speed_mps = v;
+            else if (k == "associate_m") tracker.associate_m = v;
+            else if (k == "associate_radius") tracker.associate_radius = v;
+            else if (k == "max_jump_m") tracker.max_jump_m = v;
+            else if (k == "min_visibility") tracker.min_visibility = v;
+            else if (k == "max_unseen_visible_s") tracker.max_unseen_visible_s = v;
+            else if (k == "max_unmatched_detections") tracker.max_unmatched_detections = int(v);
+            else if (k == "reanchor_m") tracker.reanchor_m = v;
+            else if (k == "start_stereo_score") tracker.start_stereo_score = v;
+            else if (k == "min_forward_m") tracker.min_forward_m = v;
+            else if (k == "start_mono_score") tracker.start_mono_score = v;
+            else if (k == "confirm_visibility") tracker.confirm_visibility = v;
+            else if (k == "detect_every") tracker.detect_every = int(v);
+            else if (k == "tentative_when_full") tracker.tentative_when_full = v != 0;
+            else throw std::runtime_error("unknown --tracker key " + k);
+        }
+        nirhands::Pipeline pipe(rig, models, tracker);
         std::ifstream in(input, std::ios::binary);
         if (!in) throw std::runtime_error("cannot read " + input);
         const int W = 1056, H = 1024;
@@ -196,6 +256,11 @@ int main(int argc, char** argv) {
             if (max_pairs && n >= max_pairs) break;
         }
         std::cerr << "pairs " << n << " mean total_ms " << (n ? total / n : 0.0) << '\n';
+        if (npu_budget > 0) {
+            const auto f = models->fallback_stats();
+            std::cerr << "npu hand calls: npu " << f.npu << ", ORT after budget " << f.budget << ", ORT while busy "
+                      << f.busy << ", ORT predicted rotation " << f.predicted << '\n';
+        }
         const char* names[] = {"detector maps", "keypoints", "disparity", "visibility_logit"};
         for (int k = 0; k < 4; ++k)
             if (calls[k])
