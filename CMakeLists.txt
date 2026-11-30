@@ -76,11 +76,29 @@ if(FRAME_BUILD_TESTS)
         target_link_libraries(test_npu_layout PRIVATE onnxruntime Threads::Threads)
         set_property(TARGET test_npu_layout PROPERTY BUILD_RPATH "${ORT_ROOT}/lib")
         set(NPU_LAYOUT_SKELETON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-skeleton-models")
-        if(EXISTS "${NPU_LAYOUT_SKELETON_DIR}/manifest.json")
+        # Split NPU graph package: export_nirhands_onnx.py --npu-split-hands 2 --output .work/nirhands-models-full-v3-split
+        set(NPU_LAYOUT_SPLIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-models-full-v3-split")
+        if(EXISTS "${NPU_LAYOUT_SKELETON_DIR}/manifest.json" AND EXISTS "${NPU_LAYOUT_SPLIT_DIR}/heads.onnx")
+            add_test(NAME npu_layout COMMAND test_npu_layout "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-models" "${NPU_LAYOUT_SKELETON_DIR}" "${NPU_LAYOUT_SPLIT_DIR}")
+        elseif(EXISTS "${NPU_LAYOUT_SKELETON_DIR}/manifest.json")
             add_test(NAME npu_layout COMMAND test_npu_layout "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-models" "${NPU_LAYOUT_SKELETON_DIR}")
         else()
             add_test(NAME npu_layout COMMAND test_npu_layout "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-models")
         endif()
+    endif()
+    # Crop-angle input and projected temporal memory (packages: nirhands/tests/make_crop_angle_packages.py).
+    set(CROP_ANGLE_PACKAGES "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-crop-angle")
+    if(ORT_ROOT AND EXISTS "${ORT_ROOT}/include/onnxruntime_cxx_api.h" AND EXISTS "${CROP_ANGLE_PACKAGES}/temporal/manifest.json")
+        add_executable(test_crop_angle samples/hand-tracking/nirhands/tests/test_crop_angle.cpp
+            samples/hand-tracking/nirhands/src/pipeline.cpp
+            samples/hand-tracking/nirhands/src/skeleton.cpp
+            samples/hand-tracking/nirhands/src/geometry.cpp
+            samples/hand-tracking/nirhands/src/geometry_ops.cpp)
+        target_include_directories(test_crop_angle PRIVATE samples/hand-tracking/nirhands/include ${ORT_ROOT}/include)
+        target_link_directories(test_crop_angle PRIVATE ${ORT_ROOT}/lib)
+        target_link_libraries(test_crop_angle PRIVATE onnxruntime Threads::Threads)
+        set_property(TARGET test_crop_angle PROPERTY BUILD_RPATH "${ORT_ROOT}/lib")
+        add_test(NAME crop_angle COMMAND test_crop_angle "${CROP_ANGLE_PACKAGES}/frame" "${CROP_ANGLE_PACKAGES}/temporal")
     endif()
 endif()
 # Mercury stereo hand tracking (Monado port). Needs Eigen 3.3+ headers: a CMake

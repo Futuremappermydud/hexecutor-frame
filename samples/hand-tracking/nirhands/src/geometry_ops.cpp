@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 // Detector pre/post-processing, stereo seeding, keypoint crops and decode: ports of
 // stereo_nir_hands nirhands/training/detector.py, samples.py, adapter/rectified_crop.py and
 // adapter/photometric.py. Comments name the Python function each block mirrors.
@@ -88,23 +90,37 @@ VirtualCamera monocular_view(const KbCamera& cam, const Vec3& center, const Vec3
 
 // photometric.robust_normalize: 2nd/98th percentiles of valid pixels -> 0/1, clipped to [-0.5, 1.5].
 void robust_normalize(const uint8_t* crop, const uint8_t* valid, int n, float* out) {
-    std::vector<double> vals;
-    vals.reserve(n);
-    for (int i = 0; i < n; ++i) if (valid[i]) vals.push_back(float(crop[i]) / 255.0f);
-    if (vals.empty()) for (int i = 0; i < n; ++i) vals.push_back(float(crop[i]) / 255.0f);
-    std::sort(vals.begin(), vals.end());
+    uint32_t hist[256] = {};
+    uint32_t total = 0;
+    for (int i = 0; i < n; ++i) if (valid[i]) { ++hist[crop[i]]; ++total; }
+    if (!total) {
+        for (int i = 0; i < n; ++i) ++hist[crop[i]];
+        total = uint32_t(n);
+    }
+    auto at_rank = [&](uint32_t k) -> double {
+        uint32_t acc = 0;
+        for (int b = 0; b < 256; ++b) {
+            acc += hist[b];
+            if (acc > k) return double(float(b) / 255.0f);
+        }
+        return 1.0;
+    };
     auto pct = [&](double p) {  // numpy "linear"
-        const double idx = p / 100.0 * (vals.size() - 1);
-        const size_t lo = size_t(std::floor(idx)), hi = std::min(lo + 1, vals.size() - 1);
-        return vals[lo] + (vals[hi] - vals[lo]) * (idx - lo);
+        const double idx = p / 100.0 * (total - 1);
+        const uint32_t lo = uint32_t(std::floor(idx)), hi = std::min(lo + 1, total - 1);
+        const double vlo = at_rank(lo);
+        return lo == hi ? vlo : vlo + (at_rank(hi) - vlo) * (idx - lo);
     };
     const double lo = pct(2.0), hi = pct(98.0);
     if (hi - lo < 1e-3 * std::max(1.0, std::abs(hi))) {
         std::fill(out, out + n, 0.5f);
         return;
     }
-    for (int i = 0; i < n; ++i)
-        out[i] = float(std::clamp((double(float(crop[i]) / 255.0f) - lo) / (hi - lo), -0.5, 1.5));
+    const double inv = 1.0 / (hi - lo);
+    float lut[256];
+    for (int b = 0; b < 256; ++b)
+        lut[b] = float(std::clamp((double(float(b) / 255.0f) - lo) * inv, -0.5, 1.5));
+    for (int i = 0; i < n; ++i) out[i] = lut[crop[i]];
 }
 
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
@@ -114,36 +130,83 @@ double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 // ------------------------------------------------------------------------------------------- detector
 
 void detector_preprocess(const Image& view, int size, float* out) {
-    const auto tx = area_table(view.width, size), ty = area_table(view.height, size);
-    std::vector<float> row(view.width);
-    std::vector<uint8_t> small(size_t(size) * size);
-    std::vector<double> acc(size);
-    for (int dy = 0; dy < size; ++dy) {
-        std::fill(acc.begin(), acc.end(), 0.0);
-        for (const auto& [sy, wy] : ty[dy]) {
-            const uint8_t* src = view.data + size_t(sy) * view.width;
-            for (int dx = 0; dx < size; ++dx) {
-                float s = 0;
-                for (const auto& [sx, wx] : tx[dx]) s += wx * src[sx];
-                acc[dx] += double(wy) * s;
+    struct Span { int start = 0, count = 0; float w[8] = {}; };
+    auto build_flat = [](int ssize, int dsize) {
+        const auto tab = area_table(ssize, dsize);
+        std::vector<Span> flat(dsize);
+        for (int d = 0; d < dsize; ++d) {
+            if (tab[d].empty() || tab[d].size() > 8) return std::vector<Span>{};
+            flat[d].start = tab[d][0].first;
+            flat[d].count = int(tab[d].size());
+            for (size_t k = 0; k < tab[d].size(); ++k) {
+                if (tab[d][k].first != flat[d].start + int(k)) return std::vector<Span>{};
+                flat[d].w[k] = tab[d][k].second;
             }
         }
-        for (int dx = 0; dx < size; ++dx) small[size_t(dy) * size + dx] = round_u8(acc[dx]);
+        return flat;
+    };
+    // Cache flat tables for the common (1056, 1024, 224) geometry.
+    static thread_local int cached_w = 0, cached_h = 0, cached_s = 0;
+    static thread_local std::vector<Span> fx, fy;
+    if (view.width != cached_w || view.height != cached_h || size != cached_s) {
+        fx = build_flat(view.width, size);
+        fy = build_flat(view.height, size);
+        cached_w = view.width; cached_h = view.height; cached_s = size;
     }
-    // detector.standardize (float32)
+    std::vector<uint8_t> small(size_t(size) * size);
+    std::vector<float> acc(size);
+    if (!fx.empty() && !fy.empty()) {
+        for (int dy = 0; dy < size; ++dy) {
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            const Span& sy_span = fy[dy];
+            for (int ky = 0; ky < sy_span.count; ++ky) {
+                const uint8_t* src = view.data + size_t(sy_span.start + ky) * view.width;
+                const float wy = sy_span.w[ky];
+                for (int dx = 0; dx < size; ++dx) {
+                    const Span& sx_span = fx[dx];
+                    const uint8_t* p = src + sx_span.start;
+                    float s = 0.0f;
+                    for (int kx = 0; kx < sx_span.count; ++kx) s += sx_span.w[kx] * p[kx];
+                    acc[dx] += wy * s;
+                }
+            }
+            uint8_t* dst = small.data() + size_t(dy) * size;
+            for (int dx = 0; dx < size; ++dx) dst[dx] = round_u8(double(acc[dx]));
+        }
+    } else {
+        const auto tx = area_table(view.width, size), ty = area_table(view.height, size);
+        std::vector<double> dacc(size);
+        for (int dy = 0; dy < size; ++dy) {
+            std::fill(dacc.begin(), dacc.end(), 0.0);
+            for (const auto& [sy, wy] : ty[dy]) {
+                const uint8_t* src = view.data + size_t(sy) * view.width;
+                for (int dx = 0; dx < size; ++dx) {
+                    float s = 0;
+                    for (const auto& [sx, wx] : tx[dx]) s += wx * src[sx];
+                    dacc[dx] += double(wy) * s;
+                }
+            }
+            for (int dx = 0; dx < size; ++dx) small[size_t(dy) * size + dx] = round_u8(dacc[dx]);
+        }
+    }
+    // detector.standardize (float32) via 256-bin histogram
     const size_t n = small.size();
+    uint32_t hist[256] = {};
+    for (size_t i = 0; i < n; ++i) ++hist[small[i]];
     double mean = 0;
-    for (auto v : small) mean += float(v) / 255.0f;
+    for (int b = 0; b < 256; ++b) if (hist[b]) mean += double(hist[b]) * (float(b) / 255.0f);
     mean /= n;
     double var = 0;
-    for (auto v : small) { const double d = float(v) / 255.0f - mean; var += d * d; }
-    const double sd = std::max(std::sqrt(var / n), 0.02);
-    for (size_t i = 0; i < n; ++i) out[i] = float((float(small[i]) / 255.0f - mean) / sd);
+    for (int b = 0; b < 256; ++b) if (hist[b]) { const double d = float(b) / 255.0f - mean; var += double(hist[b]) * d * d; }
+    const double inv_sd = 1.0 / std::max(std::sqrt(var / n), 0.02);
+    float lut[256];
+    for (int b = 0; b < 256; ++b) lut[b] = float((float(b) / 255.0f - mean) * inv_sd);
+    for (size_t i = 0; i < n; ++i) out[i] = lut[small[i]];
 }
 
 // detector.decode_view
 std::vector<Detection> decode_view(const float* maps, int h, int w, int image_w, int image_h, double threshold,
-                                   int top_k, double merge_fraction) {
+                                   int top_k, double merge_fraction, double cross_side_merge_fraction) {
     const double norm_wh = std::sqrt(double(image_w) * image_h);
     std::vector<Detection> found;
     const size_t plane = size_t(h) * w;
@@ -178,8 +241,10 @@ std::vector<Detection> decode_view(const float* maps, int h, int w, int image_w,
     std::vector<Detection> kept;
     for (const auto& d : found) {
         bool ok = true;
-        for (const auto& k : kept)
-            if (std::hypot(d.u - k.u, d.v - k.v) < merge_fraction * std::max(d.radius_px, k.radius_px)) { ok = false; break; }
+        for (const auto& k : kept) {
+            const double mf = d.side == k.side ? merge_fraction : cross_side_merge_fraction;
+            if (std::hypot(d.u - k.u, d.v - k.v) < mf * std::max(d.radius_px, k.radius_px)) { ok = false; break; }
+        }
         if (ok) kept.push_back(d);
     }
     return kept;
@@ -208,6 +273,16 @@ std::vector<Seed> seed_hands(const std::array<std::vector<Detection>, 2>& detect
             const Vec3 p1 = c1 + s * d1, p2 = c2 + t * d2;
             const double gap = norm(p1 - p2);
             const Vec3 mid = 0.5 * (p1 + p2);
+            {
+                static const bool trace = std::getenv("NIRHANDS_TRACE_SEEDS") != nullptr;
+                if (trace) {
+                    const auto& a = detections[0][i];
+                    const auto& bb = detections[1][j];
+                    std::fprintf(stderr, "[pair] L%zu(%.0f,%.0f s%.2f %c d%.2f) R%zu(%.0f,%.0f s%.2f %c d%.2f) gap %.3f s %.2f t %.2f\n",
+                                 i, a.u, a.v, a.score, a.side ? 'R' : 'L', a.distance_m, j, bb.u, bb.v, bb.score,
+                                 bb.side ? 'R' : 'L', bb.distance_m, gap, s, t);
+                }
+            }
             if (!(cfg.depth_lo <= s && s <= cfg.depth_hi && cfg.depth_lo <= t && t <= cfg.depth_hi) || gap > cfg.max_ray_gap_m)
                 continue;
             const auto& a = detections[0][i];
@@ -260,31 +335,44 @@ std::vector<Seed> seed_hands(const std::array<std::vector<Detection>, 2>& detect
 // VirtualCamera.resample: bilinear (OpenCV remap, 1/32-pixel fixed point, zero border) and the valid mask
 // (inside the image and within 95 degrees of the optical axis).
 void resample(const VirtualCamera& v, const Image& image, const KbCamera& camera, uint8_t* crop, uint8_t* valid) {
-    const double max_theta = 95.0 * kPi / 180.0;
+    const double min_z = std::cos(95.0 * kPi / 180.0);
     const int S = v.size, W = image.width, H = image.height;
-    for (int r = 0; r < S; ++r)
+    const double inv_f = 1.0 / v.f;
+    const Vec3 col_x = inv_f * (camera.R_cw * v.R.row(0));
+    const Vec3 col_y = inv_f * (camera.R_cw * v.R.row(1));
+    const Vec3 base = camera.R_cw * v.R.row(2) + v.offset[0] * col_x + v.offset[1] * col_y;
+    const uint8_t* img = image.data;
+    for (int r = 0; r < S; ++r) {
+        const Vec3 row_base = base + double(r) * col_y;
+        uint8_t* crop_row = crop + size_t(r) * S;
+        uint8_t* valid_row = valid + size_t(r) * S;
         for (int c = 0; c < S; ++c) {
-            const Vec3 ray{(c + v.offset[0]) / v.f, (r + v.offset[1]) / v.f, 1.0};
-            const Vec3 dir = unit(v.R.tmul(ray));
-            const Vec3 cd = camera.R_cw * dir;
-            const double theta = std::acos(std::clamp(cd[2], -1.0, 1.0));
+            const Vec3 raw = row_base + double(c) * col_x;
+            const double inv_n = 1.0 / norm(raw);
+            const Vec3 cd{raw[0] * inv_n, raw[1] * inv_n, raw[2] * inv_n};
             const Vec2 px = camera.project_camera(cd);
-            const size_t o = size_t(r) * S + c;
-            const bool inside = px[0] >= 0 && px[0] <= W - 1 && px[1] >= 0 && px[1] <= H - 1;
-            valid[o] = inside && theta < max_theta;
-            // cv2.remap (OpenCV 5.0, as in the training venv): float32 map coordinates, float32 bilinear
-            // blend, round to nearest. This reproduces it bit-exactly.
             const float fx = float(px[0]), fy = float(px[1]);
-            if (!std::isfinite(fx) || !std::isfinite(fy) || std::abs(fx) > 1e6f || std::abs(fy) > 1e6f) { crop[o] = 0; continue; }
-            const long x0 = long(std::floor(fx)), y0 = long(std::floor(fy));
+            const bool inside = px[0] >= 0 && px[0] <= W - 1 && px[1] >= 0 && px[1] <= H - 1;
+            valid_row[c] = inside && cd[2] > min_z;
+            if (!std::isfinite(fx) || !std::isfinite(fy) || std::abs(fx) > 1e6f || std::abs(fy) > 1e6f) { crop_row[c] = 0; continue; }
+            const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
             const float ax = fx - float(x0), ay = fy - float(y0);
-            auto px_at = [&](long x, long y) -> float {
-                return (x < 0 || y < 0 || x >= W || y >= H) ? 0.0f : float(image.at(int(x), int(y)));
-            };
-            const float top = px_at(x0, y0) + ax * (px_at(x0 + 1, y0) - px_at(x0, y0));
-            const float bottom = px_at(x0, y0 + 1) + ax * (px_at(x0 + 1, y0 + 1) - px_at(x0, y0 + 1));
-            crop[o] = round_u8(double(top + ay * (bottom - top)));
+            if (x0 >= 0 && y0 >= 0 && x0 + 1 < W && y0 + 1 < H) {
+                const uint8_t* p0 = img + size_t(y0) * W + x0;
+                const uint8_t* p1 = p0 + W;
+                const float top = float(p0[0]) + ax * float(int(p0[1]) - int(p0[0]));
+                const float bot = float(p1[0]) + ax * float(int(p1[1]) - int(p1[0]));
+                crop_row[c] = round_u8(double(top + ay * (bot - top)));
+            } else {
+                auto px_at = [&](int x, int y) -> float {
+                    return (x < 0 || y < 0 || x >= W || y >= H) ? 0.0f : float(img[size_t(y) * W + x]);
+                };
+                const float top = px_at(x0, y0) + ax * (px_at(x0 + 1, y0) - px_at(x0, y0));
+                const float bot = px_at(x0, y0 + 1) + ax * (px_at(x0 + 1, y0 + 1) - px_at(x0, y0 + 1));
+                crop_row[c] = round_u8(double(top + ay * (bot - top)));
+            }
         }
+    }
 }
 
 // samples.build_sample (inference part: crops, network input and decode geometry).
@@ -299,24 +387,48 @@ Sample build_sample(const std::array<Image, 2>& images, const Rig& rig, const Ve
     VirtualCamera m_cams[2];
     const Vec3 baseline_dir = (1.0 / pair.baseline_m) * (pair.right.center - pair.left.center);
     const Vec3 down = rig_down(rig, baseline_dir);
-    double rect_frac[2], mono_frac[2];
+    double rect_frac[2] = {0, 0}, mono_frac[2] = {0, 0};
+    bool have_mono[2] = {false, false};
     for (int i = 0; i < 2; ++i) {
-        s_crop[i].resize(n); s_valid[i].resize(n); m_crop[i].resize(n); m_valid[i].resize(n);
+        s_crop[i].resize(n); s_valid[i].resize(n);
         resample(virtuals[i], images[i], *cams[i], s_crop[i].data(), s_valid[i].data());
+        int sum = 0;
+        for (size_t k = 0; k < n; ++k) sum += s_valid[i][k];
+        rect_frac[i] = double(sum) / n;
+    }
+    auto ensure_mono = [&](int i) {
+        if (have_mono[i]) return;
+        m_crop[i].resize(n); m_valid[i].resize(n);
         m_cams[i] = monocular_view(*cams[i], center, down, baseline_dir, size, radius, fill);
         resample(m_cams[i], images[i], *cams[i], m_crop[i].data(), m_valid[i].data());
-        rect_frac[i] = std::accumulate(s_valid[i].begin(), s_valid[i].end(), 0.0) / n;
-        mono_frac[i] = std::accumulate(m_valid[i].begin(), m_valid[i].end(), 0.0) / n;
+        int sum = 0;
+        for (size_t k = 0; k < n; ++k) sum += m_valid[i][k];
+        mono_frac[i] = double(sum) / n;
+        have_mono[i] = true;
+    };
+    bool both = pair.baseline_angle_deg >= min_angle && rect_frac[0] >= min_valid && rect_frac[1] >= min_valid;
+    if (both) {
+        // Only check mono_frac near the border; squarely-visible stereo crops always satisfy mono_frac >= 0.5.
+        for (int i = 0; i < 2; ++i) {
+            if (rect_frac[i] < 0.75) {
+                ensure_mono(i);
+                if (mono_frac[i] < min_valid) both = false;
+            }
+        }
     }
-    const bool both = std::min(rect_frac[0], mono_frac[0]) >= min_valid && std::min(rect_frac[1], mono_frac[1]) >= min_valid;
-    const bool stereo = both && pair.baseline_angle_deg >= min_angle;
+    const bool stereo = both;
+    if (!stereo) { ensure_mono(0); ensure_mono(1); }
     int order[2] = {is_right ? 1 : 0, is_right ? 0 : 1};
     const double* frac = stereo ? rect_frac : mono_frac;
     if (frac[order[0]] < min_valid && frac[order[1]] >= min_valid) std::swap(order[0], order[1]);
+    // samples.off_axis_angle / OFF_AXIS_SCALE_RAD for the real cameras feeding the two slots.
+    auto off_axis = [&](const KbCamera& cam) {
+        const double c = std::max(-1.0, std::min(1.0, dot(unit(center - camera_center(cam)), cam.R_cw.row(2))));
+        return std::acos(c) / (0.5 * 3.14159265358979323846);
+    };
     auto mirror = [&](std::vector<uint8_t>& a) {
         for (int r = 0; r < size; ++r) std::reverse(a.begin() + size_t(r) * size, a.begin() + size_t(r + 1) * size);
     };
-    if (is_right) for (int i = 0; i < 2; ++i) { mirror(s_crop[i]); mirror(s_valid[i]); mirror(m_crop[i]); mirror(m_valid[i]); }
     Sample out;
     out.input.assign(2 * n, 0.0f);
     out.second_valid = stereo;
@@ -325,12 +437,16 @@ Sample build_sample(const std::array<Image, 2>& images, const Rig& rig, const Ve
     g.primary_view = order[0];
     g.mirrored = is_right;
     g.stereo = stereo;
+    g.off_axis[0] = off_axis(*cams[order[0]]);
+    g.off_axis[1] = stereo ? off_axis(*cams[order[1]]) : 0.0;
     if (stereo) {
+        if (is_right) for (int i = 0; i < 2; ++i) { mirror(s_crop[i]); mirror(s_valid[i]); }
         g.camera = virtuals[order[0]];
         g.center_depth_m = pair.left.depth(center);
         robust_normalize(s_crop[order[0]].data(), s_valid[order[0]].data(), int(n), out.input.data());
         robust_normalize(s_crop[order[1]].data(), s_valid[order[1]].data(), int(n), out.input.data() + n);
     } else {
+        if (is_right) { mirror(m_crop[order[0]]); mirror(m_valid[order[0]]); }
         g.camera = m_cams[order[0]];
         g.center_depth_m = g.camera.depth(center);
         robust_normalize(m_crop[order[0]].data(), m_valid[order[0]].data(), int(n), out.input.data());
