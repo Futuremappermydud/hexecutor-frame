@@ -5,6 +5,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "hand_viewer_xr.hpp"
+#include "hand_pose_predictor.hpp"
 #include "openxr_geometry.hpp"
 #include <algorithm>
 #include <atomic>
@@ -135,6 +136,7 @@ struct HandViewerXr::Impl {
     std::atomic<bool> running{false};  // also read by headPoseAt on the worker
     mutable std::mutex capturePoseMutex;
     uint64_t spaceChanges=0;
+    XrTime localChangeTime=0;
     VkInstance vk_instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
@@ -431,9 +433,14 @@ struct HandViewerXr::Impl {
         XrResult result;
         while ((result=xrPollEvent(instance,&event))==XR_SUCCESS) {
             if (event.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) return false;
-            if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING &&
-                reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event)->referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL)
-                ++spaceChanges;
+            if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                const auto& change=*reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                    const std::lock_guard<std::mutex> lock(capturePoseMutex);
+                    localChangeTime=change.changeTime;
+                    ++spaceChanges;
+                }
+            }
             if (event.type==XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
                 const auto& change=*reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&event);
                 currentRate=change.toDisplayRefreshRate;
@@ -524,6 +531,8 @@ struct HandViewerXr::Impl {
         if (XR_FAILED(convertTime(instance,&when,&time)) || !locate(time,pose,requireTracked)) return false;
         out.orientation={pose.orientation.x,pose.orientation.y,pose.orientation.z,pose.orientation.w};
         out.position={pose.position.x,pose.position.y,pose.position.z};
+        out.xr_time=time>=localChangeTime ? time : 0;
+        out.space_generation=spaceChanges;
         return true;
     }
     // Lit spheres at joints and cylinders along bones, in LOCAL space.
@@ -568,14 +577,23 @@ struct HandViewerXr::Impl {
         const size_t count=std::min(scene.hands.size(),size_t(kMaxHands));
         for (size_t h=0;h<count;++h) {
             const auto& hand=scene.hands[h];
-            std::array<Vec3,26> joint;
-            bool finite=true;
             if (hand.joint_count!=21 && hand.joint_count!=26) continue;
-            for (int i=0;i<hand.joint_count;++i) {
-                joint[i]=hand.joints[i];
-                if (!scene.local_space) joint[i]=rotate(head.orientation,joint[i])+Vec3{head.position.x,head.position.y,head.position.z};
-                finite=finite && std::isfinite(joint[i][0]+joint[i][1]+joint[i][2]);
+            auto joint=hand.joints;
+            if (scene.local_space && hand.joint_count==21 && hand.reprojection) {
+                if (scene.reprojection_space!=spaceChanges) continue;
+                const double age=double(display-hand.reprojection->captureTime())*1e-9;
+                const auto predicted=hand.reprojection->predict(age,scene.reprojection_max_seconds);
+                for (size_t i=0;i<predicted.size();++i) {
+                    const auto& p=predicted[i];
+                    joint[i]={float(p.x),float(p.y),float(p.z)};
+                }
+            } else if (!scene.local_space) {
+                for (int i=0;i<hand.joint_count;++i)
+                    joint[i]=rotate(head.orientation,joint[i])+Vec3{head.position.x,head.position.y,head.position.z};
             }
+            bool finite=true;
+            for (int i=0;i<hand.joint_count;++i)
+                finite=finite && std::isfinite(joint[i][0]+joint[i][1]+joint[i][2]);
             if (!finite) continue;
             const uint32_t joint_color=hand.right?rgba(110,215,255):rgba(255,180,90);
             const uint32_t tip_color=hand.right?rgba(200,245,255):rgba(255,230,170);

@@ -4,6 +4,8 @@
 
 `frame_nir_hand_viewer` consumes the local `FRNIR001` raw tracking-camera stream and draws the native NIR pipeline's 21 joints per hand in the same transparent OpenXR layer. A reader keeps the newest complete pair, inference runs on a worker, and results expire 500 ms after capture, including inference time. The viewer exits when the stream ends. Capture timestamps are converted from `CLOCK_MONOTONIC_RAW` for capture-time world locking.
 
+Velocity reprojection is enabled by default with `--predict-reproj`. The worker updates an adaptive rigid-palm and finger predictor for each track using raw joints in OpenXR LOCAL space. Each rendered frame evaluates the predictor at OpenXR's predicted display time and preserves the tracked bone lengths. `--predict-max-ms` limits extrapolation to 0–75 ms (default 75). Extrapolation fades between 80 and 160 ms without an accepted measurement, and an update gap over 80 ms resets the track's predictor. Use `--no-predict-reproj` to compare with the pipeline's smoothed joints. The viewer also uses those joints when the capture pose is unavailable.
+
 Build on Frame from `depth-runtime/` with `make nir-hand-viewer NIR_ORT=/home/steamos/nirhands-viewer/ort OPENXR_INCLUDE=/path/to/openxr-sdk/include`. Then run `./scripts/run_nir_hand_viewer.sh --models /home/steamos/nirhands-viewer/models` in an SSH terminal with a TTY; the launcher asks for sudo credentials to run the read-only capture helper. `FRAME_NIR_CAPTURE` overrides its default path `/tmp/nirhands-live/stream_nir_pairs`. `--threads N` and `--seconds N` are available for bounded checks. Inference threads use available CPUs 2–7 when affinity can be set. Ctrl-C stops the viewer and closes the capture pipe.
 
 ### NIR capture, inference and display timing (2026-11-22)
