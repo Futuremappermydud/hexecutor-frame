@@ -26,9 +26,12 @@ void write_tensor(const std::filesystem::path &path, const hexecutor::Bytes &dat
 }
 
 void run(const std::filesystem::path &socket, const std::string &encoder, size_t first,
-         size_t count, const std::filesystem::path &source, const std::filesystem::path &destination) {
+         size_t count, const std::filesystem::path &source, const std::filesystem::path &destination,
+         bool sparse_high) {
     if ((encoder != "pe" && encoder != "ie") || first >= stages || count == 0 || count > stages - first)
         throw std::runtime_error("invalid encoder or block range");
+    if (sparse_high && encoder != "pe")
+        throw std::runtime_error("sparse high patches require the PE encoder");
 
     const size_t patches = encoder == "pe" ? 35 : 1;
     std::vector<std::string> names;
@@ -54,18 +57,32 @@ void run(const std::filesystem::path &socket, const std::string &encoder, size_t
         if (stream.input_bytes != expected || stream.output_bytes != expected)
             throw std::runtime_error("encoder block tensor size mismatch: " + spec.graph);
         double dsp_ms = 0;
+        size_t processed = 0;
         for (size_t i = 0; i < patches; ++i) {
+            if (sparse_high && i < 25 && ((i / 5) % 2 || (i % 5) % 2))
+                continue;
             auto result = client.wait(client.submit(stream, {{tokens[i].data(), tokens[i].size()}}));
             if (result.status != hexecutor::broker::Status::ok || result.outputs.size() != 1 ||
                 result.outputs.front().size() != token_bytes)
                 throw std::runtime_error(spec.graph + ": " + result.error);
             dsp_ms += result.dsp_ms;
+            ++processed;
             tokens[i] = std::move(result.outputs.front());
             if (encoder == "pe" && i < 25 && (block == 5 || block == 11))
                 write_tensor(destination / (names[i] + (block == 5 ? "-latent0.f32" : "-latent1.f32")), tokens[i]);
         }
+        if (sparse_high) {
+            for (size_t i = 0; i < 25; ++i) {
+                if (!((i / 5) % 2 || (i % 5) % 2))
+                    continue;
+                const size_t representative = ((i / 5) / 2 * 2) * 5 + ((i % 5) / 2 * 2);
+                tokens[i] = tokens[representative];
+                if (block == 5 || block == 11)
+                    write_tensor(destination / (names[i] + (block == 5 ? "-latent0.f32" : "-latent1.f32")), tokens[i]);
+            }
+        }
         client.close(stream);
-        std::cout << spec.graph << " patches " << patches << " DSP " << dsp_ms << " ms\n";
+        std::cout << spec.graph << " patches " << processed << "/" << patches << " DSP " << dsp_ms << " ms\n";
     }
     for (size_t i = 0; i < patches; ++i)
         write_tensor(destination / (names[i] + ".f32"), tokens[i]);
@@ -73,12 +90,12 @@ void run(const std::filesystem::path &socket, const std::string &encoder, size_t
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 7) {
-        std::cerr << "usage: sharp_blocks BROKER_SOCKET pe|ie FIRST COUNT INPUT_DIRECTORY OUTPUT_DIRECTORY\n";
+    if (argc != 7 && !(argc == 8 && std::string(argv[7]) == "--pe-high-grid=3")) {
+        std::cerr << "usage: sharp_blocks BROKER_SOCKET pe|ie FIRST COUNT INPUT_DIRECTORY OUTPUT_DIRECTORY [--pe-high-grid=3]\n";
         return 2;
     }
     try {
-        run(argv[1], argv[2], number(argv[3]), number(argv[4]), argv[5], argv[6]);
+        run(argv[1], argv[2], number(argv[3]), number(argv[4]), argv[5], argv[6], argc == 8);
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;
