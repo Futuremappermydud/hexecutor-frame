@@ -21,18 +21,20 @@ has_arg() {
 }
 
 extra_args=()
-DEFAULT_MODELS="${FRAME_NIR_MODELS:-/home/steamos/nirhands-viewer/models}"
-DEFAULT_QNN16_DIR="${FRAME_NIR_QNN16_DIR:-/home/steamos/nirhands-npu/run/v4}"
+DEFAULT_MODELS="${FRAME_NIR_MODELS:-/home/steamos/nirhands-skel/run/models-full-v3}"
+DEFAULT_QNN16_DIR="${FRAME_NIR_QNN16_DIR:-/home/steamos/nirhands-skel/run/q16-full-v3}"
 DEFAULT_LOADER="${FRAME_NIR_LOADER:-${FRAME_DSP_LOADER:-/home/steamos/hexecutor-hand-viewer/dsp/qd_loader.elf}}"
-DEFAULT_ENGINE="${FRAME_NIR_ENGINE:-/home/steamos/nirhands-npu/run/v4/engine-noprof.elf}"
+DEFAULT_ENGINE="${FRAME_NIR_ENGINE:-/home/steamos/nirhands-skel/run/q16-full-v3/engine.elf}"
 DEFAULT_BOOTSTRAP="${FRAME_NIR_BOOTSTRAP:-/home/steamos/hexecutor-hand-viewer/dsp/bootstrap4.elf}"
 DEFAULT_CHUNK_PROBE="${FRAME_NIR_CHUNK_PROBE:-/home/steamos/hexecutor-hand-viewer/dsp/chunk_probe.elf}"
 
-use_cdsp=false
+use_cdsp=true
 filtered_args=()
 for arg in "$@"; do
     if [[ "$arg" == "--cdsp" ]]; then
         use_cdsp=true
+    elif [[ "$arg" == "--cpu" ]]; then
+        use_cdsp=false
     else
         filtered_args+=("$arg")
     fi
@@ -59,6 +61,17 @@ if [[ "$use_cdsp" == "true" ]] || has_arg "--qnn16-dir" "${filtered_args[@]}"; t
         extra_args+=(--chunk-probe "$DEFAULT_CHUNK_PROBE")
     fi
 fi
+
+# SteamVR runs an app without its own setting at steamvr.defaultPerAppRefreshRate (72 Hz on Frame) and refuses
+# XR_FB_display_refresh_rate requests, so set this binary's per-app rate: 120 Hz is 4 display frames per 30 Hz camera
+# frame (72 Hz holds results for 2 or 3 frames in turn). NIR_REFRESH=0 leaves SteamVR's setting alone.
+refresh="${NIR_REFRESH:-120}"
+vrcmd=/opt/steamvr/bin/linuxarm64/vrcmd
+if [[ "$refresh" != 0 && -x "$vrcmd" ]]; then
+    "$vrcmd" --set-settings-float "system.generated.openxr.frame hand joints.frame_nir_hand_viewer.preferredRefreshRate" "$refresh" >/dev/null 2>&1 ||
+        echo "warning: could not set the SteamVR per-app refresh rate" >&2
+fi
+if ! has_arg "--refresh-rate" "${filtered_args[@]}"; then extra_args+=(--refresh-rate "$refresh"); fi
 
 sudo -v
 # The reader closes the pipe on normal viewer shutdown; SIGPIPE is expected in

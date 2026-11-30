@@ -6,6 +6,41 @@
 
 Build on Frame from `depth-runtime/` with `make nir-hand-viewer NIR_ORT=/home/steamos/nirhands-viewer/ort OPENXR_INCLUDE=/path/to/openxr-sdk/include`. Then run `./scripts/run_nir_hand_viewer.sh --models /home/steamos/nirhands-viewer/models` in an SSH terminal with a TTY; the launcher asks for sudo credentials to run the read-only capture helper. `FRAME_NIR_CAPTURE` overrides its default path `/tmp/nirhands-live/stream_nir_pairs`. `--threads N` and `--seconds N` are available for bounded checks. Inference threads use available CPUs 2–7 when affinity can be set. Ctrl-C stops the viewer and closes the capture pipe.
 
+### NIR capture, inference and display timing (2026-11-22)
+
+- **Inference starts when a pair arrives.** The reader wakes the worker through a condition variable. Stdin gets a 1 MB pipe, and pair buffers are reused. If a pair arrives while the worker is busy and is then replaced by a newer one, it is counted as `not inferred`.
+- **The scene is latched late.** `HandViewerXr::render(SceneSource)` takes the newest result after `xrWaitFrame`, `xrBeginFrame` and the swapchain waits. Before this change it was taken ahead of `xrWaitFrame`, so a result could wait almost a full display period for nothing.
+- **`--latch-wait-ms` (2 ms) holds a frame for a due result.** When the running step is due within the wait, the render thread holds the frame for it.
+- **The async DSP detector runs after the step publishes.** On the pure-DSP path with `--async-detect`, the detector and keypoint programs share one session. The pipeline launches the detector first, so on detector frames the keypoints used to queue behind it (step p90 32 ms vs p50 21 ms). Its seeds are still used by the next step. `--no-defer-detector` restores the old order.
+- **The head pose is taken at mid-exposure.** The `FRNIR001` timestamps are V4L2 end-of-readout times. `--exposure-offset-ms` (12) moves the head pose for world locking to mid-exposure, from the IR yaw viewer's 12.5 ms pose-offset optimum on the same cameras.
+- **SteamVR sets the display rate, not the app.** An app without a per-app setting runs at `steamvr.defaultPerAppRefreshRate`, which is 72 Hz on Frame. At 72 Hz, 30 Hz results are held for 2 or 3 frames in turn. SteamVR also refuses `XR_FB_display_refresh_rate` requests for any rate but the current one, and lists only that one. `run_nir_hand_viewer.sh` therefore sets the binary's per-app `preferredRefreshRate` with `vrcmd`: `NIR_REFRESH`, default 120, which is 4 display frames per camera frame. The viewer still asks through the extension, with `--refresh-rate` (120; 0 = no request).
+- **A `[timing]` line every 60 results** gives:
+  - the result rate, camera gaps and pairs not inferred;
+  - display rate and dropped (late) display frames;
+  - p50/p90 for stamp→arrival, queue and step (head-pose lookup and `Pipeline::step`);
+  - publish→latch, with held/gave-up latch waits;
+  - latch→predicted display, and exposure→display.
+
+  Exposure→display assumes the 12 ms offset. The existing `latency=` log line is unchanged: V4L2 stamp to publish.
+
+`depth-runtime/scripts/pace_nir_pairs.py` replays a raw recording at its recorded 30 Hz, restamped as live, so the timing can be measured in the headset without the capture helper or sudo. `--render-hidden` renders while the session is not visible, which is the case when nobody wears the headset. `--early-latch` restores the old latch point for A/B comparison.
+
+Paced replay of `full-v2-20261116-0459` (full_v3 QNN16, pure DSP, `--async-detect`), median of 13 two-second windows:
+
+| Configuration | Step p50/p90 | Publish→latch | Latch→display | Exposure→display p50/p90 |
+| --- | --- | --- | --- | --- |
+| Before: 72 Hz, early latch, detector alongside (run without the offset; 12 ms added) | 17.7 / 26.9 ms | 6.5 ms | 47.5 ms | 88 / 99 ms |
+| 72 Hz, late latch, 2 ms latch wait | 20.6 / 31.8 | 6.9 | 35.4 | 81 / 95 |
+| 120 Hz, early latch | 18.1 / 27.5 | 3.8 | 33.3 | 70 / 78 |
+| 120 Hz, late latch | 20.6 / 30.3 | 5.1 | 25.9 | 66 / 74 |
+| 120 Hz, late latch, detector deferred, 2 ms latch wait | 18.1 / 20.2 | 1.9 | 25.7 | 59 / 59 |
+
+- **Phase sets the absolute numbers.** Step times vary by a few ms between runs of the same frames. At 120 Hz the camera-to-display phase is stable, so exposure→display takes one value per run (59–67 ms, set by where the replay starts against vsync) and slips by whole 8.3 ms frames when a step runs long.
+- **Deferring the detector removed most slips.** p90 equalled p50 in 11 of 13 windows, against 8–17 ms above p50 without deferral.
+- **The latch wait helps a little.** It held 60 results and gave up 43 times out of ~780, and added no late frames.
+- **Latch→display is SteamVR's prediction horizon.** It is ~3 display periods, and is now the largest single term.
+- **The stamp→arrival figures do not cover live capture.** They come from the pacer's pipe. The live capture helper's 1 ms poll and copy are not covered by this replay.
+
 The default is native tracking with ONNX Runtime on the CPU. Pass `--qnn16-dir DIR` to run both networks on the CDSP with `nirhands_detector.{q16p,q16c}` and `nirhands_keypoints.{q16p,q16c}`. Supply matching `--loader`, `--engine`, `--bootstrap` and `--chunk-probe` files, and pass `--models` for model metadata and decoding. This mode reports inference errors to the caller. Both dense heatmap and skeleton programs have Frame evidence. [Model workflow and recorded results](../model-development/nir-hand-tracking.md)
 
 ## Color and Mercury viewer
@@ -24,7 +59,7 @@ The viewer supports two skeletal topologies:
 
 Each hand's model-relative metric landmarks are translated so they project onto its image landmarks (least squares in the rectified pinhole camera). Joints then go through the calibrated rectified-camera-to-head transform. In Mercury, joint positions are provided in left rectified camera coordinates and calibrated stereo baseline.
 
-The worker locates OpenXR VIEW space in LOCAL at the capture timestamp via `XR_KHR_convert_timespec_time` and transforms joints into world space using quaternion rotations (`rotate(q, v)`). Head motion during capture, inference, and display therefore does not drag or swim the hands. If the extension or pose is unavailable, joints fall back to head space and follow the display pose. The `[Hands]` log reports `world_locked` and `capture_to_publish_ms`.
+The worker locates OpenXR VIEW space in LOCAL at the capture timestamp via `XR_KHR_convert_timespec_time` and transforms joints into world space using quaternion rotations (`rotate(q, v)`). Head motion during capture, inference, and display therefore does not drag or swim the hands. If the extension or pose is unavailable, joints fall back to head space and follow the display pose. The `[Hands]` log reports `world_locked` and `capture_to_publish_ms`. `frame_nir_hand_viewer` passes that capture-time pose to `Pipeline::step`, so the One-Euro joint filter runs in LOCAL space; filtering in the head frame made the skeleton lag the hand by centimetres when the head turned (simulated 20 mm at 90°/s, 0 mm in LOCAL). `--head-frame-smoothing` restores the old filter for comparison.
 
 The renderer draws into one transparent per-eye projection layer at the runtime's recommended size, with depth testing. It keeps two frames in flight and does not wait on the CPU for the frame it just submitted. Precompiled SPIR-V shaders are loaded from `depth-runtime/shaders/hand_joints.{vert,frag}.spv`.
 

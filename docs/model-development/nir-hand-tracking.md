@@ -82,6 +82,12 @@ acceleration 1.29 mm vs 1.96 for full_v2. Launch on the Frame: `~/nirhands-skel/
 (main-branch viewer in `~/nirhands-skel/main-viewer`). Not yet run live in the headset. The 60 s wake relies on
 XRService keeping its controller FeatureNN off the CDSP (see the hexecutor operations notes).
 
+## Capture → inference → display alignment (2026-11-22)
+
+The in-headset viewer now starts inference when a pair arrives and latches the scene after `xrWaitFrame`. It runs the async DSP detector after the step publishes, so on detector frames the keypoints no longer wait behind it. It takes the head pose at mid-exposure (V4L2 stamp − 12 ms). SteamVR also gave the viewer 72 Hz, which holds 30 Hz results unevenly; the launcher now sets the per-app rate to 120 Hz with `vrcmd`.
+
+In a paced replay at 120 Hz, exposure→display was 59–67 ms p50, with p90 within one display frame of it. Under the old timing it was 88 / 99 ms. Step p90 fell from ~30 to ~21–25 ms with the same keypoint programs. The largest remaining term is SteamVR's ~26 ms latch→display horizon. Measurements, flags and the replay method: [viewer timing](../runtime/hand-tracking-viewer.md#nir-capture-inference-and-display-timing-2026-11-22). Frame build: `~/nirhands-sync` → `~/nirhands-skel/main-viewer/bin/frame_nir_hand_viewer-sync1122`. Launchers: `~/nirhands-skel/run_viewer_full_v3_sync.sh` (live) and `check_sync_timing.sh` (paced replay, no sudo). Not yet run live with the camera.
+
 ## Split NPU graph for umetrack-trunk models (2026-11-22)
 
 The deployed full_v3 program lost most of its CDSP time outside the convolutions:
