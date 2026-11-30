@@ -408,33 +408,57 @@ def decode(path, output, graph_name=None, legacy_names=True):
             node['inputs'] = r.words(ni)
             node['outputs'] = [tensors.tensor(r, seq) for _ in range(no)]
             if modern and node['type_name'] == '@BlockZap' and r.pos != end:
-                # 2.25+: a mode word, mask words ending in 0, then block addresses ending in 0.
-                node['zap_mode'] = r.word()
-                mask = []
-                while (w := r.word()) != 0:
-                    mask.append(w)
-                node['zap_mask'] = mask
-                blocks = []
-                while (w := r.word()) != 0:
-                    blocks.append(w)
-                node['zap_blocks'] = blocks
-                # Tables: a header word (code << 16 | copy << 15 | n), then n
-                # block addresses. With the copy bit set they are n (source,
-                # destination) pairs: the source block is copied to the
-                # destination, whose code region is then cleared.
-                tables, i = [], 0
-                while i < len(blocks):
-                    head = blocks[i]
-                    pairs = bool(head & 0x8000)
-                    n = (head & 0x7fff) * (2 if pairs else 1)
-                    if not n or head >> 24 or i + 1 + n > len(blocks):
-                        raise DecodeError(f'bad @BlockZap table header {head:#x}')
-                    words = blocks[i + 1:i + 1 + n]
-                    if pairs:
-                        tables.append(dict(code=(head >> 16) & 0xff, blocks=words[1::2], sources=words[0::2]))
-                    else:
-                        tables.append(dict(code=(head >> 16) & 0xff, blocks=words))
-                    i += 1 + n
+                # 2.25+: a word giving the byte length of the rest of the record
+                # (kept as zap_mode), then mask words, then tables ending in 0.
+                # FP16 and W8A16 records end the mask with a 0 word. W8A8
+                # records have a one-word mask (a fill pattern, 0x15151515
+                # observed) and no separator, so split at the first mask
+                # length whose remainder parses as tables.
+                node['zap_mode'] = length = r.word()
+                if length % 4 or r.pos + length > end:
+                    raise DecodeError(f'bad @BlockZap payload length {length:#x}')
+                payload = r.words(length // 4)
+                if not payload or payload[-1] != 0:
+                    raise DecodeError('@BlockZap payload does not end in 0')
+
+                def zap_tables(blocks):
+                    # Tables: a header word (code << 16 | copy << 15 | n), then n
+                    # block addresses. With the copy bit set they are n (source,
+                    # destination) pairs: the source block is copied to the
+                    # destination, whose code region is then cleared.
+                    tables, i = [], 0
+                    while i < len(blocks):
+                        head = blocks[i]
+                        pairs = bool(head & 0x8000)
+                        n = (head & 0x7fff) * (2 if pairs else 1)
+                        if not n or head >> 24 or i + 1 + n > len(blocks):
+                            return None
+                        words = blocks[i + 1:i + 1 + n]
+                        if pairs:
+                            tables.append(dict(code=(head >> 16) & 0xff, blocks=words[1::2], sources=words[0::2]))
+                        else:
+                            tables.append(dict(code=(head >> 16) & 0xff, blocks=words))
+                        i += 1 + n
+                    return tables
+
+                tables, separated = None, True
+                if 0 in payload[:-1]:
+                    m = payload.index(0)
+                    rest = payload[m + 1:-1]
+                    tables = zap_tables(rest)
+                if tables is None:
+                    separated = False
+                    for m in range(1, len(payload) - 1):
+                        rest = payload[m:-1]
+                        tables = zap_tables(rest)
+                        if tables is not None and all(t['code'] for t in tables):
+                            break
+                        tables = None
+                if tables is None:
+                    raise DecodeError(f'bad @BlockZap tables {[hex(w) for w in payload]}')
+                node['zap_mask'] = payload[:m]
+                node['zap_separator'] = separated
+                node['zap_blocks'] = rest
                 node['zap_tables'] = tables
             if r.pos != end:
                 raise DecodeError(f'{end-r.pos} trailing bytes')
