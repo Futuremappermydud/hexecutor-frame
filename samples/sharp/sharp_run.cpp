@@ -122,6 +122,7 @@ std::string block_id(int block) {
 
 struct Pipeline {
     fs::path work, image, camera, models, launcher, clients, dsp, q16;
+    bool sparse_high = false;
     fs::path socket() const { return work / "broker.sock"; }
 
     void bind_workspace() const {
@@ -133,6 +134,8 @@ struct Pipeline {
             identity += input.string() + "\n" + std::to_string(fs::file_size(input)) + "\n" +
                         std::to_string(timestamp.count()) + "\n";
         }
+        if (sparse_high)
+            identity += "pe-high-grid=3\n";
         if (fs::exists(path)) {
             std::ifstream in(path);
             const std::string saved((std::istreambuf_iterator<char>(in)), {});
@@ -208,8 +211,9 @@ struct Pipeline {
     void region_tiles(const std::string &output, const std::string &graph_name,
                       const fs::path &packages, const std::string &name, const std::string &stage,
                       const std::string &tile, const std::string &mode, const fs::path &source) const {
-        // Each row has three edge/interior graph shapes. Keep their session
-        // open while the three regions are written, within the broker's limit.
+        // The delta head fits three region graphs in one device session. Larger
+        // decoder stages can exceed the resident-memory limit when grouped.
+        const bool batch_row = graph_name == "sharp-gaussian-head-delta";
         for (char row : {'0', '1', '2'}) {
             std::vector<Graph> graphs;
             std::vector<Args> commands;
@@ -221,6 +225,11 @@ struct Pipeline {
                              stage, std::string{row, col}, tile};
                 if (!mode.empty())
                     command.push_back(mode);
+                if (!batch_row) {
+                    broker({graph(graph_name + "-" + region, packages / region / name)},
+                           false, std::move(command));
+                    continue;
+                }
                 graphs.push_back(graph(graph_name + "-" + region, packages / region / name));
                 commands.push_back(std::move(command));
             }
@@ -240,9 +249,12 @@ struct Pipeline {
             const std::string next = "tokens-" + encoder + "-" + id;
             const std::string label = "sharp-" + encoder + (norm ? "-norm" : "-block-" + id);
             const fs::path prefix = models / encoder / id;
+            Args command{"sharp_blocks", socket().string(), encoder, std::to_string(block), "1",
+                         (work / previous).string(), (work / next).string()};
+            if (sparse_high && encoder == "pe")
+                command.push_back("--pe-high-grid=3");
             run_phase(next, {graph(label, norm ? prefix : prefix / "program", !norm)}, !norm,
-                      {"sharp_blocks", socket().string(), encoder, std::to_string(block), "1",
-                       (work / previous).string(), (work / next).string()});
+                      std::move(command));
             if (encoder == "pe" && block > 0 && !norm)
                 for (int i = 0; i < 35; ++i)
                     fs::remove(work / previous / ("pe-" + std::to_string(i) + ".f32"));
@@ -352,8 +364,8 @@ struct Pipeline {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 9) {
-        std::cerr << "usage: sharp_run WORK IMAGE.ppm CAMERA.txt MODELS BROKER CLIENTS FLOAT_DSP Q16_ENGINE\n";
+    if (argc != 9 && !(argc == 10 && std::string(argv[9]) == "--pe-high-grid=3")) {
+        std::cerr << "usage: sharp_run WORK IMAGE.ppm CAMERA.txt MODELS BROKER CLIENTS FLOAT_DSP Q16_ENGINE [--pe-high-grid=3]\n";
         return 2;
     }
     std::signal(SIGINT, on_signal);
@@ -361,7 +373,7 @@ int main(int argc, char **argv) {
     try {
         Pipeline{fs::absolute(argv[1]), fs::canonical(argv[2]), fs::canonical(argv[3]),
                  fs::canonical(argv[4]), fs::canonical(argv[5]), fs::canonical(argv[6]),
-                 fs::canonical(argv[7]), fs::canonical(argv[8])}.run();
+                 fs::canonical(argv[7]), fs::canonical(argv[8]), argc == 10}.run();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
