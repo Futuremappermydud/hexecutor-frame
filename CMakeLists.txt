@@ -112,6 +112,22 @@ if(FRAME_BUILD_TESTS)
         add_test(NAME crop_angle COMMAND test_crop_angle "${CROP_ANGLE_PACKAGES}/frame" "${CROP_ANGLE_PACKAGES}/temporal")
     endif()
 endif()
+# Native V12 student heads (replaces heads.onnx of split_v10_opt packages; no ONNX Runtime).
+add_library(nirhands_v12_heads samples/hand-tracking/nirhands/src/v12_heads.cpp
+    samples/hand-tracking/nirhands/src/v12_kernels.cpp)
+target_include_directories(nirhands_v12_heads PUBLIC samples/hand-tracking/nirhands/include)
+target_link_libraries(nirhands_v12_heads PUBLIC Threads::Threads)
+# No implicit FMA contraction in the scalar decode: GCC's default (fast) moved one degenerate palm fit past the
+# 0.01 mm parity bar against heads.onnx. The NEON kernels use explicit FMA intrinsics either way.
+target_compile_options(nirhands_v12_heads PRIVATE -O3 -ffp-contract=off -Wall -Wextra)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND NOT APPLE)
+    # fp16 vector arithmetic for the F16 GEMM (Frame: Cortex-A720/X4, ARMv9.2).
+    target_compile_options(nirhands_v12_heads PRIVATE -march=armv8.2-a+fp16)
+endif()
+add_executable(v12_heads_bench samples/hand-tracking/nirhands/tools/v12_heads_bench.cpp)
+target_link_libraries(v12_heads_bench PRIVATE nirhands_v12_heads)
+target_compile_options(v12_heads_bench PRIVATE -O2 -Wall -Wextra)
+set_target_properties(v12_heads_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # Mercury stereo hand tracking (Monado port). Needs Eigen 3.3+ headers: a CMake
 # Eigen3 package, or MERCURY_EIGEN_INCLUDE pointing at an unpacked Eigen tree.
 set(MERCURY_EIGEN_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/external/eigen"
