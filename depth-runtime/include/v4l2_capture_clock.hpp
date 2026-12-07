@@ -33,6 +33,9 @@ public:
     // Newest capture whose end of readout is at or before `monotonicNs`.
     std::optional<V4l2Capture> atOrBefore(int64_t monotonicNs) const;
     const std::string& description() const { return description_; }
+    // Process whose camera node this clock duplicated. Close the clock as soon as it exits: the duplicate
+    // keeps its V4L2 queue alive, and a restarted owner then fails VIDIOC_STREAMON with EBUSY.
+    int ownerPid() const { return ownerPid_; }
 
     static int64_t monotonicNs();
     // CLOCK_MONOTONIC - CLOCK_MONOTONIC_RAW now, from the tightest of a few paired reads.
@@ -42,6 +45,7 @@ public:
 
 private:
     int fd_ = -1;
+    int ownerPid_ = 0;
     std::string description_;
     mutable std::mutex mutex_;
     static constexpr int kHistory = 64;

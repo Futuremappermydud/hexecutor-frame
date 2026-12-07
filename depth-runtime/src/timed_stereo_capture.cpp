@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <vector>
+#include <string>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <unistd.h>
@@ -90,11 +94,30 @@ struct TimedStereoCapture::Vk {
         const float priority = 1.f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qci.queueFamilyIndex = family; qci.queueCount = 1; qci.pQueuePriorities = &priority;
-        const char* dexts[] = {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        std::vector<const char*> dexts = {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
                                VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
                                VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME};
+        // FRAME_CAPTURE_GPU_PRIORITY=low: our copies yield to vrcompositor on the GPU. At 30 Hz full-frame
+        // capture its real-time render thread otherwise stalled past RLIMIT_RTTIME (SIGXCPU, 2026-12-03).
+        VkDeviceQueueGlobalPriorityCreateInfoEXT globalPriority{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT};
+        const char* wantPriority = std::getenv("FRAME_CAPTURE_GPU_PRIORITY");
+        if (wantPriority && std::string(wantPriority) == "low") {
+            uint32_t n = 0; vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> exts(n); vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, exts.data());
+            const bool have = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties& e) {
+                return !std::strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME); });
+            if (have) {
+                globalPriority.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT;
+                qci.pNext = &globalPriority;
+                dexts.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+                std::cout << "[TimedStereoCapture] GPU queue global priority LOW" << std::endl;
+            } else {
+                std::cout << "[TimedStereoCapture] VK_EXT_global_priority unavailable; default GPU priority" << std::endl;
+            }
+        }
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-        dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.enabledExtensionCount = 6; dci.ppEnabledExtensionNames = dexts;
+        dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = uint32_t(dexts.size()); dci.ppEnabledExtensionNames = dexts.data();
         check(vkCreateDevice(phys, &dci, nullptr, &device), "vkCreateDevice");
         vkGetDeviceQueue(device, family, 0, &queue);
         vkGetPhysicalDeviceMemoryProperties(phys, &mem);
@@ -258,6 +281,9 @@ void TimedStereoCapture::run() {
     std::vector<int> all(total);
     for (int i = 0; i < total; ++i) all[i] = i;
     int64_t lastProbeNs = 0;
+    // FRAME_CAPTURE_PROBE_US: pause between ring probes (default 500). Each probe copies two strips of every slot.
+    const char* probeEnv = std::getenv("FRAME_CAPTURE_PROBE_US");
+    const int probeIntervalUs = probeEnv ? std::max(100, std::atoi(probeEnv)) : 500;
 
     const auto complete = [&](Ring& ring, int s) {
         auto& slot = ring.slots[s];
@@ -301,10 +327,11 @@ void TimedStereoCapture::run() {
     try {
         while (true) {
             bool want, wantUV;
+            int64_t target, settle;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (stop_) return;
-                want = want_; wantUV = wantUV_;
+                want = want_; wantUV = wantUV_; target = wantTargetNs_; settle = wantSettleNs_;
             }
             left_->clock->poll(); right_->clock->poll();
             const int64_t t0 = V4l2CaptureClock::monotonicNs();
@@ -321,7 +348,9 @@ void TimedStereoCapture::run() {
             }
             if (want) {
                 // Newest sequence completed in both rings and newer than the last delivered.
+                // Default: newest sequence completed in both rings. With a target: the one closest to it.
                 int bl = -1, br = -1; uint32_t best = 0; uint64_t newer = 0;
+                int64_t bestError = INT64_MAX; bool reachedTarget = false;
                 for (int a = 0; a < int(left_->slots.size()); ++a) {
                     const auto& l = left_->slots[a];
                     if (!l.complete || !l.sequence || l.sequence <= lastDelivered_) continue;
@@ -329,10 +358,18 @@ void TimedStereoCapture::run() {
                         const auto& r = right_->slots[b];
                         if (r.complete && r.sequence == l.sequence) {
                             ++newer;
-                            if (l.sequence > best) { best = l.sequence; bl = a; br = b; }
+                            if (!target) {
+                                if (l.sequence > best) { best = l.sequence; bl = a; br = b; }
+                                continue;
+                            }
+                            if (l.eofNs >= target) reachedTarget = true;
+                            const int64_t err = l.eofNs > target ? l.eofNs - target : target - l.eofNs;
+                            if (err < bestError) { bestError = err; best = l.sequence; bl = a; br = b; }
                         }
                     }
                 }
+                // A frame still being written could be closer; wait for it until the settle deadline.
+                if (target && bl >= 0 && !reachedTarget && probeMid < target + settle) bl = -1;
                 if (bl >= 0) {
                     auto& l = left_->slots[bl]; auto& r = right_->slots[br];
                     const int64_t c0 = V4l2CaptureClock::monotonicNs();
@@ -385,7 +422,7 @@ void TimedStereoCapture::run() {
                     continue;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+            std::this_thread::sleep_for(std::chrono::microseconds(probeIntervalUs));
         }
     } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -395,14 +432,24 @@ void TimedStereoCapture::run() {
 }
 
 bool TimedStereoCapture::acquire(TimedStereoPair& out, int timeoutMs, bool includeUV) {
+    return acquireNearest(out, 0, 0, timeoutMs, includeUV);
+}
+
+bool TimedStereoCapture::acquireNearest(TimedStereoPair& out, int64_t targetEofNs, int64_t settleNs, int timeoutMs,
+                                        bool includeUV) {
     std::unique_lock<std::mutex> lock(mutex_);
     want_ = true; wantUV_ = includeUV; ready_ = false;
+    wantTargetNs_ = targetEofNs; wantSettleNs_ = settleNs;
     const bool ok = cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] { return ready_ || !error_.empty() || stop_; });
-    want_ = false;
+    want_ = false; wantTargetNs_ = 0;
     if (!ok || !ready_) return false;
     ready_ = false;
     out = result_;
     return true;
+}
+
+std::vector<int> TimedStereoCapture::ownerPids() const {
+    return {left_->clock->ownerPid(), right_->clock->ownerPid()};
 }
 
 TimedStereoStats TimedStereoCapture::stats() const {

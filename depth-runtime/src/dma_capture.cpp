@@ -129,7 +129,28 @@ bool DMACapture::initialize(pid_t compositorPid, int rightFd, int leftFd) {
             };
             return nonzero(m_detile.leftY()) && nonzero(m_detile.rightY());
         };
-        const bool first = active(m_localRightFds), second = active(m_localLeftFds);
+        bool first = active(m_localRightFds), second = active(m_localLeftFds);
+        if (first && second) {
+            // Both hold images, e.g. a pool left over from before the camera owner restarted (standby,
+            // CameraSwitch taking the module). Keep the one whose pixels are still changing.
+            const auto changing = [&](const std::vector<int>& pool) {
+                const std::vector<int> r(pool.begin(), pool.begin() + 4), l(pool.begin() + 4, pool.end());
+                if (!m_detile.importStereoGroups(l, r) || !m_detile.copyYPlanes(false)) return false;
+                uint64_t before[2 * VkYDetile::kMaxSlots];
+                for (int i = 0; i < VkYDetile::kMaxSlots; ++i) {
+                    before[i] = m_detile.slotHash(true, i);
+                    before[VkYDetile::kMaxSlots + i] = m_detile.slotHash(false, i);
+                }
+                usleep(60000);  // several frames at 60 Hz
+                if (!m_detile.copyYPlanes(false)) return false;
+                for (int i = 0; i < VkYDetile::kMaxSlots; ++i)
+                    if (before[i] != m_detile.slotHash(true, i) || before[VkYDetile::kMaxSlots + i] != m_detile.slotHash(false, i))
+                        return true;
+                return false;
+            };
+            first = changing(m_localRightFds);
+            second = changing(m_localLeftFds);
+        }
         if (first == second) {
             std::cerr << "[DMACapture] Ambiguous 16-buffer camera pools; refusing to guess eye pairing" << std::endl;
             release();
@@ -190,6 +211,18 @@ bool DMACapture::captureFrame(bool includeUV, bool leftOnly) {
         return true;
     }
     return m_detile.copyYPlanes(includeUV, leftOnly);
+}
+
+bool DMACapture::captureNearest(int64_t targetEofNs, int64_t settleNs, int timeoutMs, bool includeUV) {
+    if (!m_isReady || !m_timed) return false;
+    TimedStereoPair pair;
+    if (!m_timed->acquireNearest(pair, targetEofNs, settleNs, timeoutMs, includeUV)) {
+        const auto error = m_timed->error();
+        if (!error.empty()) std::cerr << "[DMACapture] timed capture error: " << error << std::endl;
+        return false;
+    }
+    m_timedPair = pair;
+    return true;
 }
 
 // In timed mode the "hash" is the shared camera sequence: equal values mean the same frame.

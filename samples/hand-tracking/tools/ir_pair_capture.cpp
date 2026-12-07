@@ -77,6 +77,9 @@ struct IrPairCapture::Impl {
     int pidfd = -1;
     Cam left, right;
     std::string error;
+    ExposureMode mode;
+
+    explicit Impl(ExposureMode exposureMode) : mode(exposureMode) {}
 
     static void reset(Cam& cam) {
         for (auto& entry : cam.maps) munmap(const_cast<uint8_t*>(entry.second.data), entry.second.size);
@@ -153,7 +156,7 @@ struct IrPairCapture::Impl {
         return stillHolds(cam, frame);
     }
 
-    // Records every newly finished frame with a sampled brightness.
+    // Sample brightness only when needed to distinguish alternating exposures.
     void poll(Cam& cam) {
         for (uint32_t i = 0; i < VIDEO_MAX_FRAME; i++) {
             v4l2_buffer b;
@@ -162,20 +165,22 @@ struct IrPairCapture::Impl {
             if (!b.timestamp.tv_sec || (b.flags & V4L2_BUF_FLAG_QUEUED)) continue;
             const int64_t ts = int64_t(b.timestamp.tv_sec) * 1000000000ll + int64_t(b.timestamp.tv_usec) * 1000ll;
             if (ts <= cam.lastTs) continue;
-            Mapping map;
-            if (!mapBuffer(cam, pl[0].m.fd, map)) continue;
-            const size_t lastRowEnd = size_t(pl[0].data_offset) + cam.stride * (kH - 1) + kW;
-            if (lastRowEnd > map.size) continue;
-            const uint8_t* src = map.data + pl[0].data_offset;
-            int64_t sum = 0, count = 0;
-            for (int y = 0; y < kH; y += 16)
-                for (int x = 0; x < kW; x += 16, ++count) sum += src[cam.stride * y + x];
             Seen seen;
             seen.ts = ts;
             seen.seq = b.sequence;
             seen.index = i;
-            seen.mean = float(double(sum) / double(count));
-            if (!stillHolds(cam, seen)) continue;
+            if (mode == ExposureMode::Alternating) {
+                Mapping map;
+                if (!mapBuffer(cam, pl[0].m.fd, map)) continue;
+                const size_t lastRowEnd = size_t(pl[0].data_offset) + cam.stride * (kH - 1) + kW;
+                if (lastRowEnd > map.size) continue;
+                const uint8_t* src = map.data + pl[0].data_offset;
+                int64_t sum = 0, count = 0;
+                for (int y = 0; y < kH; y += 16)
+                    for (int x = 0; x < kW; x += 16, ++count) sum += src[cam.stride * y + x];
+                seen.mean = float(double(sum) / double(count));
+                if (!stillHolds(cam, seen)) continue;
+            }
             auto where = cam.recent.begin();
             while (where != cam.recent.end() && where->ts < ts) ++where;
             cam.recent.insert(where, seen);
@@ -196,14 +201,15 @@ struct IrPairCapture::Impl {
 
     int64_t lastPairTs = 0;
 
-    bool newestLongPair() {
+    bool newestPair() {
         poll(left);
         poll(right);
         for (auto l = left.recent.rbegin(); l != left.recent.rend(); ++l) {
             if (l->ts <= lastPairTs) return false;
-            if (!isLong(left, *l)) continue;
+            if (mode == ExposureMode::Alternating && !isLong(left, *l)) continue;
             for (const Seen& r : right.recent) {
-                if (std::llabs(l->ts - r.ts) < 1000000ll && isLong(right, r)) {
+                if (std::llabs(l->ts - r.ts) < 1000000ll &&
+                    (mode == ExposureMode::Continuous || isLong(right, r))) {
                     left.pending = *l;
                     right.pending = r;
                     lastPairTs = l->ts;
@@ -215,7 +221,7 @@ struct IrPairCapture::Impl {
     }
 };
 
-IrPairCapture::IrPairCapture() : impl_(std::make_unique<Impl>()) {}
+IrPairCapture::IrPairCapture(ExposureMode mode) : impl_(std::make_unique<Impl>(mode)) {}
 IrPairCapture::~IrPairCapture() {
     if (impl_) impl_->reset();
 }
@@ -285,19 +291,24 @@ bool IrPairCapture::initialize() {
 bool IrPairCapture::grab(Pair& out, int timeoutMs, bool copyPixels) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (impl_->newestLongPair()) {
-            out.left.clear();
-            out.right.clear();
+        if (impl_->newestPair()) {
             out.leftSeq = impl_->left.pending.seq;
             out.rightSeq = impl_->right.pending.seq;
             out.leftTsNs = impl_->left.pending.ts;
             out.rightTsNs = impl_->right.pending.ts;
             out.leftMonotonicNs = out.leftTsNs + V4l2CaptureClock::monotonicMinusRawNs();
-            if (!copyPixels || fetchPixels(out)) return true;
+            if (!copyPixels) {
+                out.left.clear();
+                out.right.clear();
+                return true;
+            }
+            if (fetchPixels(out)) return true;
+            out.left.clear();
+            out.right.clear();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    impl_->error = "no matched long-exposure IR pair";
+    impl_->error = impl_->mode == ExposureMode::Alternating ? "no matched long-exposure IR pair" : "no matched IR pair";
     return false;
 }
 
@@ -317,7 +328,7 @@ struct IrPairCapture::Impl {
     std::string error{"IrPairCapture requires Linux V4L2 and pidfd_getfd"};
 };
 
-IrPairCapture::IrPairCapture() : impl_(std::make_unique<Impl>()) {}
+IrPairCapture::IrPairCapture(ExposureMode) : impl_(std::make_unique<Impl>()) {}
 IrPairCapture::~IrPairCapture() = default;
 bool IrPairCapture::initialize() { return false; }
 const std::string& IrPairCapture::lastError() const { return impl_->error; }

@@ -21,6 +21,8 @@ public:
 
     // RGB consumers use the default; depth-only consumers can skip chroma.
     bool captureFrame(bool includeUV = true, bool leftOnly = false);
+    // Timed mode only (FRAME_CAPTURE_TIMING=v4l2): the pair whose end of readout is closest to targetEofNs.
+    bool captureNearest(int64_t targetEofNs, int64_t settleNs, int timeoutMs, bool includeUV = true);
 
     const uint8_t* getLeftBuffer() const;
     const uint8_t* getRightBuffer() const;
@@ -44,6 +46,12 @@ public:
     // kernel end-of-readout times. Null in the legacy hash-selected mode.
     const TimedStereoPair* timedPair() const { return m_timed && m_timedPair.valid ? &m_timedPair : nullptr; }
     bool timedMode() const { return bool(m_timed); }
+    // vrcompositor plus, in timed mode, the camera-node owners. Release as soon as any exits.
+    std::vector<int> ownerPids() const {
+        std::vector<int> p{int(m_compositorPid)};
+        if (m_timed) for (int q : m_timed->ownerPids()) p.push_back(q);
+        return p;
+    }
     TimedStereoStats timedStats() const { return m_timed ? m_timed->stats() : TimedStereoStats{}; }
 
 private:
