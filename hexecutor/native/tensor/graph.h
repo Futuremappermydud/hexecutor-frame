@@ -283,6 +283,12 @@ typedef struct {
     HxGraphConfig graph[HXFG_MAX_GRAPHS];
     uint32_t state, state_bytes; /* Persistent state region in private DDR lease */
 } HxSessionConfig;
+/* Tensor bootstrap arena fields, outside the engine configuration and entry sync.
+ * The host may publish the token only when the private engine image stays
+ * immutable across wakes. The bootstrap owns the previous code-size word. */
+#define HXFG_BOOT_IMMUTABLE_CODE_OFFSET 3520u
+#define HXFG_BOOT_PREV_CODE_SIZE_OFFSET 3524u
+#define HXFG_BOOT_IMMUTABLE_CODE_TOKEN 0x314d4d49u
 struct HxFp16Plan;
 typedef struct {
     const HxHeader *header;

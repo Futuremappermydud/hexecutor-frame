@@ -26,6 +26,9 @@ static const uint8_t qds_boot_features[12] __attribute__((used)) = {'Q','D','B',
 #include "tensor/graph.h"
 static const char hx_boot_feature[] __attribute__((used))="HXTBOOT1";
 static const uint8_t hx_boot_window[] __attribute__((used)) = QDO_WINDOW_FEATURE;
+#if QDS_PRESERVE_VTCM
+static const char hx_immutable_code_feature[] __attribute__((used))="HXBOOTREUSE1";
+#endif
 #define boot_config_valid(c) hx_session_config_valid((const HxSessionConfig *)(c))
 #define boot_code_bytes(c) (((const HxSessionConfig *)(c))->code_bytes)
 #define boot_config_error(c) (!boot_config_valid(c))
@@ -165,7 +168,18 @@ __attribute__((section(".text.entry"))) void payload(void) {
         while(!err && !qds_entry_all_arrived(sync+8,entry_sequence,QDS_WORKER_SLOTS))
             if(cycles()>arrival_deadline)err=10;
 #endif
-        if(!err)err=qdo_map(map);
+        int reuse_clean=0;
+#if defined(HEXECUTOR_TENSOR_BOOT) && QDS_PRESERVE_VTCM
+        volatile uint32_t *code_size=(volatile uint32_t *)(ARENA+HXFG_BOOT_PREV_CODE_SIZE_OFFSET);
+        /* A completed unmap cleaned the previous private mappings. The
+         * host keeps the same private backing and never rewrites engine code. */
+        reuse_clean=!err && !map->active && map->clean==QDO_CLEAN_SIG &&
+            lease->magic==QDVT_MAGIC && lease->phase==2 && !lease->error &&
+            *code_size==boot_code_bytes(cfg) &&
+            *(volatile uint32_t *)(ARENA+HXFG_BOOT_IMMUTABLE_CODE_OFFSET)==HXFG_BOOT_IMMUTABLE_CODE_TOKEN;
+        *code_size=0;
+#endif
+        if(!err)err=qdo_map_with_clean_reuse(map,reuse_clean);
 #if QDS_PRESERVE_VTCM
         for(uint32_t i=0;i<sizeof *lease/4;i++)((uint32_t *)lease)[i]=0;
         timing[0]=timing[1]=0;
@@ -188,10 +202,15 @@ __attribute__((section(".text.entry"))) void payload(void) {
         if(!err) {
             volatile uint32_t *w=(volatile uint32_t *)QDS_WORK_L2;
             for(uint32_t i=0;i<sizeof(QdsWork)/4;i++)w[i]=0;
-            for(uint32_t p=QDO_BASE;p<QDO_BASE+boot_code_bytes(cfg);p+=32) {
-                __asm__ volatile("dcinva(%0)\n icinva(%0)"::"r"(p):"memory");
+            if(!reuse_clean) {
+                for(uint32_t p=QDO_BASE;p<QDO_BASE+boot_code_bytes(cfg);p+=32) {
+                    __asm__ volatile("dcinva(%0)\n icinva(%0)"::"r"(p):"memory");
+                }
             }
             __asm__ volatile("isync":::"memory");
+#if defined(HEXECUTOR_TENSOR_BOOT) && QDS_PRESERVE_VTCM
+            *code_size=boot_code_bytes(cfg);
+#endif
         }
         sync[QDS_SYNC_ERROR]=err;
         __asm__ volatile("barrier":::"memory");sync[0]=a[2];

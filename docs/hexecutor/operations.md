@@ -30,6 +30,8 @@ The language-model client has a different memory-size requirement. Loading its l
 
 The host acquires exclusive DSP access, checks service/eye state, verifies memory ownership and package identity, installs loader/payload state, then enters the guarded session. During a run, work publication and completion are explicit. Normal shutdown drains active work, restores borrowed state, clears callback registration, and resumes the eye client only when restoration is safe.
 
+QNN16 keeps the transport lock and the eye pause from the chunk-map probe through inference startup. After the probe completes and the firmware returns to idle, the host withdraws its callback, clears the probe arena, and installs the inference bootstrap under the same lock. The standalone chunk-map probe still closes and restores the eye client when it finishes.
+
 Changing the payload requires instruction-cache maintenance. The fixed loader implements that for its supported range. Replacing a live loader or treating apparently zero firmware memory as a general executable allocator is outside the validated contract.
 
 Keep `dsp_service` alive. One custom inference client runs at a time. Ordinary sessions pause eye tracking; only the broker's Gazenet adapter may keep the eye client running while serving or explicitly yielding its stock requests. A depth worker and the chat client cannot claim the same DSP resources concurrently.

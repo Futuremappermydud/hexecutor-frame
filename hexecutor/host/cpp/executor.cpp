@@ -11,22 +11,92 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <sstream>
+#include <system_error>
 #include <utility>
 #ifdef __linux__
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #endif
 extern "C" void nprg2_sha256(const void *, uint32_t, uint8_t[32]);
 
 namespace hexecutor {
 using namespace detail;
+
+namespace {
+struct VtcmFingerprint {
+    uint32_t xor_words = 0;
+    uint32_t weighted_sum = 0;
+};
+constexpr uint32_t vtcm_snapshot_rows = (8u << 20) / 128;
+
+VtcmFingerprint fingerprint_rows(const uint8_t *snapshot, uint32_t begin, uint32_t end) {
+#if defined(__linux__) && defined(__aarch64__)
+    uint32x4_t xor_words = vdupq_n_u32(0), weighted_sum = vdupq_n_u32(0);
+    for (uint32_t row = begin; row < end; ++row) {
+        const auto *words = reinterpret_cast<const uint32_t *>(snapshot + row * 128);
+        const auto lo = vld1q_u32_x4(words);
+        const auto hi = vld1q_u32_x4(words + 16);
+        const auto xor_lo = veorq_u32(veorq_u32(lo.val[0], lo.val[1]), veorq_u32(lo.val[2], lo.val[3]));
+        const auto xor_hi = veorq_u32(veorq_u32(hi.val[0], hi.val[1]), veorq_u32(hi.val[2], hi.val[3]));
+        const auto sum_lo = vaddq_u32(vaddq_u32(lo.val[0], lo.val[1]), vaddq_u32(lo.val[2], lo.val[3]));
+        const auto sum_hi = vaddq_u32(vaddq_u32(hi.val[0], hi.val[1]), vaddq_u32(hi.val[2], hi.val[3]));
+        xor_words = veorq_u32(xor_words, veorq_u32(xor_lo, xor_hi));
+        weighted_sum = vmlaq_n_u32(weighted_sum, vaddq_u32(sum_lo, sum_hi), row + 1);
+    }
+    const auto xor_pair = veor_u32(vget_low_u32(xor_words), vget_high_u32(xor_words));
+    return {vget_lane_u32(xor_pair, 0) ^ vget_lane_u32(xor_pair, 1), vaddvq_u32(weighted_sum)};
+#else
+    VtcmFingerprint hash;
+    for (uint32_t row = begin; row < end; ++row) {
+        uint32_t sum = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto word = get<uint32_t>(snapshot, row * 128 + i * 4);
+            hash.xor_words ^= word;
+            sum += word;
+        }
+        hash.weighted_sum += sum * (row + 1);
+    }
+    return hash;
+#endif
+}
+
+VtcmFingerprint fingerprint_snapshot(const uint8_t *snapshot) {
+#if defined(__linux__) && defined(__aarch64__)
+    // The write-combined mapping is read-latency limited. Independent readers
+    // keep more requests in flight while the transport still owns the backup.
+    constexpr uint32_t reader_count = 4;
+    constexpr uint32_t rows_per_reader = vtcm_snapshot_rows / reader_count;
+    try {
+        std::array<std::future<VtcmFingerprint>, reader_count - 1> readers;
+        for (uint32_t i = 0; i < readers.size(); ++i)
+            readers[i] = std::async(std::launch::async, fingerprint_rows, snapshot,
+                                    (i + 1) * rows_per_reader, (i + 2) * rows_per_reader);
+        auto hash = fingerprint_rows(snapshot, 0, rows_per_reader);
+        for (auto &reader : readers) {
+            const auto part = reader.get();
+            hash.xor_words ^= part.xor_words;
+            hash.weighted_sum += part.weighted_sum;
+        }
+        return hash;
+    } catch (const std::system_error &) {
+        // Futures join before falling back to one reader.
+    }
+#endif
+    return fingerprint_rows(snapshot, 0, vtcm_snapshot_rows);
+}
+} // namespace
+
 size_t TensorSpec::bytes() const {
     require(!name.empty(), "tensor name is empty");
     size_t size = 0;
@@ -80,9 +150,16 @@ void Program::validate() const {
 Bytes read_file(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
     require(bool(file), "cannot open " + path.string());
-    Bytes data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    require(!file.bad() && data.size() <= UINT32_MAX,
-            "cannot read supported file range: " + path.string());
+    // Procfs and sysfs also use this reader, so do not rely on a file size or seek.
+    Bytes data;
+    std::array<char, 64 * 1024> block;
+    do {
+        file.read(block.data(), block.size());
+        const auto count = size_t(file.gcount());
+        if (file.bad() || count > UINT32_MAX - data.size())
+            throw std::runtime_error("cannot read supported file range: " + path.string());
+        data.insert(data.end(), block.data(), block.data() + count);
+    } while (file);
     return data;
 }
 std::string sha256(const Bytes &data) {
@@ -287,6 +364,7 @@ struct Session::Impl {
     bool high_constants = false, low_q16_spill = false;
     uint32_t cursor = 1 << 20, allocation_limit = (32u << 20) - 128, commands = 0;
     bool preserving = false, l2 = false, fourth = false, closed = false, initialized = false;
+    bool bootstrap_reuses_code = false;
     static bool feature(const Bytes &b, const std::string &s) {
         return std::search(b.begin(), b.end(), s.begin(), s.end()) != b.end();
     }
@@ -333,6 +411,7 @@ struct Session::Impl {
                 }
             }
             auto boot = read_file(artifacts.bootstrap);
+            bootstrap_reuses_code = feature(boot, "HXBOOTREUSE1");
             require(feature(boot, "HXTBOOT1") && feature(boot, std::string("QDBOOT01\1\0\0\0", 12)),
                     "Q16P backend requires the preserving tensor bootstrap");
             fourth = feature(boot, std::string("QDTHRD51\1\0\0\0", 12));
@@ -505,13 +584,13 @@ struct Session::Impl {
         if (qnn16) {
             bool restored = true;
             try {
-                verify_chunk_map(artifacts, &restored);
+                transport = open_verified_qnn16_transport(artifacts, fourth, restored);
             } catch (...) {
                 if (!restored)
                     lease.retain_size_on_release();
                 throw;
             }
-            open_transport();
+            transport->set_exit_check([this] { verify_exit(true); });
         }
         void *mapped = mmap(nullptr, mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         require(mapped != MAP_FAILED, "cannot map cdsp_mem");
@@ -639,6 +718,10 @@ struct Session::Impl {
             auto *arena = transport->arena();
             std::memset(arena, 0, 32768);
             std::memcpy(arena + 4096, &tensor_config, sizeof(tensor_config));
+            // The default QNN16 window is pinned and its engine is installed
+            // once above. Older bootstraps still use their ordinary path.
+            if (qnn16 && engine_window_mb == 128 && bootstrap_reuses_code)
+                put<uint32_t>(arena, HXFG_BOOT_IMMUTABLE_CODE_OFFSET, HXFG_BOOT_IMMUTABLE_CODE_TOKEN);
             initialized = true;
             return;
         }
@@ -862,17 +945,9 @@ struct Session::Impl {
                 transport->retain("VTCM restoration not verified");
                 throw std::runtime_error("VTCM lease restoration failed");
             }
-            uint32_t hx = 0, hs = 0;
-            for (uint32_t row = 0; row < (8u << 20) / 128; row++) {
-                uint32_t sum = 0;
-                for (unsigned i = 0; i < 32; i++) {
-                    auto word = get<uint32_t>(memory, (96u << 20) + row * 128 + i * 4);
-                    hx ^= word;
-                    sum += word;
-                }
-                hs += sum * (row + 1);
-            }
-            if (hx != get<uint32_t>(a, 3328 + 44) || hs != get<uint32_t>(a, 3328 + 48)) {
+            const auto hash = fingerprint_snapshot(memory + (96u << 20));
+            if (hash.xor_words != get<uint32_t>(a, 3328 + 44) ||
+                hash.weighted_sum != get<uint32_t>(a, 3328 + 48)) {
                 transport->retain("VTCM snapshot fingerprint mismatch");
                 throw std::runtime_error("VTCM fingerprint mismatch");
             }

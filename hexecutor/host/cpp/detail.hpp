@@ -39,6 +39,7 @@ class Transport {
     void submit(const std::function<void(uint32_t)> &prepare,
                 std::chrono::microseconds expected = std::chrono::microseconds(0));
     void invoke(const std::function<void(uint32_t)> &prepare, const std::function<void()> &collect);
+    void prepare_inference_after_probe(const Artifacts &, bool fourth_worker);
     void stop();
     /* Held by the session while it prepares inputs and reads results, so the
      * wake watchdog cannot end a wake in between. Recursive with submit. */
@@ -60,4 +61,6 @@ class Transport {
     std::unique_ptr<Impl> impl_;
 };
 void verify_chunk_map(const Artifacts &, bool *restored = nullptr);
+std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &, bool fourth_worker,
+                                                        bool &restored);
 } // namespace hexecutor::detail
