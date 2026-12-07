@@ -56,6 +56,14 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef struct {
+    uint32_t parameters[4];
+    uint8_t scalar[256], packed[256];
+} Q16A8Lut;
+struct Q16A8LutCache {
+    Q16A8Lut tables[8];
+    uint32_t count, next;
+};
 /* Structural check for one op of kind Q16_A8_FIRST..Q16_KIND_END-1; 1 accepts. */
 int q16_a8_op_ok(const Q16Program *, const Q16Op *);
 /* Scratch bytes the op needs from `cursor` (128-byte aligned). */
@@ -67,6 +75,17 @@ uint32_t q16_a8_exec(Q16Exec *, const Q16Op *, uint8_t *cursor);
 #define Q16_A8_MEMO_BLOCKS 64u
 /* Fast forms; each returns 1 when it ran the op, 0 to fall back to the portable handler.
  * The portable handler is the reference: results must be bit-identical. */
+typedef struct {
+    const uint32_t *records;
+    uint8_t *const *temp;
+    const uint32_t *stage_sources; /* optional source addresses, row-major strips */
+} Q16A8SlidePlan;
+int q16_a8_slide_plan(const Q16Program *, const Q16Op *, uint8_t *vtcm, Q16A8SlidePlan *,
+                      uint32_t *records, uint32_t record_capacity, uint8_t **temp, uint32_t temp_capacity,
+                      uint32_t *record_words, uint32_t *temp_count);
+int q16_a8_slide_plan_res(const Q16Program *, const Q16Op *, uint8_t *vtcm, const Q16Residency *,
+                          Q16A8SlidePlan *, uint32_t *records, uint32_t record_capacity, uint8_t **temp,
+                          uint32_t temp_capacity, uint32_t *record_words, uint32_t *temp_count);
 int q16_a8_conv_hmx(Q16Exec *, const Q16Op *, uint8_t *cursor);  /* a8_conv_hmx.c: CONV_U8 on HMX */
 int q16_a8_move_fast(Q16Exec *, const Q16Op *, uint8_t *cursor); /* a8_move.c: INPUT/OUTPUT/FORMAT/CONCAT/SLICE/S2D/RESIZE/ZAP */
 int q16_a8_arith_fast(Q16Exec *, const Q16Op *, uint8_t *cursor); /* a8_arith.c: LINCLIP/ADD/MUL */

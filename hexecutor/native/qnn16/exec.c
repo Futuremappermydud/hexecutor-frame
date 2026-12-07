@@ -29,7 +29,7 @@ static Qnn16Tensor view(const Q16Exec *e, uint32_t id) {
     v.block_offsets = t->direct ? 0 : p->words + t->block_first;
     v.block_count = t->block_count;
     v.base_bytes = t->direct == 2u ? p->header->reserved[0] : Q16P_COMPLETION_OFFSET;
-    v.direct_offset = t->offset;
+    v.direct_offset = t->direct == 1u ? q16_tensor_vtcm_offset(e, id) : t->offset;
     v.dims = t->dims;
     v.full = t->full;
     v.padding = t->padding;
@@ -54,7 +54,8 @@ static int scatter(const Q16Exec *e, uint32_t id, const uint16_t *src) {
 }
 static void *at(const Q16Exec *e, uint32_t id) {
     const Q16Tensor *t = &e->program->tensors[id];
-    return (t->direct == 2u ? e->scratch : e->vtcm) + t->offset;
+    uint32_t off = t->direct == 1u ? q16_tensor_vtcm_offset(e, id) : t->offset;
+    return (t->direct == 2u ? e->scratch : e->vtcm) + off;
 }
 
 static uint8_t *bump(uint8_t **cursor, uint64_t bytes) {
@@ -331,7 +332,12 @@ static void conv_task(void *ctx, uint32_t part, uint32_t parts) {
     }
     switch (j->o->kind) {
     case Q16_DW3X3: qnn16_dw3x3_f32(j->yf, j->xf, j->xs, j->w, j->ep, part, parts); break;
-    case Q16_DW3X3_S2: qnn16_dw3x3_s2_f32(j->yf, j->xf, j->xs, ys.h, ys.w, ys.c, j->w, j->ep, part, parts); break;
+    case Q16_DW3X3_S2:
+        if (j->o->p[2])
+            qnn16_dw3x3_s2_direct_f32(j->yf, j->xf, j->xs, ys.h, ys.w, ys.c, j->w, j->ep, part, parts);
+        else
+            qnn16_dw3x3_s2_f32(j->yf, j->xf, j->xs, ys.h, ys.w, ys.c, j->w, j->ep, part, parts);
+        break;
     case Q16_CONV3X3_S2: qnn16_conv3x3_s2_f32(j->yf, j->xf, j->xs, ys.h, ys.w, ys.c, j->w, j->ep, part, parts); break;
     case Q16_DW1X1: qnn16_dw1x1_f32(j->yf, j->xf, j->xs, ys.c, j->w, j->ep, part, parts); break;
     case Q16_CONV3X3: qnn16_conv3x3_f32(j->yf, j->xf, j->xs, ys.c, j->w, j->ep, part, parts); break;
@@ -362,7 +368,10 @@ static int tile_op(Q16Exec *e, const Q16Op *o) {
     TileTask t;
     switch (o->kind) {
     case Q16_DW3X3: t.fn = qnn16_tile_dw3x3_ok(&x, &y) ? qnn16_tile_dw3x3 : 0; break;
-    case Q16_DW3X3_S2: t.fn = qnn16_tile_dw3x3_s2_ok(&x, &y) ? qnn16_tile_dw3x3_s2 : 0; break;
+    case Q16_DW3X3_S2:
+        t.fn = o->p[2] ? (qnn16_tile_dw3x3_s2_direct_ok(&x, &y) ? qnn16_tile_dw3x3_s2_direct : 0)
+                       : (qnn16_tile_dw3x3_s2_ok(&x, &y) ? qnn16_tile_dw3x3_s2 : 0);
+        break;
     case Q16_DW1X1: t.fn = qnn16_tile_dw1x1_ok(&x, &y) ? qnn16_tile_dw1x1 : 0; break;
     case Q16_S2D: t.fn = qnn16_tile_s2d_ok(&x, &y) ? qnn16_tile_s2d : 0; break;
     case Q16_CONV3X3: t.fn = qnn16_tile_conv3x3_ok(&x, &y, o->p[1]) ? qnn16_tile_conv3x3 : 0; break;
@@ -370,8 +379,10 @@ static int tile_op(Q16Exec *e, const Q16Op *o) {
     case Q16_PW_SWISH: {
         const Q16Tensor *wt = &e->program->tensors[o->y], *ft = &e->program->tensors[o->z];
         /* Aligned vector loads of the weights and tables: both in VTCM on 128-byte offsets. */
-        t.fn = wt->direct == 1u && ft->direct == 1u && !(wt->offset & 127u) && !(ft->offset & 127u) &&
-               qnn16_tile_pw_swish_ok(&x, &y, o->p[0]) ? qnn16_tile_pw_swish : 0;
+        t.fn = wt->direct == 1u && ft->direct == 1u && !(q16_tensor_vtcm_offset(e, o->y) & 127u) &&
+               !(q16_tensor_vtcm_offset(e, o->z) & 127u) && qnn16_tile_pw_swish_ok(&x, &y, o->p[0])
+                   ? qnn16_tile_pw_swish
+                   : 0;
         break;
     }
     default: t.fn = 0; break;
@@ -563,6 +574,144 @@ static int mark_tensor(const Q16Program *p, uint32_t id, uint32_t *bm) {
     }
     return 1;
 }
+Q16_PW_SECTION uint32_t q16_pointwise_plan(const Q16Program *p, uint8_t *run) {
+    const uint32_t limit = p->header->ops;
+    uint32_t batches = 0;
+    for (uint32_t i = 0; i < limit;) {
+        if (run[i] >= Q16_CONV_GROUP_RUN) {
+            i += run[i] - Q16_CONV_GROUP_RUN;
+            continue;
+        }
+        uint32_t n = 0;
+        if (q16_a16_pointwise_ready(p, &p->ops[i])) {
+            RunState *s = &run_state;
+            memset(&s->acc, 0, sizeof s->acc);
+            for (; n < 8u && i + n < limit; n++) {
+                const Q16Op *o = &p->ops[i + n];
+                if (n && (run[i + n] || !q16_a16_pointwise_ready(p, o)))
+                    break;
+                memset(&s->op, 0, sizeof s->op);
+                if (!mark_tensor(p, o->x, s->op.r) || !mark_tensor(p, o->y, s->op.r) ||
+                    !mark_tensor(p, o->z, s->op.r) || !mark_tensor(p, o->out, s->op.w))
+                    break;
+                int clash = 0;
+                for (uint32_t g = 0; g < Q16_GRANULE_WORDS && !clash; g++)
+                    clash = (s->op.w[g] & (s->op.r[g] | s->acc.r[g] | s->acc.w[g])) ||
+                            (s->op.r[g] & s->acc.w[g]);
+                if (clash)
+                    break;
+                for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++) {
+                    s->acc.r[g] |= s->op.r[g];
+                    s->acc.w[g] |= s->op.w[g];
+                }
+            }
+        }
+        if (n >= 2u) {
+            run[i] = (uint8_t)n;
+            batches++;
+            i += n;
+        } else {
+            i++;
+        }
+    }
+    return batches;
+}
+/* Staging and all output blocks count as writes while two jobs overlap. */
+Q16_PW_SECTION static int conv_pair_marks(const Q16Program *p, const Q16Op *o, Q16Marks *mark) {
+    memset(mark, 0, sizeof *mark);
+    if (!mark_tensor(p, o->x, mark->r) || !mark_tensor(p, o->y, mark->r) ||
+        !mark_tensor(p, o->z, mark->r) || !mark_tensor(p, o->out, mark->w))
+        return 0;
+    /* A fully logical pointwise plan reads and writes its own tiles directly. */
+    if (o->p[0] == 1u) {
+        for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+            if (mark->r[g] & mark->w[g])
+                return 0;
+        return 1;
+    }
+    const uint32_t *staged = p->words + o->p[5];
+    for (uint32_t i = 0; i < o->p[6]; i++)
+        if (!mark_range(mark->w, staged[i], (uint64_t)staged[i] + Q16_GRANULE))
+            return 0;
+    return 1;
+}
+
+Q16_PW_SECTION uint32_t
+q16_conv_group_plan(const Q16Program *p, const void *const *placement, uint8_t *runs) {
+    uint32_t groups = 0;
+    RunState *s = &run_state;
+    for (uint32_t i = 0; i + 1u < p->header->ops;) {
+        uint32_t n = 0;
+        const Q16Op *first = &p->ops[i];
+        if (placement[i] && (q16_a16_pair_ready(p, first) ||
+                             q16_a16_pointwise_ready(p, first)) && conv_pair_marks(p, first, &s->acc)) {
+            for (n = 1; n < Q16_CONV_GROUP_MAX && i + n < p->header->ops; n++) {
+                const Q16Op *o = &p->ops[i + n];
+                if (!placement[i + n] || !q16_a16_pair_ready(p, o) || !conv_pair_marks(p, o, &s->op))
+                    break;
+                uint32_t g = 0;
+                for (; g < Q16_GRANULE_WORDS; g++)
+                    if ((s->acc.w[g] & (s->op.r[g] | s->op.w[g])) || (s->op.w[g] & s->acc.r[g]))
+                        break;
+                if (g != Q16_GRANULE_WORDS)
+                    break;
+                for (g = 0; g < Q16_GRANULE_WORDS; g++) {
+                    s->acc.r[g] |= s->op.r[g];
+                    s->acc.w[g] |= s->op.w[g];
+                }
+            }
+        }
+        if (n >= 2u) {
+            runs[i] = (uint8_t)(Q16_CONV_GROUP_RUN + n);
+            groups++;
+            i += n;
+        } else {
+            i++;
+        }
+    }
+    return groups;
+}
+
+/* Each run uses one worker launch. All source and destination blocks must
+ * remain disjoint from the other jobs' writes, including partial blocks. */
+Q16_PW_SECTION uint32_t q16_s2d_plan(const Q16Program *p, uint8_t *runs) {
+    RunState *s = &run_state;
+    uint32_t batches = 0;
+    for (uint32_t i = 0; i + 1u < p->header->ops;) {
+        if (!q16_a16_s2d_ready(p, &p->ops[i])) {
+            i++;
+            continue;
+        }
+        memset(&s->acc, 0, sizeof s->acc);
+        uint32_t n = 0;
+        for (; n < Q16_S2D_RUN_MAX && i + n < p->header->ops; n++) {
+            const Q16Op *o = &p->ops[i+n];
+            if (n && !q16_a16_s2d_ready(p, o))
+                break;
+            memset(&s->op, 0, sizeof s->op);
+            if (!mark_tensor(p, o->x, s->op.r) || !mark_tensor(p, o->out, s->op.w))
+                break;
+            uint32_t g = 0;
+            for (; g < Q16_GRANULE_WORDS; g++)
+                if ((s->op.w[g] & (s->op.r[g] | s->acc.r[g] | s->acc.w[g])) ||
+                    (s->op.r[g] & s->acc.w[g]))
+                    break;
+            if (g != Q16_GRANULE_WORDS)
+                break;
+            for (g = 0; g < Q16_GRANULE_WORDS; g++) {
+                s->acc.r[g] |= s->op.r[g];
+                s->acc.w[g] |= s->op.w[g];
+            }
+        }
+        if (n >= 2u) {
+            runs[i] = (uint8_t)(Q16_S2D_RUN + n);
+            batches++;
+        }
+        i += n ? n : 1u;
+    }
+    return batches;
+}
+
 /* Marks what an operation reads (r) and writes (w). 0 when an operand is not in VTCM. */
 static int op_marks(const Q16Program *p, const Q16Op *o, uint32_t *r, uint32_t *w) {
     uint32_t reads[4], n = 0;
@@ -656,6 +805,34 @@ typedef struct {
     const uint32_t *offsets;
     uint32_t count, pattern;
 } FillJob;
+Q16_PW_SECTION int q16_dense_fill_ok(const Q16Program *p, const Q16Op *o) {
+    if (o->kind != Q16_FILL || o->p[1] < 16u)
+        return 0;
+    const uint32_t *offsets = p->words + o->p[0];
+    const uint32_t base = offsets[0];
+    for (uint32_t i = 1; i < o->p[1]; i++)
+        if (offsets[i] != base + i * 2048u)
+            return 0;
+    return 1;
+}
+#ifdef __HVX__
+static Q16_PW_SECTION_NOINLINE void dense_fill_task(void *ctx, uint32_t part, uint32_t parts) {
+    const FillJob *j = ctx;
+    const HVX_Vector v = Q6_Vh_vsplat_R((int)(j->pattern & 0xffffu));
+    const uint32_t first = j->count * part / parts, last = j->count * (part + 1u) / parts;
+    HVX_Vector *dst = (HVX_Vector *)(j->vtcm + j->offsets[0]);
+    for (uint32_t i = first * 16u; i < last * 16u; i += 8u) {
+        dst[i] = v;
+        dst[i + 1u] = v;
+        dst[i + 2u] = v;
+        dst[i + 3u] = v;
+        dst[i + 4u] = v;
+        dst[i + 5u] = v;
+        dst[i + 6u] = v;
+        dst[i + 7u] = v;
+    }
+}
+#endif
 static void fill_task(void *ctx, uint32_t part, uint32_t parts) {
     const FillJob *j = (const FillJob *)ctx;
 #ifdef __HVX__
@@ -687,34 +864,47 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     const Q16Program *p = e->program;
     const Q16Tensor *T = p->tensors;
     const uint32_t stride2 = o->kind == Q16_CONV3X3_S2, count = o->p[4], tables = o->p[0];
-    if (!count || !e->conv1x1 || T[o->y].direct != 1u || (T[o->y].offset & 2047u) || T[o->z].direct != 1u ||
-        tables < 1u || tables > 2u)
+    if (!count || !e->conv1x1 || T[o->y].direct != 1u || (q16_tensor_vtcm_offset(e, o->y) & 2047u) ||
+        T[o->z].direct != 1u || tables < 1u || tables > 2u)
         return 0;
     Qnn16Tensor x = view(e, o->x), y = view(e, o->out);
     const uint32_t kg = stride2 ? T[o->x].dims.c / 128u : (o->p[1] + 31u) / 32u, K = kg * 9u;
     if (!qnn16_tile_stage3x3_ok(&x, &y, stride2, kg) || count < K)
         return 0;
-    const uint32_t n = y.dims.c / 32u, tw = (y.dims.w + 3u) / 4u, tiles = y.dims.b * ((y.dims.h + 7u) / 8u) * tw;
+    const uint32_t n = (y.dims.c + 31u) / 32u, tw = (y.dims.w + 3u) / 4u, th = (y.dims.h + 7u) / 8u;
+    const uint32_t tiles = y.dims.b * th * tw;
     uint32_t chunk = count / K;
     if (chunk > tiles)
         chunk = tiles;
-    const uint32_t vh = y.dims.h & 7u, vw = y.dims.w & 3u, th = (y.dims.h + 7u) / 8u;
-    /* Partial tiles (vh || vw) normally get their HMX output in spare staging blocks (VTCM); an HVX pass then
-     * copies only the in-tensor lanes into the real blocks, so lanes outside the tensor are never touched. Scalar
-     * VTCM copies are slow on silicon (a scalar stash took the 256-channel FP16 convs from ~40k to ~500k cycles).
-     * A pool too small for one partial tile plus its temporaries keeps the scalar stash in the scratch arena. */
-    const int vtcm_tmp = (vh || vw) && count >= K + n;
-    const uint32_t pool = vtcm_tmp ? (count < chunk * (K + n) ? count : chunk * (K + n)) : chunk * K;
+    const uint32_t vh = y.dims.h & 7u, vw = y.dims.w & 3u, vc = y.dims.c & 31u;
+    const int has_partial = vh || vw || vc;
+    const uint32_t tile_extra = (vh || vw) ? n : (vc ? 1u : 0u);
+    /* Partial blocks (rows < 8, cols < 4, or channels < 32) normally get their HMX output in spare staging
+     * blocks (VTCM); an HVX pass then copies only the in-tensor lanes into the real blocks, so lanes outside
+     * the tensor are never touched. Scalar VTCM copies are slow on silicon (a scalar stash took the 256-channel
+     * FP16 convs from ~40k to ~500k cycles). A pool too small for one partial tile plus its temporaries keeps
+     * the scalar stash in the scratch arena. */
+    const int vtcm_tmp = has_partial && count >= K + tile_extra;
+    const uint64_t op_scratch = q16_op_scratch(p, o);
+    while (chunk) {
+        const uint32_t p_sz = vtcm_tmp ? (count < chunk * (K + tile_extra) ? count : chunk * (K + tile_extra))
+                                       : chunk * K;
+        const uint64_t arrays = 8ull * chunk * K + 8ull * p_sz + 8ull * chunk * n;
+        uint8_t *stash = (uint8_t *)(((uintptr_t)(cursor + arrays) + 127u) & ~(uintptr_t)127u);
+        if (arrays <= op_scratch &&
+            (!has_partial || vtcm_tmp || (uint64_t)(stash - cursor) + (uint64_t)chunk * n * 2048u <= op_scratch))
+            break;
+        chunk >>= 1;
+    }
+    if (!chunk)
+        return 0;
+    const uint32_t pool = vtcm_tmp ? (count < chunk * (K + tile_extra) ? count : chunk * (K + tile_extra)) : chunk * K;
     const uint8_t **a = (const uint8_t **)cursor;
     uint8_t **scratch = (uint8_t **)(cursor + 8u * chunk * K);
     uint8_t **c = (uint8_t **)(cursor + 8u * chunk * K + 8u * pool);
     const uint64_t arrays = 8ull * chunk * K + 8ull * pool + 8ull * chunk * n;
     /* Scalar stash: partial output blocks are saved here and the lanes outside the tensor put back. */
     uint8_t *stash = (uint8_t *)(((uintptr_t)(cursor + arrays) + 127u) & ~(uintptr_t)127u);
-    const uint64_t op_scratch = q16_op_scratch(p, o);
-    if (arrays > op_scratch ||
-        ((vh || vw) && !vtcm_tmp && (uint64_t)(stash - cursor) + (uint64_t)chunk * n * 2048u > op_scratch))
-        return 0;
     for (uint32_t i = 0; i < pool; i++)
         scratch[i] = e->vtcm + p->words[o->p[3] + i];
     Qnn16StageJob job = {&x, &y, a, scratch, 0, 0, kg, stride2};
@@ -724,7 +914,8 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
             uint32_t used = 0, k = 0;
             for (; k < m; k++) {
                 const uint32_t t = first + k, ty = (t / tw) % th, tx = t % tw;
-                const uint32_t need = K + ((ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w) ? 0u : n);
+                const int full_tile = ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w;
+                const uint32_t need = K + (!full_tile ? n : (vc ? 1u : 0u));
                 if (used + need > count)
                     break;
                 used += need;
@@ -740,10 +931,12 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         uint32_t spare = m * K;
         for (uint32_t i = 0; i < m * n; i++) {
             c[i] = e->vtcm + y.block_offsets[(first + i / n) * n + i % n];
-            const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
-            if (vtcm_tmp && !(ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w))
+            const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw, g = i % n;
+            const int full_tile = ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w;
+            const int full_ch = (g + 1u) * 32u <= y.dims.c;
+            if (vtcm_tmp && !(full_tile && full_ch))
                 c[i] = scratch[spare++];
-            else if ((vh || vw) && !vtcm_tmp && !(ty * 8u + 8u <= y.dims.h && tx * 4u + 4u <= y.dims.w))
+            else if (has_partial && !vtcm_tmp && !(full_tile && full_ch))
                 /* The stash is in the scratch arena (L1 write-back DDR on the engine): scalar only. */
                 memcpy(stash + i * 2048u, c[i], 2048u);
         }
@@ -756,29 +949,39 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
             /* Row r is 256 bytes = two vectors; vector v holds columns 2v (low halfword of each channel word)
              * and 2v + 1 (high halfword). */
             const HVX_VectorPred even = Q6_Q_vand_VR(Q6_V_vsplat_R(-1), 0x0000ffffu);
+            const HVX_VectorPred all = Q6_Q_vand_VR(Q6_V_vsplat_R(-1), 0xffffffffu);
+            const HVX_VectorPred qc_tail = vc ? Q6_Q_vsetq_R((int)(vc * 4u)) : all;
             for (uint32_t i = 0; i < m * n; i++) {
-                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
+                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw, g = i % n;
                 const uint32_t rows = ty * 8u + 8u <= y.dims.h ? 8u : y.dims.h - ty * 8u;
                 const uint32_t cols = tx * 4u + 4u <= y.dims.w ? 4u : y.dims.w - tx * 4u;
-                if (rows == 8u && cols == 4u)
+                const int full_ch = (g + 1u) * 32u <= y.dims.c;
+                if (rows == 8u && cols == 4u && full_ch)
                     continue;
+                const HVX_VectorPred qc = full_ch ? all : qc_tail;
                 HVX_Vector *dst = (HVX_Vector *)(e->vtcm + y.block_offsets[(first + i / n) * n + i % n]);
                 const HVX_Vector *src = (const HVX_Vector *)c[i];
                 for (uint32_t r = 0; r < rows; r++)
                     for (uint32_t v = 0; v < 2u; v++) {
                         const uint32_t lo = 2u * v;
-                        if (cols >= lo + 2u)
-                            dst[2u * r + v] = src[2u * r + v];
-                        else if (cols == lo + 1u)
-                            dst[2u * r + v] = Q6_V_vmux_QVV(even, src[2u * r + v], dst[2u * r + v]);
+                        if (cols >= lo + 2u) {
+                            if (full_ch)
+                                dst[2u * r + v] = src[2u * r + v];
+                            else
+                                Q6_vmem_QRIV(qc, &dst[2u * r + v], src[2u * r + v]);
+                        } else if (cols == lo + 1u) {
+                            const HVX_VectorPred q = full_ch ? even : Q6_Q_and_QQ(qc, even);
+                            Q6_vmem_QRIV(q, &dst[2u * r + v], src[2u * r + v]);
+                        }
                     }
             }
-        } else if (vh || vw) {
+        } else if (has_partial) {
             for (uint32_t i = 0; i < m * n; i++) {
-                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw;
+                const uint32_t t = first + i / n, ty = (t / tw) % th, tx = t % tw, g = i % n;
                 const uint32_t rows = ty * 8u + 8u <= y.dims.h ? 8u : y.dims.h - ty * 8u;
                 const uint32_t cols = tx * 4u + 4u <= y.dims.w ? 4u : y.dims.w - tx * 4u;
-                if (rows == 8u && cols == 4u)
+                const uint32_t live = (g + 1u) * 32u <= y.dims.c ? 32u : y.dims.c - g * 32u;
+                if (rows == 8u && cols == 4u && live == 32u)
                     continue;
                 /* Block layout: row r is 256 bytes; columns (2k, 2k + 1) share 128 bytes, 4 per channel.
                  * Scalar copies: HVX loads would bypass L1 and could read the stash stale. */
@@ -789,13 +992,14 @@ static int hmx_conv3(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
                         memcpy(dst, src, 256u);
                         continue;
                     }
-                    for (uint32_t col = cols; col < 4u; col++) {
-                        if (!(col & 1u) && col + 1u < 4u) {
+                    for (uint32_t col = 0; col < 4u; col++) {
+                        if (col >= cols && !(col & 1u) && col + 1u < 4u) {
                             memcpy(dst + (col / 2u) * 128u, src + (col / 2u) * 128u, 128u);
                             col++;
                             continue;
                         }
-                        for (uint32_t ch = 0; ch < 32u; ch++)
+                        const uint32_t c0 = col >= cols ? 0u : live;
+                        for (uint32_t ch = c0; ch < 32u; ch++)
                             memcpy(dst + (col / 2u) * 128u + ch * 4u + (col & 1u) * 2u,
                                    src + (col / 2u) * 128u + ch * 4u + (col & 1u) * 2u, 2u);
                     }
@@ -1076,6 +1280,7 @@ typedef struct {
     uint8_t *dst[COPY_RUN_MAX];
     const uint8_t *src[COPY_RUN_MAX];
     uint32_t bytes[COPY_RUN_MAX], start[COPY_RUN_MAX]; /* start: 128-aligned position in the stream */
+    uint32_t op_idx[COPY_RUN_MAX];
     uint32_t count, total;
 } CopyRun;
 /* Each part copies its share of the concatenated stream; copies start on
@@ -1093,39 +1298,48 @@ static void copy_run_task(void *ctx, uint32_t part, uint32_t parts) {
 }
 uint32_t q16_exec_copies(Q16Exec *e, uint32_t first, uint32_t *ran) {
     const Q16Program *p = e->program;
+    const Q16Residency *res = (e->flags & Q16_EXEC_NO_RESIDENCY) ? NULL : e->residency;
+    const int skip_pinned = res && res->staged;
     CopyRun r;
-    uint32_t n = 0, pos = 0;
+    uint32_t n = 0, active = 0, pos = 0;
     while (n < COPY_RUN_MAX && first + n < p->header->ops && p->ops[first + n].kind == Q16_COPY) {
-        const Q16Op *o = &p->ops[first + n];
-        r.dst[n] = (uint8_t *)at(e, o->out);
-        r.src[n] = e->constants + o->p[0];
-        r.bytes[n] = o->p[1];
-        r.start[n] = pos;
-        pos = (pos + o->p[1] + 127u) & ~127u;
+        const uint32_t op = first + n;
+        if (!skip_pinned || !q16_residency_op_pinned(res, op)) {
+            const Q16Op *o = &p->ops[op];
+            r.dst[active] = (uint8_t *)at(e, o->out);
+            r.src[active] = e->constants + o->p[0];
+            r.bytes[active] = o->p[1];
+            r.start[active] = pos;
+            r.op_idx[active] = op;
+            pos = (pos + o->p[1] + 127u) & ~127u;
+            active++;
+        }
         n++;
     }
     *ran = n ? n : 1u;
     if (!n)
         return q16_exec_op(e, first);
+    if (!active)
+        return Q16_OK;
     int overlap = 0;
-    for (uint32_t i = 0; i < n && !overlap; i++)
-        for (uint32_t j = i + 1u; j < n; j++)
+    for (uint32_t i = 0; i < active && !overlap; i++)
+        for (uint32_t j = i + 1u; j < active; j++)
             if ((uintptr_t)r.dst[i] < (uintptr_t)r.dst[j] + r.bytes[j] &&
                 (uintptr_t)r.dst[j] < (uintptr_t)r.dst[i] + r.bytes[i]) {
                 overlap = 1;
                 break;
             }
-    if (overlap || !e->parallel || n == 1u) {
-        for (uint32_t i = 0; i < n; i++) {
-            uint32_t err = q16_exec_op(e, first + i);
+    if (overlap || !e->parallel || active == 1u) {
+        for (uint32_t i = 0; i < active; i++) {
+            uint32_t err = q16_exec_op(e, r.op_idx[i]);
             if (err) {
-                *ran = i + 1u;
+                *ran = r.op_idx[i] - first + 1u;
                 return err;
             }
         }
         return Q16_OK;
     }
-    r.count = n;
+    r.count = active;
     r.total = pos;
     e->parallel(copy_run_task, &r);
     return Q16_OK;
@@ -1164,13 +1378,17 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
 #endif
     }
     switch (o->kind) {
-    case Q16_COPY:
+    case Q16_COPY: {
+        const Q16Residency *res = (e->flags & Q16_EXEC_NO_RESIDENCY) ? NULL : e->residency;
+        if (res && res->staged && q16_residency_op_pinned(res, index))
+            break;
         if (e->parallel && o->p[1] >= Q16_PARALLEL_COPY_BYTES) {
             CopyJob j = {(uint8_t *)at(e, o->out), e->constants + o->p[0], o->p[1]};
             e->parallel(copy_task, &j);
         } else
             memcpy(at(e, o->out), e->constants + o->p[0], o->p[1]);
         break;
+    }
     case Q16_ZERO: {
         const Q16Tensor *t = &T[o->out];
         if (t->direct)
@@ -1279,6 +1497,10 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         break;
     }
     case Q16_FORMAT: {
+#ifdef __HVX__
+        if (!(e->flags & Q16_EXEC_NO_TILE) && T[o->x].dtype == Q16_U16 && q16_a16_fast(e, o))
+            break;
+#endif
         Qnn16Tensor out = view(e, o->out), in = view(e, o->x);
 #ifdef __HVX__
         if (!(e->flags & Q16_EXEC_NO_TILE) && (small_op(e, o) || qnn16_tile_format(&in, &out)))
@@ -1616,7 +1838,10 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
                 (uint16_t *)(e->vtcm + p->words[out->block_first + block]);
             for (uint32_t i = 0; i < count; ++i) {
                 int64_t v = ((int64_t)src[i] - o->p[2]) * o->p[0] + o->p[4];
-                v = (v >> o->p[1]) + o->p[3];
+                v >>= o->p[1];
+                if (o->p[5])
+                    v = (v + ((int64_t)1 << (o->p[5] - 1u))) >> o->p[5];
+                v += o->p[3];
                 dst[i] = v < 0 ? 0 : v > UINT16_MAX ? UINT16_MAX : (uint16_t)v;
             }
         }
@@ -1932,10 +2157,15 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
     }
     case Q16_FILL: {
         FillJob fj = {e->vtcm, p->words + o->p[0], o->p[1], o->p[2]};
+        Q16Task task = fill_task;
+#ifdef __HVX__
+        if (e->conv_placement && e->conv_placement[index])
+            task = dense_fill_task;
+#endif
         if (e->parallel)
-            e->parallel(fill_task, &fj);
+            e->parallel(task, &fj);
         else
-            fill_task(&fj, 0, 1);
+            task(&fj, 0, 1);
         break;
     }
     case Q16_ZAP: {

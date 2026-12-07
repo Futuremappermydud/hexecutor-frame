@@ -73,6 +73,9 @@ int qnn16_tile_dw3x3_s2_ok(const Qnn16Tensor *x, const Qnn16Tensor *y) {
     return pair_any_ok(x, y) && x->dims.c == 4u * up32(y->dims.c) && x->dims.h >= y->dims.h + 1u &&
            x->dims.w >= y->dims.w + 1u;
 }
+int qnn16_tile_dw3x3_s2_direct_ok(const Qnn16Tensor *x, const Qnn16Tensor *y) {
+    return blocked_any(x) && blocked_any(y) && x->dims.b == y->dims.b && up32(x->dims.c) == up32(y->dims.c);
+}
 int qnn16_tile_dw1x1_ok(const Qnn16Tensor *x, const Qnn16Tensor *y) {
     return pair_any_ok(x, y) && up32(x->dims.c) >= up32(y->dims.c) + 32u && x->dims.h == y->dims.h &&
            x->dims.w == y->dims.w;
@@ -191,10 +194,32 @@ void qnn16_tile_dw3x3(const Qnn16TileJob *j, uint32_t part, uint32_t parts) {
     }
 }
 
+/* Xwe / compact stride-2 diagonal weight unpacking shared by S2D and direct DW3X3_S2 leaves. */
+static inline void dw3x3_s2_weights(HVX_Vector w[9], const Qnn16TileJob *j, uint32_t g, HVX_VectorPred qev) {
+    static const uint8_t tile_of_tap[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
+    /* Xwe tap tile: row j (128 bytes) holds channel 2j's weight in word 2j's
+     * low half and 2j + 1's in word 2j + 1's high half (the diagonal). Keep
+     * bytes [8j, 8j + 8) of each row, then duplicate as for t=514. */
+    for (uint32_t k = 0; k < 9; k++) {
+        if (j->compact) {
+            const HVX_Vector v = *(const HVX_UVector *)((const uint8_t *)j->weights + (g * 9u + k) * 128u);
+            w[k] = Q6_V_vmux_QVV(qev, Q6_Vh_vshuffe_VhVh(v, v), Q6_Vh_vshuffo_VhVh(v, v));
+            continue;
+        }
+        const uint8_t *t = (const uint8_t *)(j->weights + (g * 9u + tile_of_tap[k]) * 1024u);
+        HVX_Vector acc = Q6_V_vzero();
+        HVX_Vector mask = Q6_V_vmux_QVV(Q6_Q_vsetq_R(8), Q6_V_vsplat_R(-1), Q6_V_vzero());
+        for (uint32_t row = 0; row < 16u; row++) {
+            acc = Q6_V_vor_VV(acc, Q6_V_vand_VV(*(const HVX_UVector *)(t + row * 128u), mask));
+            mask = Q6_V_vror_VR(mask, 120);
+        }
+        w[k] = Q6_V_vmux_QVV(qev, Q6_Vh_vshuffe_VhVh(acc, acc), Q6_Vh_vshuffo_VhVh(acc, acc));
+    }
+}
+
 void qnn16_tile_dw3x3_s2(const Qnn16TileJob *j, uint32_t part, uint32_t parts) {
     /* Space-to-depth input: tap (ky, kx) reads phase (ky % 2) * 2 + (kx == 1)
      * of row y + (ky == 2), column x + (kx > 0). */
-    static const uint8_t tile_of_tap[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
     const Qnn16Tensor *X = j->x, *Y = j->out;
     const Map mx = map_of(X), my = map_of(Y);
     const uint32_t oh = Y->dims.h, d = X->padding.w - Y->padding.w;
@@ -210,24 +235,7 @@ void qnn16_tile_dw3x3_s2(const Qnn16TileJob *j, uint32_t part, uint32_t parts) {
         HVX_Vector w[9];
         const int partial = g == groups_ - 1u && (Y->dims.c % 32u) != 0u;
         const HVX_VectorPred qc = channel_mask(Y, g);
-        /* Xwe tap tile: row j (128 bytes) holds channel 2j's weight in word 2j's
-         * low half and 2j + 1's in word 2j + 1's high half (the diagonal). Keep
-         * bytes [8j, 8j + 8) of each row, then duplicate as for t=514. */
-        for (uint32_t k = 0; k < 9; k++) {
-            if (j->compact) {
-                const HVX_Vector v = *(const HVX_UVector *)((const uint8_t *)j->weights + (g * 9u + k) * 128u);
-                w[k] = Q6_V_vmux_QVV(qev, Q6_Vh_vshuffe_VhVh(v, v), Q6_Vh_vshuffo_VhVh(v, v));
-                continue;
-            }
-            const uint8_t *t = (const uint8_t *)(j->weights + (g * 9u + tile_of_tap[k]) * 1024u);
-            HVX_Vector acc = Q6_V_vzero();
-            HVX_Vector mask = Q6_V_vmux_QVV(Q6_Q_vsetq_R(8), Q6_V_vsplat_R(-1), Q6_V_vzero());
-            for (uint32_t r = 0; r < 16u; r++) {
-                acc = Q6_V_vor_VV(acc, Q6_V_vand_VV(*(const HVX_UVector *)(t + r * 128u), mask));
-                mask = Q6_V_vror_VR(mask, 120);
-            }
-            w[k] = Q6_V_vmux_QVV(qev, Q6_Vh_vshuffe_VhVh(acc, acc), Q6_Vh_vshuffo_VhVh(acc, acc));
-        }
+        dw3x3_s2_weights(w, j, g, qev);
         const Ep e = epilogue(j->fi, j->tables, g);
         for (; r < rows_ && it_ < i1_; r++, it_++) {
             uint32_t b = r / oh, oy = r % oh;
@@ -289,6 +297,149 @@ void qnn16_tile_dw3x3_s2(const Qnn16TileJob *j, uint32_t part, uint32_t parts) {
                         mac(&lo, &hi, tap(&mx, bx, fyi + (ky == 2u), col + (kx > 0u), g * 4u + q),
                             w[ky * 3u + kx]);
                     }
+                put_c(vec(&my, by, fyo, (int32_t)pp, g), finish(lo, hi, &e), lanes_of(Y, pp), partial, qc);
+            }
+        }
+    }
+}
+
+/* Interior row of fused S2D + DW3X3_S2: output pair pp writes columns (2*ox_e+kx, 2*ox_e+2+kx) from
+ * three pre-S2D input vectors (V0, V1, V2), reusing V2 as V0 of the next output pair. */
+static inline __attribute__((always_inline)) void dw3x3_s2_direct_row(
+    HVX_Vector *const *r0, HVX_Vector *const *r1, HVX_Vector *const *r2, HVX_Vector *const *o,
+    const HVX_Vector *w, const Ep *e, uint32_t np, const int even_s, const int clamp,
+    const int partial, HVX_VectorPred qc) {
+    const HVX_Vector w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4],
+                     w5 = w[5], w6 = w[6], w7 = w[7], w8 = w[8];
+    const HVX_Vector scale = e->scale, bias = e->bias, top = e->hi, z = Q6_V_vzero();
+    HVX_Vector a0 = *r0[0], b0 = *r1[0], c0 = *r2[0];
+    for (uint32_t i = 0; i < np; i++) {
+        const HVX_Vector a1 = *r0[2u * i + 1u], a2 = *r0[2u * i + 2u];
+        const HVX_Vector b1 = *r1[2u * i + 1u], b2 = *r1[2u * i + 2u];
+        const HVX_Vector c1 = *r2[2u * i + 1u], c2 = *r2[2u * i + 2u];
+        const HVX_Vector ta0 = even_s ? Q6_Vh_vshuffe_VhVh(a1, a0) : Q6_Vh_vshuffo_VhVh(a1, a0);
+        const HVX_Vector ta1 = even_s ? Q6_Vh_vshuffo_VhVh(a1, a0) : Q6_Vh_vshuffe_VhVh(a2, a1);
+        const HVX_Vector ta2 = even_s ? Q6_Vh_vshuffe_VhVh(a2, a1) : Q6_Vh_vshuffo_VhVh(a2, a1);
+        const HVX_Vector tb0 = even_s ? Q6_Vh_vshuffe_VhVh(b1, b0) : Q6_Vh_vshuffo_VhVh(b1, b0);
+        const HVX_Vector tb1 = even_s ? Q6_Vh_vshuffo_VhVh(b1, b0) : Q6_Vh_vshuffe_VhVh(b2, b1);
+        const HVX_Vector tb2 = even_s ? Q6_Vh_vshuffe_VhVh(b2, b1) : Q6_Vh_vshuffo_VhVh(b2, b1);
+        const HVX_Vector tc0 = even_s ? Q6_Vh_vshuffe_VhVh(c1, c0) : Q6_Vh_vshuffo_VhVh(c1, c0);
+        const HVX_Vector tc1 = even_s ? Q6_Vh_vshuffo_VhVh(c1, c0) : Q6_Vh_vshuffe_VhVh(c2, c1);
+        const HVX_Vector tc2 = even_s ? Q6_Vh_vshuffe_VhVh(c2, c1) : Q6_Vh_vshuffo_VhVh(c2, c1);
+        a0 = a2;
+        b0 = b2;
+        c0 = c2;
+        HVX_VectorPair ma = Q6_Wqf32_vmpy_VhfVhf(ta0, w0), mb = Q6_Wqf32_vmpy_VhfVhf(tb0, w3);
+        HVX_Vector loa = Q6_V_lo_W(ma), hia = Q6_V_hi_W(ma), lob = Q6_V_lo_W(mb), hib = Q6_V_hi_W(mb);
+        mac(&loa, &hia, ta1, w1);
+        mac(&lob, &hib, tb1, w4);
+        mac(&loa, &hia, ta2, w2);
+        mac(&lob, &hib, tb2, w5);
+        mac(&loa, &hia, tc0, w6);
+        mac(&lob, &hib, tc1, w7);
+        mac(&loa, &hia, tc2, w8);
+        HVX_Vector lo = Q6_Vqf32_vadd_Vqf32Vqf32(loa, lob);
+        HVX_Vector hi = Q6_Vqf32_vadd_Vqf32Vqf32(hia, hib);
+        lo = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(lo, scale), bias);
+        hi = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(hi, scale), bias);
+        HVX_Vector y = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo));
+        if (clamp)
+            y = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(y, z), top);
+        if (!partial)
+            *o[i] = y;
+        else
+            Q6_vmem_QRIV(qc, o[i], y);
+    }
+}
+
+void qnn16_tile_dw3x3_s2_direct(const Qnn16TileJob *j, uint32_t part, uint32_t parts) {
+    const Qnn16Tensor *X = j->x, *Y = j->out;
+    const Map mx = map_of(X), my = map_of(Y);
+    const uint32_t oh = Y->dims.h;
+    const uint32_t p0 = Y->padding.w / 2u, p1 = (Y->padding.w + Y->dims.w + 1u) / 2u;
+    const int32_t s0 = (int32_t)X->padding.w - 2 * (int32_t)Y->padding.w;
+    const int even_s = !(s0 & 1);
+    const HVX_VectorPred qev = even_words(splat_base()), qe = even_lanes(), qo = odd_lanes();
+    uint32_t ia = p1, ib = p1;
+    for (uint32_t pp = p0; pp < p1; pp++) {
+        const int32_t ox_e = 2 * (int32_t)pp - (int32_t)Y->padding.w;
+        const int in_ = ox_e >= 0 && 2 * ox_e + 4 < (int32_t)X->dims.w && lanes_of(Y, pp) == 3u;
+        if (in_ && ia == p1)
+            ia = pp;
+        if (ia != p1 && !in_ && ib == p1)
+            ib = pp;
+    }
+    if (ia < ib && ib - ia > (MAXP - 1u) / 2u)
+        ib = ia + (MAXP - 1u) / 2u;
+    const int32_t first = ia < ib ? (4 * (int32_t)ia + s0) >> 1 : 0;
+    const uint32_t n = ia < ib ? 2u * (ib - ia) + 1u : 0u;
+    const uint32_t rows_ = Y->dims.b * oh, groups_ = (Y->dims.c + 31u) / 32u;
+    const uint32_t i0_ = groups_ * rows_ * part / parts, i1_ = groups_ * rows_ * (part + 1u) / parts;
+    uint32_t it_ = i0_, r = i0_ % rows_;
+    for (uint32_t g = i0_ / rows_; it_ < i1_; g++, r = 0) {
+        HVX_Vector w[9];
+        const uint32_t live_x = X->dims.c - g * 32u < 32u ? X->dims.c - g * 32u : 32u;
+        const uint32_t live_y = Y->dims.c - g * 32u < 32u ? Y->dims.c - g * 32u : 32u;
+        const int partial = live_y < 32u;
+        const HVX_VectorPred qc = channel_mask(Y, g);
+        const HVX_VectorPred qlive_x = Q6_Q_vsetq_R((int)(live_x * 4u));
+        dw3x3_s2_weights(w, j, g, qev);
+        const Ep e = epilogue(j->fi, j->tables, g);
+        for (; r < rows_ && it_ < i1_; r++, it_++) {
+            const uint32_t b = r / oh, oy = r % oh;
+            const uint32_t bx = b + X->padding.b, by = b + Y->padding.b, fyo = oy + Y->padding.h;
+            HVX_Vector *r0[MAXP], *r1[MAXP], *r2[MAXP], *o[MAXP];
+            const uint32_t iy0 = 2u * oy;
+            const int done = ia < ib && live_x >= live_y && iy0 + 2u < X->dims.h &&
+                             row_ptrs(&mx, bx, iy0 + X->padding.h, first, n, g, r0) &&
+                             row_ptrs(&mx, bx, iy0 + 1u + X->padding.h, first, n, g, r1) &&
+                             row_ptrs(&mx, bx, iy0 + 2u + X->padding.h, first, n, g, r2) &&
+                             row_ptrs(&my, by, fyo, (int32_t)ia, ib - ia, g, o);
+            if (done) {
+                if (even_s) {
+                    if (e.clamp)
+                        dw3x3_s2_direct_row(r0, r1, r2, o, w, &e, ib - ia, 1, 1, partial, qc);
+                    else
+                        dw3x3_s2_direct_row(r0, r1, r2, o, w, &e, ib - ia, 1, 0, partial, qc);
+                } else if (e.clamp)
+                    dw3x3_s2_direct_row(r0, r1, r2, o, w, &e, ib - ia, 0, 1, partial, qc);
+                else
+                    dw3x3_s2_direct_row(r0, r1, r2, o, w, &e, ib - ia, 0, 0, partial, qc);
+                if (ia == p0 && ib == p1)
+                    continue;
+            }
+            for (uint32_t pp = p0; pp < p1; pp++) {
+                if (done && pp == ia) {
+                    pp = ib - 1u;
+                    continue;
+                }
+                HVX_Vector lo = Q6_V_vzero(), hi = Q6_V_vzero();
+                const int32_t ox_e = 2 * (int32_t)pp - (int32_t)Y->padding.w;
+                for (uint32_t ky = 0; ky < 3u; ky++) {
+                    const uint32_t iy = 2u * oy + ky;
+                    if (iy >= X->dims.h)
+                        continue;
+                    const uint32_t fyi = iy + X->padding.h;
+                    for (uint32_t kx = 0; kx < 3u; kx++) {
+                        const int32_t ix_e = 2 * ox_e + (int32_t)kx;
+                        const int ve = ix_e >= 0 && ix_e < (int32_t)X->dims.w;
+                        const int vo = ix_e + 2 >= 0 && ix_e + 2 < (int32_t)X->dims.w;
+                        if (!ve && !vo)
+                            continue;
+                        const int32_t s = ix_e + (int32_t)X->padding.w;
+                        const int32_t pr = (s - (s & 1)) / 2;
+                        const HVX_Vector lp = ld(&mx, bx, fyi, pr, g);
+                        const HVX_Vector hp = ld(&mx, bx, fyi, pr + 1, g);
+                        HVX_Vector v = !(s & 1) ? Q6_Vh_vshuffe_VhVh(hp, lp) : Q6_Vh_vshuffo_VhVh(hp, lp);
+                        if (!ve)
+                            v = Q6_V_vmux_QVV(qo, v, Q6_V_vzero());
+                        else if (!vo)
+                            v = Q6_V_vmux_QVV(qe, v, Q6_V_vzero());
+                        if (live_x < 32u)
+                            v = Q6_V_vmux_QVV(qlive_x, v, Q6_V_vzero());
+                        mac(&lo, &hi, v, w[ky * 3u + kx]);
+                    }
+                }
                 put_c(vec(&my, by, fyo, (int32_t)pp, g), finish(lo, hi, &e), lanes_of(Y, pp), partial, qc);
             }
         }
@@ -528,10 +679,10 @@ void qnn16_tile_pw(const Qnn16TileJob *j, uint32_t part, uint32_t parts) { dense
 int qnn16_tile_stage3x3_ok(const Qnn16Tensor *x, const Qnn16Tensor *y, uint32_t stride2, uint32_t kg) {
     /* A partial last tile row or column (96 px crops: 4x12, 6x6 outputs) is staged whole; hmx_conv3
      * restores the output lanes past the tensor, which may belong to another view of the same blocks. */
-    if (!blocked_any(x) || !blocked(y) || x->dims.b != y->dims.b ||
+    if (!blocked_any(x) || !blocked_any(y) || x->dims.b != y->dims.b ||
         y->padding.b || y->padding.h || y->padding.w || y->full.b != y->dims.b ||
         (y->full.h + 7u) / 8u != (y->dims.h + 7u) / 8u || (y->full.w + 3u) / 4u != (y->dims.w + 3u) / 4u ||
-        y->full.c != y->dims.c || x->padding.b || !kg)
+        y->full.c / 32u != (y->dims.c + 31u) / 32u || x->padding.b || !kg)
         return 0;
     for (uint32_t i = 0; i < y->block_count; i++)
         if (y->block_offsets[i] == NONE)

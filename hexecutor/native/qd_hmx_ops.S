@@ -143,6 +143,10 @@ qd_hmx_native16_n:
  * per (c, cb), c-major; r1 = B of this N block (KB = 9*cbs tiles, cb-major,
  * stored taps ky*3+kx'); r2 = Fi; r3 = per c {rsO, rtO} store words;
  * r4 = cbs, r5 = number of columns. */
+#ifdef Q16_HMX_SLIDE_SECTION
+    .section .text.qd_hmx_slide3_n,"ax",@progbits
+    .p2align 2
+#endif
     .globl qd_hmx_slide3_n
 qd_hmx_slide3_n:
     { r7 = #0; r10 = #3071; r11 = #6143 }
@@ -171,6 +175,9 @@ qd_hmx_slide3_n:
     { p0 = cmp.gt(r5,#0) }
     { if (p0) jump 1b }
     { jumpr r31 }
+#ifdef Q16_HMX_SLIDE_SECTION
+    .text
+#endif
 /* Exact u8 planes (NPRG2_PLANES): native int8 tiles, two conversions per tile
  * from one accumulator (QNN hmx_v75_convbbh1x1_stride1's scheme). Selector
  * bit 0 keeps the accumulator, bit 1 wraps instead of clipping, bits 12..13

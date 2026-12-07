@@ -85,6 +85,24 @@ if(FRAME_BUILD_TESTS)
         native/qnn16/qnn16_transfer.c)
     target_include_directories(test_qnn16_transfer PRIVATE native/qnn16)
     add_test(NAME qnn16_transfer COMMAND test_qnn16_transfer)
+    add_executable(test_qnn16_residency tests/test_qnn16_residency.c
+        native/qnn16/program.c
+        native/qnn16/exec.c
+        native/qnn16/reference.c
+        native/qnn16/qnn16_f32.c
+        native/qnn16/qnn16_hvx.c
+        native/qnn_a16/a16_conv_hmx.c
+        native/qnn_a16/a16_exec.c
+        native/qnn_a16/a16_fast.c
+        native/qnn_a16/a16_program.c
+        native/qnn_a8/a8_arith.c
+        native/qnn_a8/a8_conv_hmx.c
+        native/qnn_a8/a8_exec.c
+        native/qnn_a8/a8_move.c
+        native/qnn_a8/a8_program.c)
+    target_include_directories(test_qnn16_residency PRIVATE native/qnn16)
+    target_link_libraries(test_qnn16_residency PRIVATE m)
+    add_test(NAME qnn16_residency COMMAND test_qnn16_residency)
     add_executable(test_broker tests/test_broker.cpp)
     target_link_libraries(test_broker PRIVATE hexecutor_host)
     add_test(NAME broker COMMAND test_broker)
@@ -114,7 +132,7 @@ if(FRAME_BUILD_TESTS)
 
     # Preserve the build-root test paths used by the broker gate and host scripts.
     set_target_properties(
-        test_qnn16_hvx test_qnn16_transfer test_broker test_xrservice_featurenn
+        test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_xrservice_featurenn
         test_xrservice_broker_shim test_dynamic_cdsp_mem test_cdsp_mem_core
         test_graph_entry test_tensor_graph test_tensor_pack
         PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

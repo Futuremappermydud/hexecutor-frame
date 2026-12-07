@@ -27,6 +27,7 @@ typedef struct {
  * channel padding, blocked storage, non-negative column offset). */
 int qnn16_tile_dw3x3_ok(const Qnn16Tensor *x, const Qnn16Tensor *out);
 int qnn16_tile_dw3x3_s2_ok(const Qnn16Tensor *x, const Qnn16Tensor *out);
+int qnn16_tile_dw3x3_s2_direct_ok(const Qnn16Tensor *x, const Qnn16Tensor *out);
 int qnn16_tile_dw1x1_ok(const Qnn16Tensor *x, const Qnn16Tensor *out);
 int qnn16_tile_s2d_ok(const Qnn16Tensor *x, const Qnn16Tensor *out);
 /* Dense 3x3 (t=0 Xwe heads); `packed_ic` is the weights' packed input channels.
@@ -35,6 +36,7 @@ int qnn16_tile_conv3x3_ok(const Qnn16Tensor *x, const Qnn16Tensor *out, uint32_t
 
 void qnn16_tile_dw3x3(const Qnn16TileJob *, uint32_t part, uint32_t parts);
 void qnn16_tile_dw3x3_s2(const Qnn16TileJob *, uint32_t part, uint32_t parts);
+void qnn16_tile_dw3x3_s2_direct(const Qnn16TileJob *, uint32_t part, uint32_t parts);
 void qnn16_tile_dw1x1(const Qnn16TileJob *, uint32_t part, uint32_t parts);
 void qnn16_tile_s2d(const Qnn16TileJob *, uint32_t part, uint32_t parts);
 void qnn16_tile_conv3x3(const Qnn16TileJob *, uint32_t part, uint32_t parts);

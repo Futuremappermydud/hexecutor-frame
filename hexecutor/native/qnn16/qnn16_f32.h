@@ -47,6 +47,8 @@ void qnn16_dw3x3_f32(float *y, const float *x, Qnn16Shape xs, const float *w, Qn
                      uint32_t part, uint32_t parts);
 void qnn16_dw3x3_s2_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oh, uint32_t ow, uint32_t channels,
                         const float *w, Qnn16Epilogue e, uint32_t part, uint32_t parts);
+void qnn16_dw3x3_s2_direct_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oh, uint32_t ow, uint32_t channels,
+                               const float *w, Qnn16Epilogue e, uint32_t part, uint32_t parts);
 void qnn16_dw1x1_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oc, const float *w,
                      Qnn16Epilogue e, uint32_t part, uint32_t parts);
 void qnn16_conv3x3_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oc, const float *w,

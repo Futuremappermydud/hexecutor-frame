@@ -25,10 +25,10 @@
 
 typedef struct {
     uint8_t *const *a; /* K activation tiles */
-    uint8_t *const *w; /* NB*K weight tiles, [n][pair] */
+    const uint8_t *w; /* packed weight tiles */
     const uint8_t *fi; /* NB Fi tables, 512 bytes each */
     uint8_t *const *c; /* NB output tiles */
-    uint32_t k, nb;
+    uint32_t k, nb, w_pair_step, w_group_step;
 } A16ConvTile;
 void a16_conv_tile(const A16ConvTile *); /* a16_hmx.S */
 
@@ -105,48 +105,215 @@ static void stage_tile(const StageJob *j, uint32_t i) {
     }
 }
 
-/* 3x3 stride 1: input row R (0..9 below the tile's first) feeds staged row R - ky of the three
- * taps (ky, kx) for each kx, so each source row is loaded once per input group, its three column
- * shifts formed and stored up to three times. */
-static void stage_tile_s1(const StageJob *j, uint32_t i) {
+static inline void stage_s1_column(uint8_t *const *dst, uint32_t kx, int32_t r, int32_t lo, int32_t hi,
+                                   HVX_Vector a, HVX_Vector b) {
+    for (int32_t ky = lo; ky <= hi; ky++) {
+        HVX_Vector *row = (HVX_Vector *)(dst[ky * 3 + kx] + (uint32_t)(r - ky) * 256u);
+        row[0] = a;
+        row[1] = b;
+    }
+}
+
+static inline void store_s1_triplet(HVX_Vector *d0, HVX_Vector *d1, HVX_Vector *d2, uint32_t i,
+                                    HVX_Vector b, HVX_Vector c, HVX_Vector left, HVX_Vector middle, HVX_Vector right) {
+    d0[i] = left;
+    d0[i + 1u] = middle;
+    d1[i] = b;
+    d1[i + 1u] = c;
+    d2[i] = middle;
+    d2[i + 1u] = right;
+}
+
+/* The fixed row bounds let the compiler specialize the three-tap store loop. */
+static inline __attribute__((always_inline)) void
+stage_s1_right3_rows(const HVX_Vector **source, HVX_Vector **dest, uint32_t first, uint32_t last, uint32_t row,
+                     uint32_t first_ky, uint32_t last_ky) {
+    const HVX_Vector *a = source[0], *b = source[1], *c = source[2];
+    const HVX_Vector zero = Q6_V_vzero();
+    for (uint32_t r = first; r < last; r++, row++) {
+        const HVX_Vector x0 = a ? a[2u * r + 1u] : zero;
+        const HVX_Vector x1 = b ? b[2u * r] : zero, x2 = b ? b[2u * r + 1u] : zero;
+        const HVX_Vector x3 = c ? c[2u * r] : zero;
+        const HVX_Vector left = mix(x0, x1), middle = mix(x1, x2), right = mix(x2, x3);
+        for (uint32_t ky = first_ky; ky <= last_ky; ky++) {
+            HVX_Vector **dst = dest + ky * 3u;
+            store_s1_triplet(dst[0], dst[1], dst[2], 2u * (row - ky), x1, x2, left, middle, right);
+        }
+    }
+}
+
+/* Resolve the spatial part of the source block lookup once per tile. */
+static const uint32_t *stage_s1_block_run(const StageJob *j, int32_t y, int32_t x) {
+    if (y < 0 || y >= j->xfh || x < 0 || x >= j->xfw)
+        return NULL;
+    return j->xblocks + (((uint32_t)y / 8u * j->xnw + (uint32_t)x / 4u) * j->xnc + j->xpc);
+}
+
+static inline const HVX_Vector *stage_s1_group_base(const StageJob *j, const uint32_t *run, uint32_t group) {
+    const uint32_t off = run ? run[group] : Q16P_NONE;
+    return off == Q16P_NONE ? NULL : (const HVX_Vector *)(j->e->vtcm + off);
+}
+
+/* Source column 3 contributes one pair from its block, two from the
+ * next block, and one from the third. At row 7 the ten rows split 1/8/1. */
+static void stage_tile_s1_right3(const StageJob *j, uint8_t *const *slot, int32_t y, int32_t x,
+                                uint32_t begin, uint32_t end) {
+    const uint32_t *blocks[3][3];
+    for (uint32_t by = 0; by < 3u; by++)
+        for (uint32_t bx = 0; bx < 3u; bx++)
+            blocks[by][bx] = stage_s1_block_run(j, y + 8 * (int32_t)by, x + 4 * (int32_t)bx);
+    for (uint32_t kb = begin; kb < end; kb++) {
+        HVX_Vector *dest[9];
+        for (uint32_t tap = 0; tap < 9u; tap++)
+            dest[tap] = (HVX_Vector *)slot[kb * 9u + j->tile_of[tap]];
+        const HVX_Vector *source[3];
+        for (uint32_t c = 0; c < 3u; c++)
+            source[c] = stage_s1_group_base(j, blocks[0][c], kb);
+        stage_s1_right3_rows(source, dest, 7, 8, 0, 0, 0);
+        for (uint32_t c = 0; c < 3u; c++)
+            source[c] = stage_s1_group_base(j, blocks[1][c], kb);
+        stage_s1_right3_rows(source, dest, 0, 1, 1, 0, 1);
+        stage_s1_right3_rows(source, dest, 1, 7, 2, 0, 2);
+        stage_s1_right3_rows(source, dest, 7, 8, 8, 1, 2);
+        for (uint32_t c = 0; c < 3u; c++)
+            source[c] = stage_s1_group_base(j, blocks[2][c], kb);
+        stage_s1_right3_rows(source, dest, 0, 1, 9, 2, 2);
+    }
+}
+
+/* Input row R feeds staged row R - ky. Load each source row once per input group and
+ * reuse its three column shifts across vertical taps. */
+static void stage_tile_s1(const StageJob *j, uint32_t i, uint32_t begin, uint32_t end) {
     const uint32_t t = j->first + i;
     const int32_t by = (int32_t)(t / j->tw), bx = (int32_t)(t % j->tw);
     const int32_t fx_base = 4 * bx - j->pw + j->xpw;
     const int32_t c0 = fx_base & ~3;
-    const uint32_t s0 = (uint32_t)fx_base & 3u, nblk = s0 == 3u ? 3u : 2u;
-    const uint32_t kg = j->K / 9u;
+    const uint32_t s0 = (uint32_t)fx_base & 3u;
     uint8_t *const *slot = j->slots + i * j->per;
-    HVX_Vector P[6];
-    for (uint32_t kb = 0; kb < kg; kb++) {
+    const int32_t fy = 8 * by - j->ph + j->xph;
+    if (s0 == 3u && (fy & 7) == 7 && !(j->xfh & 7)) {
+        stage_tile_s1_right3(j, slot, fy - 7, c0, begin, end);
+        return;
+    }
+    for (uint32_t kb = begin; kb < end; kb++) {
         uint8_t *dst[9]; /* by tap t = ky * 3 + kx */
         for (uint32_t tp = 0; tp < 9u; tp++)
             dst[tp] = slot[kb * 9u + j->tile_of[tp]];
-        for (int32_t R = 0; R < 10; R++) {
-            const int32_t fy = 8 * by - j->ph + R + j->xph;
-            const int lo_ky = R > 7 ? R - 7 : 0, hi_ky = R < 2 ? R : 2;
-            load_pairs(j, fy, c0, kb, nblk, P);
-            for (uint32_t kx = 0; kx < 3u; kx++) {
-                HVX_Vector v0, v1;
-                window(P, s0 + kx, &v0, &v1);
-                for (int ky = lo_ky; ky <= hi_ky; ky++) {
-                    HVX_Vector *row = (HVX_Vector *)(dst[ky * 3 + (int)kx] + (uint32_t)(R - ky) * 256u);
-                    row[0] = v0;
-                    row[1] = v1;
+        const HVX_Vector zero = Q6_V_vzero();
+        /* The same block addresses serve every row until the next tile row. */
+        for (int32_t R = 0; R < 10;) {
+            const int32_t base_y = (fy + R) & ~7;
+            const int32_t stop = base_y + 8 - fy < 10 ? base_y + 8 - fy : 10;
+            const HVX_Vector *a = block_row(j, base_y, c0, kb);
+            const HVX_Vector *b = block_row(j, base_y, c0 + 4, kb);
+            const HVX_Vector *c = s0 == 3u ? block_row(j, base_y, c0 + 8, kb) : 0;
+            for (; R < stop; R++) {
+                const int lo_ky = R > 7 ? R - 7 : 0, hi_ky = R < 2 ? R : 2;
+                const uint32_t index = (uint32_t)(fy + R) % 8u * 2u;
+                const int live = fy + R < j->xfh;
+                HVX_Vector a0 = a && live ? a[index] : zero, a1 = a && live ? a[index + 1u] : zero;
+                HVX_Vector b0 = b && live ? b[index] : zero, b1 = b && live ? b[index + 1u] : zero;
+                if (s0 & 2u) {
+                    a0 = a1;
+                    a1 = b0;
+                    b0 = b1;
+                    b1 = c && live ? c[index] : zero;
+                }
+                /* The middle pair is shared by both odd-column windows. Keep
+                 * the source pairs in vectors instead of indexing an array. */
+                const HVX_Vector left = mix(a0, a1), middle = mix(a1, b0);
+                if (s0 & 1u) {
+                    stage_s1_column(dst, 0, R, lo_ky, hi_ky, left, middle);
+                    stage_s1_column(dst, 1, R, lo_ky, hi_ky, a1, b0);
+                    stage_s1_column(dst, 2, R, lo_ky, hi_ky, middle, mix(b0, b1));
+                } else {
+                    stage_s1_column(dst, 0, R, lo_ky, hi_ky, a0, a1);
+                    stage_s1_column(dst, 1, R, lo_ky, hi_ky, left, middle);
+                    stage_s1_column(dst, 2, R, lo_ky, hi_ky, a1, b0);
                 }
             }
         }
     }
 }
 
+/* Stage both horizontal windows of one space-to-depth phase together.
+ * The first two phases also supply the taps one row below. */
+static inline __attribute__((always_inline)) void
+stage_s2_phase(const StageJob *j, int32_t y, int32_t x, uint32_t group, HVX_Vector *left, HVX_Vector *right,
+               HVX_Vector *left_below, HVX_Vector *right_below) {
+    const HVX_Vector zero = Q6_V_vzero();
+    const HVX_Vector *a = block_row(j, y, x, group), *b = block_row(j, y, x + 4, group);
+    for (uint32_t row = 0; row < 8u + (right_below != NULL); row++) {
+        if (row == 8u) {
+            a = block_row(j, y + 8, x, group);
+            b = block_row(j, y + 8, x + 4, group);
+        }
+        const uint32_t r = (row & 7u) * 2u;
+        const HVX_Vector a0 = a ? a[r] : zero, a1 = a ? a[r + 1u] : zero, b0 = b ? b[r] : zero;
+        const HVX_Vector p0 = mix(a0, a1), p1 = mix(a1, b0);
+        if (row < 8u) {
+            if (left) {
+                left[r] = a0;
+                left[r + 1u] = a1;
+            }
+            right[r] = p0;
+            right[r + 1u] = p1;
+        }
+        if (right_below && row > 0) {
+            if (left_below) {
+                left_below[2u * (row - 1u)] = a0;
+                left_below[2u * (row - 1u) + 1u] = a1;
+            }
+            right_below[2u * (row - 1u)] = p0;
+            right_below[2u * (row - 1u) + 1u] = p1;
+        }
+    }
+}
+
+static void stage_tile_s2(const StageJob *j, uint32_t i, uint32_t begin, uint32_t end) {
+    const uint32_t t = j->first + i;
+    const int32_t by = (int32_t)(t / j->tw), bx = (int32_t)(t % j->tw);
+    const int32_t y = 8 * by, x = 4 * bx;
+    for (uint32_t kb = begin; kb < end; kb++) {
+        uint8_t *const *slot = j->slots + i * j->per + 9u * kb;
+        HVX_Vector *dst[9];
+        for (uint32_t tap = 0; tap < 9u; tap++)
+            dst[tap] = (HVX_Vector *)slot[j->tile_of[tap]];
+        stage_s2_phase(j, y, x, 4u * kb, dst[0], dst[2], dst[6], dst[8]);
+        stage_s2_phase(j, y, x, 4u * kb + 1u, NULL, dst[1], NULL, dst[7]);
+        stage_s2_phase(j, y, x, 4u * kb + 2u, dst[3], dst[5], NULL, NULL);
+        stage_s2_phase(j, y, x, 4u * kb + 3u, NULL, dst[4], NULL, NULL);
+    }
+}
+
+static inline __attribute__((always_inline)) void
+stage_channel_groups(const StageJob *j, int stride2, uint32_t groups, uint32_t start, uint32_t stop) {
+    while (start < stop) {
+        const uint32_t tile = start / groups, group = start % groups;
+        const uint32_t avail = groups - group;
+        const uint32_t count = stop - start < avail ? stop - start : avail;
+        if (stride2)
+            stage_tile_s2(j, tile, group, group + count);
+        else
+            stage_tile_s1(j, tile, group, group + count);
+        start += count;
+    }
+}
+
 static void stage_task(void *ctx, uint32_t part, uint32_t parts) {
     const StageJob *j = (const StageJob *)ctx;
-    const int s1 = j->kernel == 3u && j->group_step == 1u;
-    for (uint32_t i = part; i < j->count; i += parts) {
-        if (s1)
-            stage_tile_s1(j, i);
-        else
-            stage_tile(j, i);
+    const int stride2 = j->group_step == 4u && j->xph == j->ph && j->xpw == j->pw && !(j->xfh & 7);
+    if (j->kernel == 3u && (stride2 || j->group_step == 1u)) {
+        /* Keep the nine windows of a channel group together for shared loads.
+         * Split groups across parts when the spatial tiles alone are uneven. */
+        const uint32_t groups = j->K / 9u, items = j->count * groups;
+        const uint32_t start = items * part / parts;
+        const uint32_t stop = items * (part + 1u) / parts;
+        stage_channel_groups(j, stride2, groups, start, stop);
+        return;
     }
+    for (uint32_t i = part; i < j->count; i += parts)
+        stage_tile(j, i);
 }
 
 /* Output block (by, bx, group n) is wholly logical: written by the HMX directly. */
@@ -186,6 +353,215 @@ static void copy_logical(const uint8_t *src, uint8_t *dst, int32_t r0, int32_t c
     }
 }
 
+/* The output geometry and VTCM placement of a single-chunk convolution
+ * are immutable after opening the program. Record the pointers and copy list. */
+int q16_conv_tile_plan(const Q16Program *p, const Q16Op *o, uint32_t bw, uint8_t *vtcm, Q16ConvTilePlan *plan,
+                     uint8_t **slots, uint32_t capacity, uint16_t *partial, uint32_t partial_capacity,
+                     uint32_t *used_slots) {
+    const uint32_t k = o->p[0];
+    if ((k != 3u && k != 1u) || !o->p[6])
+        return 0;
+    const Q16Tensor *in = &p->tensors[o->x];
+    const Q16Tensor *out = &p->tensors[o->out];
+    if (out->direct || out->full.b != 1u || out->padding.c)
+        return 0;
+    const uint32_t K = o->p[2] / 32u * (k == 1u ? 1u : 9u), NB = o->p[3] / 32u, per = K + NB;
+    const uint32_t tw = (out->full.w + bw - 1u) / bw, th = (out->full.h + 7u) / 8u, tiles = th * tw;
+    const uint64_t need = (uint64_t)tiles * (per + NB);
+    if (!K || !NB || !tiles || tiles > o->p[6] / per || out->block_count != (uint64_t)tiles * NB ||
+        out->block_count > 65536u || need > capacity)
+        return 0;
+    const uint32_t inc = (in->full.c + 31u) / 32u, ipc = in->padding.c / 32u;
+    const uint32_t *input = NULL;
+    if (k == 1u) {
+        if (in->direct || in->full.h != out->full.h || in->full.w != out->full.w ||
+            in->padding.h != out->padding.h || in->padding.w != out->padding.w ||
+            (in->padding.c & 31u) || ipc + K > inc || in->block_count != (uint64_t)tiles * inc)
+            return 0;
+        input = p->words + in->block_first;
+        for (uint32_t i = 0; i < in->block_count; i++)
+            if (input[i] == Q16P_NONE)
+                return 0;
+    }
+    uint8_t **C = slots + tiles * per;
+    for (uint32_t i = 0; i < tiles * per; i++)
+        slots[i] = vtcm + p->words[o->p[5] + i];
+    if (k == 1u)
+        for (uint32_t i = 0; i < tiles; i++)
+            for (uint32_t n = 0; n < K; n++)
+                slots[i * per + n] = vtcm + input[i * inc + ipc + n];
+    uint32_t count = 0;
+    const uint32_t *offsets = p->words + out->block_first;
+    for (uint32_t i = 0; i < tiles; i++) {
+        const uint32_t by = i / tw, bx = i % tw;
+        for (uint32_t n = 0; n < NB; n++) {
+            const uint32_t at = i * NB + n, off = offsets[at];
+            const int direct = off != Q16P_NONE && by * 8u >= out->padding.h &&
+                               by * 8u + 8u <= out->padding.h + out->dims.h && bx * bw >= out->padding.w &&
+                               bx * bw + bw <= out->padding.w + out->dims.w && 32u * n + 32u <= out->dims.c;
+            C[at] = direct ? vtcm + off : slots[i * per + K + n];
+            if (!direct && off != Q16P_NONE && out->dims.c > 32u * n) {
+                if (count == partial_capacity)
+                    return 0;
+                partial[count++] = (uint16_t)at;
+            }
+        }
+    }
+    *plan = (Q16ConvTilePlan){slots, partial, count};
+    *used_slots = (uint32_t)need;
+    return 1;
+}
+
+static void copy_planned_output(Q16Exec *e, const Q16Tensor *out, const Q16ConvTilePlan *plan,
+                                uint8_t *const *C, uint32_t tw, uint32_t nb) {
+    const uint32_t *offsets = e->program->words + out->block_first;
+    for (uint32_t j = 0; j < plan->partial_count; j++) {
+        const uint32_t at = plan->partial[j], t = at / nb, n = at % nb;
+        const uint32_t channels = out->dims.c - 32u * n;
+        copy_logical(C[at], e->vtcm + offsets[at], (int32_t)out->padding.h - 8 * (int32_t)(t / tw),
+                     (int32_t)out->padding.w - 4 * (int32_t)(t % tw), out->dims.h, out->dims.w,
+                     channels < 32u ? channels : 32u);
+    }
+}
+
+static void issue_planned_pointwise(const Q16ConvTilePlan *plan, const uint8_t *weights, const uint8_t *fi,
+                                    uint32_t tiles, uint32_t K, uint32_t NB) {
+    const uint32_t per = K + NB;
+    A16ConvTile tile = {plan->slots, weights, fi, plan->slots + tiles * per, K, NB, NB * 1024u, 1024u};
+    for (uint32_t i = 0; i < tiles; i++, tile.a += per, tile.c += NB)
+        a16_conv_tile(&tile);
+}
+
+Q16_PW_SECTION int q16_a16_pair_ready(const Q16Program *p, const Q16Op *o) {
+    if (o->kind != Q16_CONV_U16 || o->p[0] != 3u)
+        return 0;
+    const Q16Tensor *x = &p->tensors[o->x], *out = &p->tensors[o->out];
+    const Q16Tensor *w = &p->tensors[o->y], *fi = &p->tensors[o->z];
+    if (x->direct || out->direct || w->direct != 1u || fi->direct != 1u ||
+        (w->offset & 1023u) || (fi->offset & 255u) ||
+        x->full.b != 1u || x->padding.b || (x->padding.c & 31u) || out->padding.b || out->padding.c)
+        return 0;
+    const uint32_t tiles = ((out->full.h + 7u) / 8u) * ((out->full.w + 3u) / 4u);
+    const uint32_t k = o->p[2] / 32u * 9u, nb = o->p[3] / 32u;
+    if (o->p[6] / (k + nb) < tiles ||
+        4u * (uint64_t)tiles * (k + 2u * nb) > q16_a16_scratch(p, o))
+        return 0;
+    return 1;
+}
+
+typedef struct {
+    StageJob stage;
+    A16ConvTile tile;
+    const Q16Tensor *out;
+    const Q16ConvTilePlan *plan;
+} PairMember;
+
+Q16_PW_SECTION static void pair_member(Q16Exec *e, const Q16Op *o, PairMember *member) {
+    static const uint32_t s2_tile[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
+    const Q16Program *p = e->program;
+    const Q16Tensor *x = &p->tensors[o->x], *out = &p->tensors[o->out];
+    const Q16ConvTilePlan *plan = e->conv_placement[o - p->ops];
+    const uint32_t tw = (out->full.w + 3u) / 4u, tiles = tw * ((out->full.h + 7u) / 8u);
+    const uint32_t K = o->p[2] / 32u * 9u, NB = o->p[3] / 32u, per = K + NB, s = o->p[1];
+    member->out = out;
+    member->plan = plan;
+    member->tile = (A16ConvTile){plan->slots, q16x_at(e, o->y), q16x_at(e, o->z), plan->slots + tiles * per,
+                                 K, NB, 1024u, K * 1024u};
+    StageJob *job = &member->stage;
+    *job = (StageJob){.e = e, .xblocks = p->words + x->block_first, .slots = plan->slots,
+                      .tw = tw, .per = per, .K = K, .taps = 9u, .kernel = 3u, .group_step = s == 2u ? 4u : 1u,
+                      .ph = out->padding.h, .pw = out->padding.w, .xph = x->padding.h, .xpw = x->padding.w,
+                      .xfh = x->full.h, .xfw = x->full.w, .xnw = (x->full.w + 3u) / 4u,
+                      .xnc = (x->full.c + 31u) / 32u, .xpc = x->padding.c / 32u, .count = tiles};
+    for (uint32_t t = 0; t < 9u; t++) {
+        const uint32_t y = t / 3u, x = t % 3u;
+        const uint32_t at = s == 1u ? y * 3u + 2u - x : s2_tile[t];
+        job->dy[t] = s == 1u ? y : y == 2u;
+        job->dx[t] = s == 1u ? x : x > 0u;
+        job->cgo[t] = s == 1u ? 0u : (y % 2u) * 2u + (x == 1u);
+        job->tile_of[t] = at;
+        job->tap_of[at] = t;
+    }
+}
+
+/* A fully logical 1x1 member uses the same issue loop, with direct input
+ * tiles and the pointwise weight order. Only the first member may be 1x1. */
+Q16_PW_SECTION static void pointwise_member(Q16Exec *e, const Q16Op *o, PairMember *member) {
+    const Q16Program *p = e->program;
+    const Q16Tensor *out = &p->tensors[o->out];
+    const Q16ConvTilePlan *plan = e->conv_placement[o - p->ops];
+    const uint32_t K = o->p[2] / 32u, NB = o->p[3] / 32u, per = K + NB;
+    const uint32_t tiles = out->block_count / NB;
+    member->stage.per = per;
+    member->stage.count = tiles;
+    member->tile = (A16ConvTile){plan->slots, q16x_at(e, o->y), q16x_at(e, o->z), plan->slots + tiles * per,
+                                 K, NB, NB * 1024u, 1024u};
+}
+
+Q16_PW_SECTION static void issue_pair_member(const PairMember *m) {
+    A16ConvTile t = m->tile;
+    for (uint32_t i = 0; i < m->stage.count; i++, t.a += m->stage.per, t.c += t.nb)
+        a16_conv_tile(&t);
+}
+
+Q16_PW_SECTION static void overlap_conv_pair(void *ctx, uint32_t part, uint32_t parts) {
+    PairMember *members = ctx;
+    const StageJob *j = &members[1].stage;
+    const int stride2 = j->group_step == 4u && j->xph == j->ph && j->xpw == j->pw && !(j->xfh & 7);
+    const uint32_t groups = j->K / 9u, items = j->count * groups;
+    /* The owner can stage a small tail after it has queued the current HMX
+     * work. The three other workers start their disjoint ranges at launch. */
+    const uint32_t tail = items / 8u;
+    if (!part)
+        issue_pair_member(&members[0]);
+    if (!tail || (j->group_step != 1u && !stride2)) {
+        if (part)
+            stage_task(&members[1].stage, part - 1u, parts - 1u);
+        return;
+    }
+    const uint32_t front = items - tail;
+    const uint32_t start = part ? front * (part - 1u) / (parts - 1u) : front;
+    const uint32_t stop = part ? front * part / (parts - 1u) : items;
+    stage_channel_groups(j, stride2, groups, start, stop);
+}
+
+/* Equal input geometry produces the same staged activation tile sequence.
+ * A sibling can read those tiles with the original plan's pointer stride. */
+Q16_PW_SECTION static int same_activations(const Q16Op *a, const PairMember *first,
+                                                                       const Q16Op *b, const PairMember *second) {
+    return a->p[0] == 3u && a->x == b->x && a->p[1] == b->p[1] && a->p[2] == b->p[2] &&
+           first->stage.tw == second->stage.tw && first->stage.count == second->stage.count &&
+           first->stage.ph == second->stage.ph && first->stage.pw == second->stage.pw;
+}
+
+Q16_PW_SECTION void q16_a16_group_run(Q16Exec *e, const Q16Op *o, uint32_t count) {
+    PairMember members[Q16_CONV_GROUP_MAX];
+    const uint32_t pointwise_first = o->p[0] == 1u;
+    if (pointwise_first)
+        pointwise_member(e, o, members);
+    for (uint32_t i = pointwise_first; i < count; i++)
+        pair_member(e, o + i, members + i);
+    if (!pointwise_first)
+        e->parallel(stage_task, &members[0].stage);
+    for (uint32_t i = 0; i + 1u < count; i++) {
+        PairMember *first = members + i, *second = first + 1;
+        if (same_activations(o + i, first, o + i + 1u, second)) {
+            second->tile.a = first->tile.a;
+            second->stage.per = first->stage.per;
+            issue_pair_member(first);
+        } else {
+            e->parallel(overlap_conv_pair, first);
+        }
+    }
+    issue_pair_member(&members[count - 1u]);
+    e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
+    for (uint32_t i = pointwise_first; i < count; i++) {
+        const PairMember *m = members + i;
+        copy_planned_output(e, m->out, m->plan, m->tile.c, m->stage.tw, m->tile.nb);
+    }
+    e->matrix_ops += count;
+}
+
 static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     const Q16Program *p = e->program;
     const Q16Tensor *T = p->tensors;
@@ -193,7 +569,7 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     if (!count || !e->finish || (k != 1u && k != 3u) || (s != 1u && s != 2u) || (k == 1u && s != 1u))
         return 0;
     if (T[o->x].direct || T[o->out].direct || T[o->y].direct != 1u || T[o->z].direct != 1u ||
-        (T[o->y].offset & 1023u) || (T[o->z].offset & 255u))
+        (q16_tensor_vtcm_offset(e, o->y) & 1023u) || (q16_tensor_vtcm_offset(e, o->z) & 255u))
         return 0;
     const Qnn16Shape X = T[o->x].dims, Xf = T[o->x].full, Xp = T[o->x].padding;
     const Qnn16Shape Y = T[o->out].dims, Yf = T[o->out].full, Yp = T[o->out].padding;
@@ -210,21 +586,31 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         return 0;
     if (chunk > tiles)
         chunk = tiles;
-    /* Pointer arrays live in the cursor: staging slots, output pointers, weight pointers. */
-    const uint64_t bytes = 4u * ((uint64_t)chunk * per + (uint64_t)chunk * NB + (uint64_t)NB * K);
+    /* Pointer arrays live in the cursor: staging slots and output pointers. */
+    const uint64_t bytes = 4u * ((uint64_t)chunk * per + (uint64_t)chunk * NB);
     if (bytes > q16_a16_scratch(p, o))
         return 0;
 
-    uint8_t **S = (uint8_t **)cursor;
+    const Q16ConvTilePlan *plan = e->conv_placement ? e->conv_placement[o - p->ops] : NULL;
+    if (k == 1u && plan) {
+        issue_planned_pointwise(plan, (const uint8_t *)q16x_at(e, o->y), (const uint8_t *)q16x_at(e, o->z),
+                                tiles, K, NB);
+        e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
+        copy_planned_output(e, &T[o->out], plan, plan->slots + tiles * per, tw, NB);
+        e->matrix_ops++;
+        return 1;
+    }
+
+    uint8_t **S = plan ? plan->slots : (uint8_t **)cursor;
     uint8_t **C = S + chunk * per;
-    uint8_t **W = C + chunk * NB;
-    for (uint32_t j = 0; j < chunk * per; j++)
-        S[j] = e->vtcm + p->words[o->p[5] + j];
-    uint8_t *const y = (uint8_t *)q16x_at(e, o->y);
+    if (!plan)
+        for (uint32_t j = 0; j < chunk * per; j++)
+            S[j] = e->vtcm + p->words[o->p[5] + j];
+    const uint8_t *w = (const uint8_t *)q16x_at(e, o->y);
     const uint8_t *fi = (const uint8_t *)q16x_at(e, o->z);
-    for (uint32_t n = 0; n < NB; n++)
-        for (uint32_t pr = 0; pr < K; pr++)
-            W[n * K + pr] = y + (size_t)(k == 1u ? pr * NB + n : n * K + pr) * 1024u;
+    /* 1x1 packs [pair][group]; 3x3 packs [group][pair]. */
+    const uint32_t w_pair_step = (k == 1u ? NB : 1u) * 1024u;
+    const uint32_t w_group_step = (k == 1u ? 1u : K) * 1024u;
 
     /* Tap t reads window (dy, dx) of channel group kb * group_step + cgo and uses weight tile T = tile_of[t]. */
     static const uint32_t s2_tile[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
@@ -289,16 +675,17 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         else
             stage_task(&job, 0, 1);
 #endif
-        for (uint32_t i = 0; i < m; i++) {
-            const uint32_t t = first + i, by = t / tw, bx = t % tw;
-            for (uint32_t n = 0; n < NB; n++) {
-                const uint32_t w = p->words[T[o->out].block_first + t * NB + n];
-                const int direct = w != Q16P_NONE && whole_block(Y, Yp, by, bx, n);
-                C[i * NB + n] = direct ? e->vtcm + w : S[i * per + K + n];
+        if (!plan)
+            for (uint32_t i = 0; i < m; i++) {
+                const uint32_t t = first + i, by = t / tw, bx = t % tw;
+                for (uint32_t n = 0; n < NB; n++) {
+                    const uint32_t w = p->words[T[o->out].block_first + t * NB + n];
+                    const int direct = w != Q16P_NONE && whole_block(Y, Yp, by, bx, n);
+                    C[i * NB + n] = direct ? e->vtcm + w : S[i * per + K + n];
+                }
             }
-        }
         for (uint32_t i = 0; i < m; i++) {
-            A16ConvTile L = {S + i * per, W, fi, C + i * NB, K, NB};
+            A16ConvTile L = {S + i * per, w, fi, C + i * NB, K, NB, w_pair_step, w_group_step};
 #ifndef A16_SKIP_LEAF /* timing experiments only */
             a16_conv_tile(&L);
 #else
@@ -306,20 +693,76 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
 #endif
         }
         e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
-        /* Partial output blocks: store the logical lanes of the temporaries (predicated HVX). */
-        for (uint32_t i = 0; i < m; i++) {
-            const uint32_t t = first + i, by = t / tw, bx = t % tw;
-            for (uint32_t n = 0; n < NB; n++) {
-                const uint32_t w = p->words[T[o->out].block_first + t * NB + n];
-                if (w == Q16P_NONE || whole_block(Y, Yp, by, bx, n) || Y.c <= 32u * n)
-                    continue;
-                copy_logical(S[i * per + K + n], e->vtcm + w, (int32_t)Yp.h - 8 * (int32_t)by,
-                             (int32_t)Yp.w - 4 * (int32_t)bx, Y.h, Y.w, Y.c - 32u * n < 32u ? Y.c - 32u * n : 32u);
+        if (plan) {
+            copy_planned_output(e, &T[o->out], plan, C, tw, NB);
+        } else {
+            /* Partial output blocks: store the logical lanes of the temporaries (predicated HVX). */
+            for (uint32_t i = 0; i < m; i++) {
+                const uint32_t t = first + i, by = t / tw, bx = t % tw;
+                for (uint32_t n = 0; n < NB; n++) {
+                    const uint32_t w = p->words[T[o->out].block_first + t * NB + n];
+                    if (w == Q16P_NONE || whole_block(Y, Yp, by, bx, n) || Y.c <= 32u * n)
+                        continue;
+                    copy_logical(S[i * per + K + n], e->vtcm + w, (int32_t)Yp.h - 8 * (int32_t)by,
+                                 (int32_t)Yp.w - 4 * (int32_t)bx, Y.h, Y.w, Y.c - 32u * n < 32u ? Y.c - 32u * n : 32u);
+                }
             }
         }
     }
     e->matrix_ops++;
     return 1;
+}
+/* Fully logical aligned output tiles can be issued together and drained once. */
+Q16_PW_SECTION int q16_a16_pointwise_ready(const Q16Program *p, const Q16Op *o) {
+    if (o->kind != Q16_CONV_U16 || o->p[0] != 1u || o->p[1] != 1u || !o->p[6])
+        return 0;
+    const Q16Tensor *X = &p->tensors[o->x], *Y = &p->tensors[o->out];
+    const Q16Tensor *W = &p->tensors[o->y], *F = &p->tensors[o->z];
+    if (X->direct || Y->direct || W->direct != 1u || F->direct != 1u || (W->offset & 1023u) || (F->offset & 255u))
+        return 0;
+    if (X->full.b != 1u || Y->full.b != 1u || X->padding.b || Y->padding.b ||
+        X->padding.h || X->padding.w || X->padding.c || Y->padding.h || Y->padding.w || Y->padding.c ||
+        X->full.h != Y->full.h || X->full.w != Y->full.w || X->full.c != o->p[2] ||
+        Y->full.h != Y->dims.h || Y->full.w != Y->dims.w || Y->full.c != Y->dims.c ||
+        Y->dims.c != o->p[3] || (Y->dims.h & 7u) || (Y->dims.w & 3u))
+        return 0;
+    const uint32_t tiles = (Y->dims.h / 8u) * (Y->dims.w / 4u), K = o->p[2] / 32u, N = o->p[3] / 32u;
+    if (!tiles || !K || !N || o->p[6] / (K + N) < tiles ||
+        4u * (uint64_t)tiles * (K + 2u * N) > q16_a16_scratch(p, o))
+        return 0;
+    for (uint32_t b = 0; b < X->block_count; b++)
+        if (p->words[X->block_first + b] == Q16P_NONE)
+            return 0;
+    for (uint32_t b = 0; b < Y->block_count; b++)
+        if (p->words[Y->block_first + b] == Q16P_NONE)
+            return 0;
+    return 1;
+}
+
+/* Planning has checked block placement and excluded output dependencies.
+ * Issue directly from each tile's block table, then let the caller drain. */
+Q16_PW_SECTION void q16_a16_pointwise_issue(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
+    const Q16Program *p = e->program;
+    const Q16Tensor *X = &p->tensors[o->x], *Y = &p->tensors[o->out];
+    const uint32_t K = o->p[2] / 32u, N = o->p[3] / 32u, tiles = Y->block_count / N;
+    const Q16ConvTilePlan *plan = e->conv_placement ? e->conv_placement[o - p->ops] : NULL;
+    const uint8_t *weight = (const uint8_t *)q16x_at(e, o->y), *fi = (const uint8_t *)q16x_at(e, o->z);
+    if (plan) {
+        issue_planned_pointwise(plan, weight, fi, tiles, K, N);
+        e->matrix_ops++;
+        return;
+    }
+    const uint32_t *x = p->words + X->block_first, *y = p->words + Y->block_first;
+    uint8_t **a = (uint8_t **)cursor, **out = a + K;
+    A16ConvTile tile = {a, weight, fi, out, K, N, N * 1024u, 1024u};
+    for (uint32_t m = 0; m < tiles; m++, x += K, y += N) {
+        for (uint32_t i = 0; i < K; i++)
+            a[i] = e->vtcm + x[i];
+        for (uint32_t i = 0; i < N; i++)
+            out[i] = e->vtcm + y[i];
+        a16_conv_tile(&tile);
+    }
+    e->matrix_ops++;
 }
 #endif
 

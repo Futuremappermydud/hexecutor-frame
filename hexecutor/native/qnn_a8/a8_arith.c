@@ -5,10 +5,9 @@
  * expression, in the same order, as the portable handler in a8_exec.c. FP contraction
  * is off so no fused multiply-add changes a rounding.
  *  - LINCLIP: the output depends only on the input code, so a 256-entry LUT is built.
- *  - ADD/MUL: the output depends only on the (x, y) code pair: each pair is evaluated
- *    once from the per-code operands a[] and b[] and memoised in 64 dead VTCM blocks
- *    (p[6]/p[7]; a DDR memo was slower on the device than evaluating every element).
- * Pixels are walked as runs of channels that stay inside one 32-channel block group,
+ *  - ADD/MUL: vector arithmetic computes each result directly. The scalar path can
+ *    cache code pairs in 64 temporary VTCM blocks (p[6]/p[7]).
+ * The scalar path walks runs of channels that stay inside one 32-channel block group,
  * so each run is one q16x_ptr call per tensor. Absent blocks read as 0 and skip writes,
  * as in the portable gather/scatter. Element-wise, so x may alias out. */
 #pragma STDC FP_CONTRACT OFF
@@ -20,7 +19,7 @@
 #endif
 #ifdef __HVX__
 #include <hexagon_types.h>
-#include <hvx_hexagon_protos.h>
+#include "../qnn16/qnn16_hvx_lane_mask.h"
 #endif
 
 
@@ -32,7 +31,7 @@ typedef struct {
     float so, zo_f;
     int memo;                /* ADD/MUL results memoised per (x, y) code pair in mb[] */
     uint16_t *mb[Q16_A8_MEMO_BLOCKS]; /* memo blocks (VTCM, p[6]/p[7]), 1024 entries each */
-    uint8_t lut[256];        /* LINCLIP */
+    const uint8_t *lut, *packed_lut; /* LINCLIP */
     float a[256], bop[256];  /* ADD/MUL: exact per-code operands (x and y) */
 } ArithJob;
 
@@ -52,6 +51,42 @@ static inline uint32_t arith_clamp_u8(float v) {
 }
 static int arith_same_dims(Qnn16Shape p, Qnn16Shape q) {
     return p.b == q.b && p.h == q.h && p.w == q.w && p.c == q.c;
+}
+
+static void arith_make_lut(uint8_t *table, const Q16Op *o) {
+    const float sx = arith_f32(o->p[0]), so = arith_f32(o->p[1]);
+    const int32_t zx = (int32_t)o->p[2], zo = (int32_t)o->p[3];
+    for (uint32_t i = 0; i < 256u; i++) {
+        const int32_t centered = (int32_t)i - zx;
+        const float v = ((float)centered * sx) / so + (float)zo;
+        table[i] = (uint8_t)arith_clamp_u8(v);
+    }
+}
+
+static void arith_pack_lut(uint8_t *packed, const uint8_t *table) {
+    for (uint32_t bank = 0; bank < 8u; bank++) {
+        /* vlut32 selects a pair of 64-byte halves and either byte parity. */
+        const uint32_t offset = (bank / 4u) * 128u + (bank & 1u) * 64u + ((bank >> 1) & 1u);
+        for (uint32_t i = 0; i < 32u; i++)
+            packed[offset + 2u * i] = table[32u * bank + i];
+    }
+}
+
+/* Key on the exact parameter words so reuse is independent of the graph
+ * and the table preserves the scalar evaluation order. */
+static const Q16A8Lut *arith_cached_lut(Q16A8LutCache *cache, const Q16Op *o) {
+    for (uint32_t i = 0; i < cache->count; i++)
+        if (!memcmp(cache->tables[i].parameters, o->p, sizeof cache->tables[i].parameters))
+            return &cache->tables[i];
+    const uint32_t capacity = sizeof cache->tables / sizeof cache->tables[0];
+    Q16A8Lut *table = &cache->tables[cache->next];
+    cache->next = (cache->next + 1u) % capacity;
+    if (cache->count < capacity)
+        cache->count++;
+    memcpy(table->parameters, o->p, sizeof table->parameters);
+    arith_make_lut(table->scalar, o);
+    arith_pack_lut(table->packed, table->scalar);
+    return table;
 }
 
 static void arith_run_lin(const uint8_t *src, uint8_t *dst, uint32_t n, const uint8_t *lut) {
@@ -151,22 +186,17 @@ static void arith_dispatch(Q16Exec *e, Q16Task task, void *ctx) {
 
 
 #ifdef __HVX__
-/* Block form, when x, y and out are Crouton tensors with one block layout and no shared blocks
- * (all of this program's LINCLIP/ADD/MUL): each 2048-byte block is 16 vectors of 4 pixels x 32
- * channels; codes are looked up with vgather and only logical lanes are stored (predicated).
- *  - LINCLIP: 256 halfword table (the LUT) in the completion tile at +1024.
- *  - ADD/MUL: the pair memo (contiguous, 128 KiB). A gathered 0 is a miss: a vector with a miss
- *    has its missing lanes computed scalar (filling the memo, padding lanes too, so a recurring
- *    padding pair costs once) and their logical lanes stored again.
- * Gather results land in this part's 256 bytes of the completion tile (idle outside HMX ops). */
+/* Block form for Crouton tensors with the same block layout: each vector holds four pixels
+ * of 32 channels. Stores touch only logical lanes. LINCLIP uses a register lookup table.
+ * ADD/MUL use qf32 and correct lanes near rounding boundaries in a per-worker spill slot. */
 typedef struct {
     const ArithJob *j;
     const uint32_t *bx, *by, *bo;
     uint32_t blocks, nh, nw, nc, ph, pw, pc, H, W, C, B;
-    uint8_t *memo, *table, *gdst;
+    uint8_t *table, *gdst;
     /* ADD/MUL qf32 form (arith_qf_vector): zero points, scales, 1 / so and zo + 2.5 */
-    int qf;
     int32_t zx, zy;
+    int mul255;
     float sx, sy, inv, c2, eps;
 } ArithVec;
 
@@ -180,6 +210,19 @@ static inline HVX_Vector arith_splatf(float f) {
     memcpy(&b, &f, 4);
     return Q6_V_vsplat_R((int)b);
 }
+/* Round x*y/255 for unsigned byte codes. The halfword intermediates fit
+ * since x*y is at most 65025. Byte multiplies split even and odd lanes. */
+static inline HVX_Vector arith_mul255(HVX_Vector x, HVX_Vector y) {
+    const HVX_Vector bias = Q6_V_vsplat_R(0x00800080);
+    const HVX_VectorPair p = Q6_Wuh_vmpy_VubVub(x, y);
+    const HVX_Vector lo = Q6_Vh_vadd_VhVh(Q6_V_lo_W(p), bias);
+    const HVX_Vector hi = Q6_Vh_vadd_VhVh(Q6_V_hi_W(p), bias);
+    const HVX_Vector even = Q6_Vh_vadd_VhVh(lo, Q6_Vuh_vlsr_VuhR(lo, 8));
+    const HVX_Vector odd = Q6_Vh_vadd_VhVh(hi, Q6_Vuh_vlsr_VuhR(hi, 8));
+    /* Extract the high byte of each halfword while interleaving the lanes. */
+    return Q6_Vb_vshuffo_VbVb(odd, even);
+}
+
 /* One vector (128 codes) of ADD/MUL without division or memo. With A = (x - zx) * sx and
  * B = (y - zy) * sy, the reference rounds (A op B) / so + zo + 0.5 in five IEEE steps; this
  * estimates it in qf32 (products, 1 / so). Both have about six roundings of at most 2^-23 of the
@@ -187,11 +230,13 @@ static inline HVX_Vector arith_splatf(float f) {
  * 255 (sx + sy) / so + |zo| + 3, since A + B may cancel), so they differ by under 12 * 2^-23 * M;
  * v->eps is 8 * 2^-23 * M doubled (at least 2^-10). A lane whose estimate is more than eps from an
  * integer has the reference's floor, and a lane estimated below -2 or above 258 saturates like the
- * reference. The other lanes take arith_pair through `spill` (512 bytes). */
+ * reference. The other lanes take arith_pair through the worker’s VTCM spill slot. */
 static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector yv, uint8_t *spill) {
+    if (v->mul255)
+        return arith_mul255(xv, yv);
     const HVX_Vector zero = Q6_V_vzero(), one = Q6_V_vsplat_R(1), two = Q6_V_vsplat_R(2), v255 = Q6_V_vsplat_R(255);
     const HVX_Vector vzx = Q6_V_vsplat_R(v->zx), vzy = Q6_V_vsplat_R(v->zy), vsx = arith_splatf(v->sx),
-                     vsy = arith_splatf(v->sy), vc2 = arith_splatf(v->c2), fone = arith_splatf(1.0f);
+                     vsy = arith_splatf(v->sy), vc2 = arith_splatf(v->c2);
     const HVX_Vector vinv = Q6_Vqf32_vadd_VsfVsf(arith_splatf(v->inv), zero);
     const HVX_Vector eps = arith_splatf(v->eps), eps1 = arith_splatf(1.0f - v->eps), top = arith_splatf(262.0f);
     const HVX_Vector lo_sat = zero, hi_sat = arith_splatf(260.0f);
@@ -206,11 +251,8 @@ static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector y
         const HVX_Vector AB = v->j->kind == Q16_ADD_U8 ? Q6_Vqf32_vadd_Vqf32Vqf32(A, B) : Q6_Vqf32_vmpy_Vqf32Vqf32(A, B);
         const HVX_Vector t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_Vqf32Vqf32(AB, vinv), vc2));
         const HVX_Vector tc = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(t2, zero), top);
-        HVX_Vector n2 = Q6_Vw_equals_Vsf(tc);
-        HVX_Vector d = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(tc, Q6_Vsf_equals_Vw(n2)));
-        const HVX_VectorPred neg = Q6_Q_vcmp_gt_VsfVsf(zero, d);
-        n2 = Q6_V_vmux_QVV(neg, Q6_Vw_vsub_VwVw(n2, one), n2);
-        d = Q6_V_vmux_QVV(neg, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(d, fone)), d);
+        const HVX_Vector n2 = Q6_Vw_equals_Vsf(tc);
+        const HVX_Vector d = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(tc, Q6_Vsf_equals_Vw(n2)));
         HVX_VectorPred safe = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VsfVsf(d, eps), Q6_Q_vcmp_gt_VsfVsf(eps1, d));
         safe = Q6_Q_or_QQ(safe, Q6_Q_or_QQ(Q6_Q_vcmp_gt_VsfVsf(lo_sat, t2), Q6_Q_vcmp_gt_VsfVsf(t2, hi_sat)));
         code[q] = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(Q6_Vw_vsub_VwVw(n2, two), zero), v255);
@@ -227,77 +269,49 @@ static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector y
         volatile HVX_Vector *sv = (volatile HVX_Vector *)spill;
         sv[0] = xv;
         sv[1] = yv;
-        sv[2] = Q6_Vub_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(uns[3], uns[2]), Q6_Vh_vpack_VwVw_sat(uns[1], uns[0]));
-        sv[3] = res;
+        sv[2] = res;
         volatile uint8_t *b = (volatile uint8_t *)spill;
-        for (uint32_t k = 0; k < 128u; k++)
-            if (b[256u + k])
-                b[384u + k] = (uint8_t)arith_pair(v->j, b[k], b[128u + k]);
-        res = sv[3];
+        for (uint32_t q = 0; q < 4u; q++) {
+            uint32_t pending = q16_hvx_word_mask(Q6_Q_vcmp_eq_VwVw(uns[q], one));
+            while (pending) {
+                const uint32_t k = q * 32u + (uint32_t)__builtin_ctz(pending);
+                b[256u + k] = (uint8_t)arith_pair(v->j, b[k], b[128u + k]);
+                pending &= pending - 1u;
+            }
+        }
+        res = sv[2];
     }
     return res;
 }
 
-/* Scalar redo of one block: fill the memo for every lane, store the logical lanes. */
-static void arith_block_scalar(const ArithVec *v, const uint8_t *xb, const uint8_t *yb, uint8_t *ob, uint32_t r0,
-                               uint32_t r1, uint32_t c0, uint32_t c1, uint32_t j0, uint32_t j1) {
-    const ArithJob *j = v->j;
-    uint16_t *memo = (uint16_t *)v->memo;
-    if (!memo) { /* LINCLIP */
-        for (uint32_t r = r0; r < r1; r++)
-            for (uint32_t c = c0; c < c1; c++)
-                for (uint32_t ch = j0; ch < j1; ch++) {
-                    const uint32_t at = (r * 8u + c) * 32u + ch;
-                    ob[at] = j->lut[xb[at]];
-                }
-        return;
-    }
-    for (uint32_t r = 0; r < 8u; r++)
-        for (uint32_t c = 0; c < 8u; c++)
-            for (uint32_t ch = 0; ch < 32u; ch++) {
-                const uint32_t at = (r * 8u + c) * 32u + ch, k = ((uint32_t)xb[at] << 8) | yb[at];
-                uint32_t m = memo[k];
-                if (!m) {
-                    m = 0x100u | arith_pair(j, xb[at], yb[at]);
-                    memo[k] = (uint16_t)m;
-                }
-                if (r >= r0 && r < r1 && c >= c0 && c < c1 && ch >= j0 && ch < j1)
-                    ob[at] = (uint8_t)m;
+/* Scalar form for callers with more workers than there are spill slots. */
+static void arith_block_scalar(const ArithJob *j, const uint8_t *xb, const uint8_t *yb, uint8_t *ob,
+                               uint32_t r0, uint32_t r1, uint32_t c0, uint32_t c1, uint32_t j0, uint32_t j1) {
+    for (uint32_t r = r0; r < r1; r++)
+        for (uint32_t c = c0; c < c1; c++)
+            for (uint32_t ch = j0; ch < j1; ch++) {
+                const uint32_t at = (r * 8u + c) * 32u + ch;
+                ob[at] = yb ? (uint8_t)arith_pair(j, xb[at], yb[at]) : j->lut[xb[at]];
             }
 }
 
-/* Memo misses of one vector (gathered halfwords in got[0..128), lane order): fill the memo
- * and store the logical lanes (pixel col0 + lane / 32, channel lane % 32). */
-static void arith_lanes_scalar(const ArithVec *v, const uint8_t *xs, const uint8_t *ys, uint8_t *os,
-                               const uint16_t *got, int row_live, uint32_t col0, uint32_t c0, uint32_t c1,
-                               uint32_t j0, uint32_t j1) {
-    uint16_t *memo = (uint16_t *)v->memo;
-    const volatile uint32_t *gw = (const volatile uint32_t *)got;
-    for (uint32_t w = 0; w < 64u; w++) {
-        const uint32_t pair = gw[w];
-        if ((pair & 0xffffu) && (pair >> 16))
-            continue;
-        for (uint32_t e = 2u * w; e < 2u * w + 2u; e++) {
-            if ((e & 1u ? pair >> 16 : pair & 0xffffu))
-                continue;
-            const uint32_t k = ((uint32_t)xs[e] << 8) | ys[e];
-            uint32_t m = memo[k];
-            if (!m) {
-                m = 0x100u | arith_pair(v->j, xs[e], ys[e]);
-                memo[k] = (uint16_t)m;
-            }
-            const uint32_t col = col0 + e / 32u, ch = e % 32u;
-            if (row_live && col >= c0 && col < c1 && ch >= j0 && ch < j1)
-                os[e] = (uint8_t)m;
-        }
-    }
+/* Eight disjoint 32-entry banks cover all byte codes. The OR forms
+ * preserve the lookup result for lanes that belong to the earlier banks. */
+static inline HVX_Vector arith_byte_lut(HVX_Vector codes, const HVX_Vector *table) {
+    const HVX_Vector lo = table[0], hi = table[1];
+    HVX_Vector val = Q6_Vb_vlut32_VbVbI(codes, lo, 0);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, lo, 1);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, lo, 2);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, lo, 3);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 4);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 5);
+    val = Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 6);
+    return Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 7);
 }
 
 static void arith_vec_task(void *ctx, uint32_t part, uint32_t parts) {
     const ArithVec *v = ctx;
     const ArithJob *j = v->j;
-    const HVX_Vector zero = Q6_V_vzero();
-    uint8_t *g = v->gdst + part * 256u;
     for (uint32_t i = part; i < v->blocks; i += parts) {
         const uint32_t oo = v->bo[i];
         if (oo == Q16P_NONE)
@@ -319,8 +333,8 @@ static void arith_vec_task(void *ctx, uint32_t part, uint32_t parts) {
             continue;
         uint8_t *ob = j->e->vtcm + oo;
         const uint8_t *xb = j->e->vtcm + v->bx[i], *yb = v->by ? j->e->vtcm + v->by[i] : 0;
-        if (parts > 4u) { /* the gather area holds four parts */
-            arith_block_scalar(v, xb, yb, ob, R0, R1, C0, C1, J0, J1);
+        if (yb && parts > 4u) {
+            arith_block_scalar(j, xb, yb, ob, R0, R1, C0, C1, J0, J1);
             continue;
         }
         /* Lane predicate per column parity: channels [J0, J1) of pixels [C0, C1). */
@@ -339,43 +353,11 @@ static void arith_vec_task(void *ctx, uint32_t part, uint32_t parts) {
             const uint32_t h = vi & 1u;
             if (!live[h])
                 continue;
-            if (v->qf) {
-                Q6_vmem_QRIV(q[h], ob + vi * 128u,
-                             arith_qf_vector(v, *(const HVX_Vector *)(xb + vi * 128u),
-                                             *(const HVX_Vector *)(yb + vi * 128u), v->gdst + part * 512u));
-                continue;
-            }
-            const HVX_VectorPair xw = Q6_Wuh_vunpack_Vub(*(const HVX_Vector *)(xb + vi * 128u));
-            if (v->memo) {
-                const HVX_VectorPair yw = Q6_Wuh_vunpack_Vub(*(const HVX_Vector *)(yb + vi * 128u));
-                const HVX_Vector k0 = Q6_V_vor_VV(Q6_Vh_vasl_VhR(Q6_V_lo_W(xw), 8), Q6_V_lo_W(yw));
-                const HVX_Vector k1 = Q6_V_vor_VV(Q6_Vh_vasl_VhR(Q6_V_hi_W(xw), 8), Q6_V_hi_W(yw));
-                /* vgathermhw takes even lanes from the low word vector, odd lanes from the high one: vzxt interleaves. */
-                const HVX_VectorPair w0 = Q6_Wuw_vzxt_Vuh(k0), w1 = Q6_Wuw_vzxt_Vuh(k1);
-                Q6_vgather_ARMWw((HVX_Vector *)g, (uint32_t)(uintptr_t)v->memo, 131071,
-                                 Q6_W_vcombine_VV(Q6_Vw_vasl_VwR(Q6_V_hi_W(w0), 1), Q6_Vw_vasl_VwR(Q6_V_lo_W(w0), 1)));
-                Q6_vgather_ARMWw((HVX_Vector *)(g + 128u), (uint32_t)(uintptr_t)v->memo, 131071,
-                                 Q6_W_vcombine_VV(Q6_Vw_vasl_VwR(Q6_V_hi_W(w1), 1), Q6_Vw_vasl_VwR(Q6_V_lo_W(w1), 1)));
-            } else {
-                Q6_vgather_ARMVh((HVX_Vector *)g, (uint32_t)(uintptr_t)v->table, 511, Q6_Vh_vasl_VhR(Q6_V_lo_W(xw), 1));
-                Q6_vgather_ARMVh((HVX_Vector *)(g + 128u), (uint32_t)(uintptr_t)v->table, 511,
-                                 Q6_Vh_vasl_VhR(Q6_V_hi_W(xw), 1));
-            }
-            const HVX_Vector g0 = *(volatile HVX_Vector *)g, g1 = *(volatile HVX_Vector *)(g + 128u);
-            Q6_vmem_QRIV(q[h], ob + vi * 128u, Q6_Vb_vpacke_VhVh(g1, g0));
-            if (!v->memo)
-                continue;
-            /* Any memo miss (a gathered 0) in this vector: fold the compare to one word. */
-            HVX_Vector m = Q6_V_vor_VV(Q6_V_vand_QR(Q6_Q_vcmp_eq_VhVh(g0, zero), 0x01010101),
-                                       Q6_V_vand_QR(Q6_Q_vcmp_eq_VhVh(g1, zero), 0x01010101));
-            m = Q6_V_vor_VV(m, Q6_V_vror_VR(m, 64));
-            m = Q6_V_vor_VV(m, Q6_V_vror_VR(m, 32));
-            m = Q6_V_vor_VV(m, Q6_V_vror_VR(m, 16));
-            m = Q6_V_vor_VV(m, Q6_V_vror_VR(m, 8));
-            m = Q6_V_vor_VV(m, Q6_V_vror_VR(m, 4));
-            if (Q6_R_vextract_VR(m, 0))
-                arith_lanes_scalar(v, xb + vi * 128u, yb + vi * 128u, ob + vi * 128u, (const uint16_t *)g,
-                                   vi >> 1 >= R0 && vi >> 1 < R1, (vi & 1u) * 4u, C0, C1, J0, J1);
+            const HVX_Vector x = *(const HVX_Vector *)(xb + vi * 128u);
+            const HVX_Vector codes =
+                yb ? arith_qf_vector(v, x, *(const HVX_Vector *)(yb + vi * 128u), v->gdst + part * 512u)
+                   : arith_byte_lut(x, (const HVX_Vector *)v->table);
+            Q6_vmem_QRIV(q[h], ob + vi * 128u, codes);
         }
     }
 }
@@ -422,13 +404,17 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
         return 0;
     v.gdst = e->vtcm + Q16P_COMPLETION_OFFSET;
     if (job->binary) {
-        v.qf = 1;
         v.sx = arith_f32(o->p[0]);
         v.sy = arith_f32(o->p[1]);
         v.inv = 1.0f / job->so;
         v.c2 = job->zo_f + 2.5f;
         v.zx = (int32_t)o->p[3];
         v.zy = (int32_t)o->p[4];
+        /* hx * hy / 255 stays at least 1/510 away from a half-code.
+         * With a normal input scale in this range, the FP32 reference's
+         * rounding error is below 0.001 code. */
+        v.mul255 = job->kind == Q16_MUL_U8 && o->p[0] == o->p[2] && o->p[1] == 0x3b808081u &&
+                   !(o->p[3] | o->p[4] | o->p[5]) && v.sx >= 0x1p-30f && v.sx <= 0x1p30f;
         const float zo_abs = job->zo_f < 0.0f ? -job->zo_f : job->zo_f;
         const float M = job->kind == Q16_ADD_U8 ? 255.0f * (v.sx + v.sy) / job->so + zo_abs + 3.0f : 512.0f + zo_abs;
         v.eps = 16.0f * 0x1p-23f * M;
@@ -438,12 +424,13 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
             return 0;
     } else {
         v.table = v.gdst + 1024u;
-        uint16_t *t = (uint16_t *)v.table;
-        for (uint32_t i = 0; i < 256u; i++)
-            t[i] = job->lut[i];
+        if (job->packed_lut)
+            memcpy(v.table, job->packed_lut, 256u);
+        else
+            arith_pack_lut(v.table, job->lut);
     }
 #ifdef A8_QF_SELFCHECK /* simulator only: every (x, y) pair of this op through arith_qf_vector */
-    if (v.qf) {
+    if (job->binary) {
         uint32_t bad = 0;
         uint8_t *sp = v.gdst; /* 512 bytes of the completion tile */
         for (uint32_t x0 = 0; x0 < 256u; x0++)
@@ -496,13 +483,15 @@ int q16_a8_arith_fast(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     job.po = p->tensors[o->out].padding.c;
     job.binary = binary;
 
+    uint8_t lut[256];
     if (!binary) {
-        const float sx = arith_f32(o->p[0]), so = arith_f32(o->p[1]);
-        const int32_t zx = (int32_t)o->p[2], zo = (int32_t)o->p[3];
-        for (uint32_t i = 0; i < 256u; i++) {
-            int32_t v0 = (int32_t)i - zx;
-            float v = ((float)v0 * sx) / so + (float)zo;
-            job.lut[i] = (uint8_t)arith_clamp_u8(v);
+        if (e->a8_luts) {
+            const Q16A8Lut *table = arith_cached_lut(e->a8_luts, o);
+            job.lut = table->scalar;
+            job.packed_lut = table->packed;
+        } else {
+            arith_make_lut(lut, o);
+            job.lut = lut;
         }
     } else {
         const float sx = arith_f32(o->p[0]), sy = arith_f32(o->p[1]);
@@ -513,19 +502,19 @@ int q16_a8_arith_fast(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
             job.a[i] = (float)((int32_t)i - zx) * sx;
             job.bop[i] = (float)((int32_t)i - zy) * sy;
         }
-        /* Pair memo in the VTCM blocks qnn16_scratch.py assigned (p[6], p[7]), cleared first. */
-        if (o->p[7] == Q16_A8_MEMO_BLOCKS) {
-            job.memo = 1;
-            for (uint32_t i = 0; i < Q16_A8_MEMO_BLOCKS; i++)
-                job.mb[i] = (uint16_t *)(e->vtcm + p->words[o->p[6] + i]);
-            arith_dispatch(e, arith_clear_task, &job);
-        }
     }
 #ifdef __HVX__
-    /* Up to four parts share the completion tile's gather area (engine: four). */
+    /* The engine uses four parts and each part has its own spill slot. */
     if (arith_vec(e, o, &job))
         goto done;
 #endif
+    /* The scalar path may use a pair memo. Vector arithmetic produces codes directly. */
+    if (binary && o->p[7] == Q16_A8_MEMO_BLOCKS) {
+        job.memo = 1;
+        for (uint32_t i = 0; i < Q16_A8_MEMO_BLOCKS; i++)
+            job.mb[i] = (uint16_t *)(e->vtcm + p->words[o->p[6] + i]);
+        arith_dispatch(e, arith_clear_task, &job);
+    }
     arith_dispatch(e, arith_rows_task, &job);
 #ifdef __HVX__
 done:
