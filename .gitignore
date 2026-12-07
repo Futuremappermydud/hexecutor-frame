@@ -19,6 +19,7 @@
 *.pickle
 *.hmesh
 *.glb
+*.v12w
 *.qdrx
 *.hxfg
 *.task
