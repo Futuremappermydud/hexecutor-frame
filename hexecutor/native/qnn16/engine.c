@@ -73,9 +73,9 @@ typedef struct {
 } Shared;
 
 #define TILE_PLAN_COUNT 640u
-#define TILE_PLAN_SLOTS 90112u
+#define TILE_PLAN_SLOTS 96000u
 #define TILE_PLAN_PARTIALS 4096u
-static const void *conv_placement[HXFG_MAX_GRAPHS][Q16P_MAX_OPS];
+static void *conv_placement[HXFG_MAX_GRAPHS][Q16P_MAX_OPS];
 static Q16ConvTilePlan tile_plans[TILE_PLAN_COUNT];
 static uint8_t *tile_plan_slots[TILE_PLAN_SLOTS];
 static uint16_t tile_plan_partial[TILE_PLAN_PARTIALS];
@@ -125,8 +125,9 @@ static Q16InputCache input_cache_plan(const Q16Program *p, const HxSessionConfig
         uint64_t reads = 0;
         for (i = 0; i < h->ops; i++) {
             const Q16Op *o = &p->ops[i];
-            if ((o->kind != Q16_INPUT_U8 && (o->kind != Q16_INPUT_PAD_U16 || excluded_slot != Q16P_NONE)) ||
-                o->p[0] != slot)
+            /* INPUT_U16 and INPUT_PAD_U16 of one slot share a U16 cache (same scale and zero point). */
+            const int u16_in = o->kind == Q16_INPUT_PAD_U16 || o->kind == Q16_INPUT_U16;
+            if ((o->kind != Q16_INPUT_U8 && (!u16_in || excluded_slot != Q16P_NONE)) || o->p[0] != slot)
                 continue;
             const Q16Tensor *out = &p->tensors[o->out];
             if (out->dims.c != 32u)
@@ -134,7 +135,8 @@ static Q16InputCache input_cache_plan(const Q16Program *p, const HxSessionConfig
             if (excluded_slot == Q16P_NONE && o->kind == Q16_INPUT_U8 && ((io->dims.w & 3u) || o->p[2] || out->dims.w != io->dims.w ||
                     (uint64_t)o->p[1] + out->dims.h > io->dims.h))
                 continue;
-            if (first && (o->kind != first->kind || o->p[4] != first->p[4] || o->p[5] != first->p[5]))
+            if (first && ((o->kind == Q16_INPUT_U8) != (first->kind == Q16_INPUT_U8) || o->p[4] != first->p[4] ||
+                          o->p[5] != first->p[5]))
                 break;
             if (!first)
                 first = o;
@@ -151,7 +153,7 @@ static Q16InputCache input_cache_plan(const Q16Program *p, const HxSessionConfig
         if (first && i == h->ops && reads > pixels + pixels / 8u && reads - pixels > best_reuse) {
             const uint32_t bytes = first->kind == Q16_INPUT_U8 ? io->bytes / 4u : io->bytes / 2u;
             /* The payload limit excludes the separately reserved vector guard. */
-            if (bytes > 512u * 1024u)
+            if (bytes > 2u * 1024u * 1024u)
                 continue;
             const uint32_t start = end - ((bytes + 255u) & ~127u);
             if (start < Q16P_LOW_SPILL_START ||
@@ -350,7 +352,7 @@ while ((gen = s->generation) == seen)
                 uint32_t used;
                 const Q16Op *o = &p->ops[op];
                 if (q16_dense_fill_ok(p, o))
-                    conv_placement[graph][op] = o;
+                    conv_placement[graph][op] = (void *)o;
                 const uint32_t width = o->kind == Q16_CONV_U16 ? 4u :
                     o->kind == Q16_CONV_U8 && o->p[0] == 1u ? 8u : 0u;
                 if (width && plans < TILE_PLAN_COUNT &&
@@ -379,7 +381,9 @@ while ((gen = s->generation) == seen)
     if (!init_error)
         for (uint32_t i = 0; i < cfg->graphs; i++) {
             memset(conv_runs[i], 0, programs[i].header->ops);
-            uint32_t batches = q16_conv_group_plan(&programs[i], conv_placement[i], conv_runs[i]);
+            uint32_t batches = q16_conv_group_plan(&programs[i], conv_placement[i], conv_runs[i],
+                                                   VTCM, SCRATCH, SCRATCH_BYTES,
+                                                   has_residency[i] ? &residencies[i] : NULL);
             batches += q16_pointwise_plan(&programs[i], conv_runs[i]);
             batches += q16_s2d_plan(&programs[i], conv_runs[i]);
             has_conv_runs[i] = batches != 0;
@@ -418,7 +422,7 @@ while ((gen = s->generation) == seen)
             Q16Exec e = {p, VTCM, arena, SCRATCH,
                          (const uint8_t *)(QDO_BASE + c->constants), qnn16_conv1x1, qnn16_hmx_finish,
                          parallel, 0, 0, spill, cache.source ? &cache : NULL, &a8_luts,
-                         conv_placement[graph], has_residency[graph] ? &residencies[graph] : NULL};
+                         (const void *const *)conv_placement[graph], has_residency[graph] ? &residencies[graph] : NULL};
             const uint8_t *runs = has_conv_runs[graph] ? conv_runs[graph] : NULL;
             s->sequence = seq;
             qnn16_hmx_reset();
@@ -433,7 +437,9 @@ while ((gen = s->generation) == seen)
                         break;
                     }
                 }
+#ifndef Q16_NO_OP_PROFILE
                 uint64_t began = cycles();
+#endif
                 uint32_t ran = 1;
                 /* A run of weight copies, or of independent GroupNorm-chain tile ops, is one parallel job;
                  * its cycles go to its first op. */
@@ -458,8 +464,6 @@ while ((gen = s->generation) == seen)
                 for (uint32_t k = 0; k < ran && op + k < Q16_PROFILE_CYCLES; k++)
                     ((volatile uint64_t *)((uint8_t *)SERVICE + Q16P_PROFILE_OFFSET))[op + k] =
                         k ? 0 : cycles() - began;
-#else
-                (void)began;
 #endif
                 if (error) {
                     fail = op;

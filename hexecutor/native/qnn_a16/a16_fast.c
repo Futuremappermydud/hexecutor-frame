@@ -287,18 +287,21 @@ Q16_PW_SECTION static void s2d_pair_phases_task(void *ctx, uint32_t part, uint32
     const S2dJob *j = ctx;
     const HVX_Vector zero = Q6_V_vzero();
     uint8_t *base = j->e->vtcm;
-    for (uint32_t row = part; row < 2u * j->rows; row += parts) {
+    const uint32_t xnc = j->xnc, ync = j->ync;
+    const uint32_t items = 2u * j->rows * xnc;
+    for (uint32_t it = part; it < items; it += parts) {
+        const uint32_t row = it / xnc, g = it % xnc;
         const uint32_t oy = row / 2u, phase = (row & 1u) * 2u;
         const uint32_t fy = row + j->X->padding.h;
-        const uint32_t *src = fy < j->X->full.h ? j->xb + (fy / 8u) * j->xnw : NULL;
-        const uint32_t *dst = j->yb + ((oy / 8u) * j->ynw) * 4u + phase;
+        const uint32_t *src = fy < j->X->full.h ? j->xb + (fy / 8u) * j->xnw * xnc + g : NULL;
+        const uint32_t *dst = j->yb + ((oy / 8u) * j->ynw) * ync + 4u * g + phase;
         const uint32_t xr = (fy & 7u) * 256u, yr = (oy & 7u) * 256u;
         for (uint32_t pair = 0; pair < j->Y->dims.w / 2u; pair++) {
-            const uint32_t a = src && pair < j->xnw ? src[pair] : Q16P_NONE;
-            const uint32_t b = src && pair + 1u < j->xnw ? src[pair + 1u] : Q16P_NONE;
+            const uint32_t a = src && pair < j->xnw ? src[pair * xnc] : Q16P_NONE;
+            const uint32_t b = src && pair + 1u < j->xnw ? src[(pair + 1u) * xnc] : Q16P_NONE;
             const HVX_Vector va = a == Q16P_NONE ? zero : *(const HVX_Vector *)(base + a + xr + 128u);
             const HVX_Vector vb = b == Q16P_NONE ? zero : *(const HVX_Vector *)(base + b + xr);
-            const uint32_t *out = dst + (pair / 2u) * 4u;
+            const uint32_t *out = dst + (pair / 2u) * ync;
             const uint32_t pixel_offset = yr + (pair & 1u) * 128u;
             if (out[0] != Q16P_NONE)
                 *(HVX_Vector *)(base + out[0] + pixel_offset) = Q6_Vh_vshuffo_VhVh(vb, va);
@@ -312,9 +315,9 @@ Q16_PW_SECTION static void s2d_pair_phases_task(void *ctx, uint32_t part, uint32
 Q16_PW_SECTION static void s2d_dispatch_task(void *ctx, uint32_t part, uint32_t parts) {
     const S2dJob *j = ctx;
     const Q16Tensor *X = j->X, *Y = j->Y;
-    const int pair_phases = X->dims.c == 32u && X->full.c == 32u && !X->padding.c &&
+    const int pair_phases = X->dims.c == X->full.c && !(X->dims.c & 31u) && !X->padding.c &&
                             X->padding.w == 3u && !(X->full.w & 3u) &&
-                            Y->dims.c == 128u && Y->full.c == 128u &&
+                            Y->dims.c == 4u * X->dims.c && Y->full.c == Y->dims.c &&
                             !Y->padding.w && !Y->padding.h && !(Y->dims.w & 1u);
     if (pair_phases)
         s2d_pair_phases_task(ctx, part, parts);
@@ -607,7 +610,10 @@ static void cached_in_row_task(void *ctx, uint32_t part, uint32_t parts) {
 static int input_from_cache(InJob *j, const Q16Io *io) {
     Q16InputCache *cache = j->e->input_cache;
     const Q16Op *o = j->o;
-    if (!cache || o->kind != Q16_INPUT_PAD_U16 || cache->source->kind != o->kind || cache->source->p[0] != o->p[0] ||
+    /* INPUT_U16 and INPUT_PAD_U16 of one slot share the cache (engine.c input_cache_plan). */
+    const int u16_kind = o->kind == Q16_INPUT_PAD_U16 || o->kind == Q16_INPUT_U16;
+    if (!cache || !u16_kind || (cache->source->kind != Q16_INPUT_PAD_U16 && cache->source->kind != Q16_INPUT_U16) ||
+        cache->source->p[0] != o->p[0] ||
         cache->source->p[4] != o->p[4] || cache->source->p[5] != o->p[5])
         return 0;
     if (!cache->ready) {
@@ -755,7 +761,12 @@ out_pairs(const OutJob *j, uint32_t part, uint32_t parts, uint32_t bytes) {
         for (; x < X->dims.w; x += 2u) {
             const HVX_Vector codes = out_pair_codes(blocks, vtcm, j->xnc, x + X->padding.w, bytes, first_pixel);
             const HVX_Vector f = out_mul(Q6_Vw_vsub_VwVw(codes, j->vzp), j->vmh, j->vml, j->vadj);
-            put_bytes(dst + x * bytes, f, x + 1u < X->dims.w ? 2u * bytes : bytes);
+            const uint32_t nbytes = x + 1u < X->dims.w ? 2u * bytes : bytes;
+            uint8_t *p = dst + x * bytes;
+            if (nbytes == 128u && !((uintptr_t)p & 127u))
+                *(HVX_Vector *)p = f;
+            else
+                put_bytes(p, f, nbytes);
         }
     }
 }
@@ -796,6 +807,113 @@ static void out_task(void *ctx, uint32_t part, uint32_t parts) {
     }
 }
 
+/* Aligned row-streaming writer for OUTPUT_U16 with C > 16 and even padding.w.
+ * Streams full 128-byte aligned stores to uncached DDR; when consecutive rows are
+ * contiguous and each row is 64-byte aligned (e.g. 42ch x 24px = 4032 B), pairs of
+ * rows are streamed together per thread so every single store is full 128B aligned. */
+typedef struct {
+    uint8_t *ptr;
+    HVX_Vector buf;
+    uint32_t fill;
+    uint32_t head_a;
+} OutStream;
+
+static inline __attribute__((always_inline)) void out_stream_init(OutStream *s, uint8_t *dst) {
+    const uint32_t a = (uint32_t)(uintptr_t)dst & 127u;
+    s->ptr = dst - a;
+    s->buf = Q6_V_vzero();
+    s->fill = a;
+    s->head_a = a;
+}
+
+static inline __attribute__((always_inline)) void out_stream_push(OutStream *s, HVX_Vector v, uint32_t bytes) {
+    const uint32_t fill = s->fill;
+    if (!fill && bytes == 128u) {
+        *(HVX_Vector *)s->ptr = v;
+        s->ptr += 128u;
+        return;
+    }
+    const HVX_Vector r = fill ? Q6_V_vror_VR(v, (int)(128u - fill)) : v;
+    const HVX_Vector merged = fill ? Q6_V_vmux_QVV(Q6_Q_vsetq_R((int)fill), s->buf, r) : v;
+    if (fill + bytes >= 128u) {
+        if (s->head_a) {
+            Q6_vmem_QRIV(Q6_Q_not_Q(Q6_Q_vsetq_R((int)s->head_a)), s->ptr, merged);
+            s->head_a = 0;
+        } else {
+            *(HVX_Vector *)s->ptr = merged;
+        }
+        s->ptr += 128u;
+        s->fill = fill + bytes - 128u;
+        s->buf = r;
+    } else {
+        s->buf = merged;
+        s->fill = fill + bytes;
+    }
+}
+
+static inline __attribute__((always_inline)) void out_stream_flush(OutStream *s) {
+    if (!s->fill)
+        return;
+    if (s->head_a) {
+        Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq_R((int)s->fill), Q6_Q_vsetq_R((int)s->head_a)), s->ptr, s->buf);
+    } else {
+        Q6_vmem_QRIV(Q6_Q_vsetq_R((int)s->fill), s->ptr, s->buf);
+    }
+}
+
+Q16_PW_SECTION static void out_row_stream(void *ctx, uint32_t part, uint32_t parts) {
+    const OutJob *j = ctx;
+    const Q16Tensor *X = j->X;
+    const uint32_t groups = (X->dims.c + 31u) / 32u;
+    const uint32_t last_bytes = (X->dims.c - 32u * (groups - 1u)) * 4u;
+    const uint32_t row_bytes = j->W * j->C * 4u;
+    const int pair_rows = X->dims.w == j->W && !(X->dims.h & 1u) && (row_bytes & 127u) && !((2u * row_bytes) & 127u);
+    const uint32_t step = pair_rows ? 2u : 1u;
+    const uint32_t chunks = X->dims.h / step;
+    for (uint32_t ch = part; ch < chunks; ch += parts) {
+        const uint32_t y0 = ch * step;
+        OutStream s;
+        out_stream_init(&s, (uint8_t *)j->dst + (size_t)y0 * row_bytes);
+        for (uint32_t dy = 0; dy < step; dy++) {
+            const uint32_t y = y0 + dy;
+            const uint32_t fy = y + X->padding.h;
+            const uint32_t *blocks = j->xb + (fy / 8u) * j->xnw * j->xnc + X->padding.c / 32u;
+            const uint8_t *vtcm = j->e->vtcm + (fy & 7u) * 256u;
+            for (uint32_t x = 0; x < X->dims.w; x += 2u) {
+                const uint32_t fx = x + X->padding.w;
+                const uint32_t *blk = blocks + (fx / 4u) * j->xnc;
+                const uint32_t px_off = (fx & 2u) * 64u;
+                const uint32_t npx = x + 1u < X->dims.w ? 2u : 1u;
+                if (groups == 2u) {
+                    const uint32_t o0 = blk[0], o1 = blk[1];
+                    const HVX_Vector v0 = o0 == Q16P_NONE ? Q6_V_vzero() : *(const HVX_Vector *)(vtcm + o0 + px_off);
+                    const HVX_Vector v1 = o1 == Q16P_NONE ? Q6_V_vzero() : *(const HVX_Vector *)(vtcm + o1 + px_off);
+                    const HVX_VectorPair w0 = Q6_Wuw_vzxt_Vuh(v0);
+                    const HVX_VectorPair w1 = Q6_Wuw_vzxt_Vuh(v1);
+                    out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(Q6_V_lo_W(w0), j->vzp), j->vmh, j->vml, j->vadj), 128u);
+                    out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(Q6_V_lo_W(w1), j->vzp), j->vmh, j->vml, j->vadj), last_bytes);
+                    if (npx == 2u) {
+                        out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(Q6_V_hi_W(w0), j->vzp), j->vmh, j->vml, j->vadj), 128u);
+                        out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(Q6_V_hi_W(w1), j->vzp), j->vmh, j->vml, j->vadj), last_bytes);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < npx; k++) {
+                        for (uint32_t g = 0; g < groups; g++) {
+                            const uint32_t off = blk[g];
+                            const HVX_Vector v = off == Q16P_NONE ? Q6_V_vzero() : *(const HVX_Vector *)(vtcm + off + px_off);
+                            const HVX_VectorPair W = Q6_Wuw_vzxt_Vuh(v);
+                            const HVX_Vector codes = k ? Q6_V_hi_W(W) : Q6_V_lo_W(W);
+                            const HVX_Vector f = out_mul(Q6_Vw_vsub_VwVw(codes, j->vzp), j->vmh, j->vml, j->vadj);
+                            out_stream_push(&s, f, g + 1u == groups ? last_bytes : 128u);
+                        }
+                    }
+                }
+            }
+        }
+        out_stream_flush(&s);
+    }
+}
+
 static int output_fast(Q16Exec *e, const Q16Op *o) {
     const Q16Program *p = e->program;
     const Q16Tensor *X = &p->tensors[o->x];
@@ -828,8 +946,12 @@ static int output_fast(Q16Exec *e, const Q16Op *o) {
     const uint32_t pairs = (X->dims.w + 1u + (X->padding.w & 1u)) / 2u;
     j.items = X->dims.h * pairs * ((X->dims.c + 31u) / 32u);
     Q16Task task = out_task;
-    if (!(X->padding.w & 1u) && j.C <= 16u)
-        task = j.C == 16u ? out_16_channels : j.C == 5u ? out_5_channels : out_short_pairs;
+    if (!(X->padding.w & 1u)) {
+        if (j.C <= 16u)
+            task = j.C == 16u ? out_16_channels : j.C == 5u ? out_5_channels : out_short_pairs;
+        else
+            task = out_row_stream;
+    }
     run(e, task, &j);
     return 1;
 }

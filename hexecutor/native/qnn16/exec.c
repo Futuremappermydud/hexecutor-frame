@@ -616,39 +616,213 @@ Q16_PW_SECTION uint32_t q16_pointwise_plan(const Q16Program *p, uint8_t *run) {
     }
     return batches;
 }
-/* Staging and all output blocks count as writes while two jobs overlap. */
-Q16_PW_SECTION static int conv_pair_marks(const Q16Program *p, const Q16Op *o, Q16Marks *mark) {
+/* Persistent tensor footprints (reads of x/y/z, writes of out) for a CONV_U16 op. */
+Q16_PW_SECTION static int conv_rw_marks(const Q16Program *p, const Q16Op *o, Q16Marks *mark) {
     memset(mark, 0, sizeof *mark);
     if (!mark_tensor(p, o->x, mark->r) || !mark_tensor(p, o->y, mark->r) ||
         !mark_tensor(p, o->z, mark->r) || !mark_tensor(p, o->out, mark->w))
         return 0;
-    /* A fully logical pointwise plan reads and writes its own tiles directly. */
-    if (o->p[0] == 1u) {
-        for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
-            if (mark->r[g] & mark->w[g])
-                return 0;
-        return 1;
-    }
-    const uint32_t *staged = p->words + o->p[5];
-    for (uint32_t i = 0; i < o->p[6]; i++)
-        if (!mark_range(mark->w, staged[i], (uint64_t)staged[i] + Q16_GRANULE))
+    for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+        if (mark->r[g] & mark->w[g])
             return 0;
     return 1;
 }
 
+Q16_PW_SECTION static void
+liveness_mark_write(const Q16Program *p, uint32_t id, uint32_t *keep, uint32_t *kill) {
+    if (id == Q16P_NONE)
+        return;
+    const Q16Tensor *t = &p->tensors[id];
+    if (t->direct == 2u)
+        return;
+    const int same_shape = t->dims.b == t->full.b && t->dims.h == t->full.h &&
+                           t->dims.w == t->full.w && t->dims.c == t->full.c &&
+                           !t->padding.b && !t->padding.h && !t->padding.w && !t->padding.c;
+    const uint32_t bw = t->dtype == Q16_U8 ? 8u : 4u;
+    const int whole = same_shape && (t->direct != 0u || (!(t->dims.h & 7u) && !(t->dims.w % bw) && !(t->dims.c & 31u)));
+    if (t->direct == 1u) {
+        const uint64_t lo = t->offset, hi = lo + (t->bytes ? t->bytes : 1u);
+        if (!whole) {
+            mark_range(keep, lo, hi);
+            return;
+        }
+        const uint64_t f_lo = (lo + Q16_GRANULE - 1u) & ~(uint64_t)(Q16_GRANULE - 1u);
+        const uint64_t f_hi = hi & ~(uint64_t)(Q16_GRANULE - 1u);
+        if (f_lo < f_hi)
+            mark_range(kill, f_lo, f_hi);
+        if (lo < f_lo)
+            mark_range(keep, lo, f_lo < hi ? f_lo : hi);
+        if (f_hi < hi)
+            mark_range(keep, f_hi > lo ? f_hi : lo, hi);
+        return;
+    }
+    if (whole)
+        mark_tensor(p, id, kill);
+    else
+        mark_tensor(p, id, keep);
+}
+
+Q16_PW_SECTION static void
+op_liveness(const Q16Program *p, const Q16Op *o, uint32_t *keep, uint32_t *kill) {
+    memset(keep, 0, Q16_GRANULE_WORDS * sizeof(uint32_t));
+    memset(kill, 0, Q16_GRANULE_WORDS * sizeof(uint32_t));
+    switch (o->kind) {
+    case Q16_COPY:
+        if (o->out != Q16P_NONE && p->tensors[o->out].direct == 1u) {
+            const uint64_t lo = p->tensors[o->out].offset, hi = lo + o->p[1];
+            const uint64_t f_lo = (lo + Q16_GRANULE - 1u) & ~(uint64_t)(Q16_GRANULE - 1u);
+            const uint64_t f_hi = hi & ~(uint64_t)(Q16_GRANULE - 1u);
+            if (f_lo < f_hi)
+                mark_range(kill, f_lo, f_hi);
+            if (lo < f_lo)
+                mark_range(keep, lo, f_lo < hi ? f_lo : hi);
+            if (f_hi < hi)
+                mark_range(keep, f_hi > lo ? f_hi : lo, hi);
+        }
+        break;
+    case Q16_FILL:
+        for (uint32_t i = 0; i < o->p[1]; i++) {
+            const uint32_t off = p->words[o->p[0] + i];
+            mark_range(kill, off, (uint64_t)off + Q16_GRANULE);
+        }
+        break;
+    case Q16_ZAP:
+    case Q16_ZAP_U8:
+        for (uint32_t i = 0; i < o->p[1]; i++) {
+            const uint32_t off = p->words[o->p[0] + i];
+            mark_range(keep, off, (uint64_t)off + Q16_GRANULE);
+        }
+        break;
+    case Q16_INPUT:
+    case Q16_INPUT_U8:
+    case Q16_INPUT_U16:
+    case Q16_INPUT_PAD_U16:
+        liveness_mark_write(p, o->out, keep, kill);
+        break;
+    case Q16_CONV_U16:
+    case Q16_CONV_U8:
+        mark_tensor(p, o->x, keep);
+        mark_tensor(p, o->y, keep);
+        mark_tensor(p, o->z, keep);
+        liveness_mark_write(p, o->out, keep, kill);
+        break;
+    case Q16_ADD_U16:
+    case Q16_MUL_EW_U16:
+    case Q16_ADD_U8:
+    case Q16_MUL_U8:
+    case Q16_MUL:
+        mark_tensor(p, o->x, keep);
+        mark_tensor(p, o->y, keep);
+        liveness_mark_write(p, o->out, keep, kill);
+        break;
+    case Q16_OUTPUT:
+    case Q16_OUTPUT_U8:
+    case Q16_OUTPUT_U16:
+    case Q16_S2D:
+    case Q16_S2D_U8:
+    case Q16_FORMAT:
+    case Q16_FORMAT_U8:
+    case Q16_RESIZE_NEAREST:
+    case Q16_RESIZE_NEAREST_U8:
+    case Q16_LINCLIP_U16:
+    case Q16_LINCLIP_U8:
+    case Q16_SLICE:
+    case Q16_SLICE_U8:
+    case Q16_MOVE:
+        mark_tensor(p, o->x, keep);
+        liveness_mark_write(p, o->out, keep, kill);
+        break;
+    case Q16_CONCAT:
+    case Q16_CONCAT_U8:
+        for (uint32_t i = 0; i < o->p[2]; i++)
+            mark_tensor(p, p->words[o->p[1] + i], keep);
+        liveness_mark_write(p, o->out, keep, kill);
+        break;
+    default:
+        /* Conservative fallback for any other op kind: treat all VTCM as live. */
+        memset(keep, 0xff, Q16_GRANULE_WORDS * sizeof(uint32_t));
+        break;
+    }
+    for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+        kill[g] &= ~keep[g];
+}
+
+Q16_PW_SECTION static uint32_t
+conv_stage_need(const Q16Program *p, const Q16Op *o, const Q16ConvTilePlan *plan) {
+    const Q16Tensor *out = &p->tensors[o->out];
+    const uint32_t tiles = ((out->full.h + 7u) / 8u) * ((out->full.w + 3u) / 4u);
+    const uint32_t k = o->p[0];
+    const uint32_t act = k == 3u ? tiles * (o->p[2] / 32u) * 9u : 0u;
+    return act + plan->partial_count;
+}
+
+Q16_PW_SECTION static uint32_t
+alloc_dead_block(uint32_t *avail, uint32_t *word_cursor, uint32_t *written) {
+    for (uint32_t w = *word_cursor; w < Q16_GRANULE_WORDS; w++) {
+        uint32_t bits = avail[w];
+        if (bits) {
+            const uint32_t bit = (uint32_t)__builtin_ctz(bits);
+            avail[w] = bits & (bits - 1u);
+            *word_cursor = w;
+            if (written)
+                written[w] |= 1u << bit;
+            return w * 32u + bit;
+        }
+    }
+    return Q16P_NONE;
+}
+
 Q16_PW_SECTION uint32_t
-q16_conv_group_plan(const Q16Program *p, const void *const *placement, uint8_t *runs) {
+q16_conv_group_plan(const Q16Program *p, void *const *placement, uint8_t *runs, uint8_t *vtcm,
+                    uint8_t *scratch, uint32_t scratch_bytes, Q16Residency *res) {
+    _Static_assert(Q16_VTCM_BITMAP_WORDS == Q16_GRANULE_WORDS, "residency and staging bitmaps differ");
+    const uint32_t nops = p->header->ops;
+    const uint32_t row_bytes = Q16_GRANULE_WORDS * sizeof(uint32_t);
+    if (!vtcm || !scratch || (uint64_t)nops * row_bytes > scratch_bytes)
+        return 0;
+    uint32_t (*dead_after)[Q16_GRANULE_WORDS] = (uint32_t (*)[Q16_GRANULE_WORDS])scratch;
+    uint32_t dead[Q16_GRANULE_WORDS], keep[Q16_GRANULE_WORDS], kill[Q16_GRANULE_WORDS];
+    memset(dead, 0xff, sizeof dead);
+    dead[Q16_GRANULE_WORDS - 1u] &= ~(1u << 31u); /* reserve completion tile */
+    for (uint32_t pass = 0; pass < 2u; pass++) {
+        for (uint32_t k = nops; k > 0u; k--) {
+            const uint32_t idx = k - 1u;
+            if (pass == 1u) {
+                memcpy(dead_after[idx], dead, sizeof dead);
+                dead_after[idx][Q16_GRANULE_WORDS - 1u] &= ~(1u << 31u);
+                /* Pinned weights stay resident across runs although the program sees them as dead. */
+                if (res && res->valid)
+                    for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+                        dead_after[idx][g] &= ~res->pinned_blocks[g];
+            }
+            op_liveness(p, &p->ops[idx], keep, kill);
+            for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+                dead[g] = (dead[g] | kill[g]) & ~keep[g];
+        }
+    }
+
     uint32_t groups = 0;
     RunState *s = &run_state;
-    for (uint32_t i = 0; i + 1u < p->header->ops;) {
+    for (uint32_t i = 0; i + 1u < nops;) {
         uint32_t n = 0;
         const Q16Op *first = &p->ops[i];
-        if (placement[i] && (q16_a16_pair_ready(p, first) ||
-                             q16_a16_pointwise_ready(p, first)) && conv_pair_marks(p, first, &s->acc)) {
-            for (n = 1; n < Q16_CONV_GROUP_MAX && i + n < p->header->ops; n++) {
+        /* First, check if static staging slots already allow grouping (preserving
+         * pointwise-led and already-disjoint pairs without extra slot churn). */
+        int use_dynamic = 0;
+        if (placement[i] && (q16_a16_pair_ready(p, first) || q16_a16_pointwise_ready(p, first)) &&
+            conv_rw_marks(p, first, &s->acc)) {
+            if (first->p[0] == 3u) {
+                const uint32_t *st = p->words + first->p[5];
+                for (uint32_t j = 0; j < first->p[6]; j++)
+                    mark_range(s->acc.w, st[j], (uint64_t)st[j] + Q16_GRANULE);
+            }
+            for (n = 1; n < 4u && i + n < nops; n++) {
                 const Q16Op *o = &p->ops[i + n];
-                if (!placement[i + n] || !q16_a16_pair_ready(p, o) || !conv_pair_marks(p, o, &s->op))
+                if (!placement[i + n] || !q16_a16_pair_ready(p, o) || !conv_rw_marks(p, o, &s->op))
                     break;
+                const uint32_t *st = p->words + o->p[5];
+                for (uint32_t j = 0; j < o->p[6]; j++)
+                    mark_range(s->op.w, st[j], (uint64_t)st[j] + Q16_GRANULE);
                 uint32_t g = 0;
                 for (; g < Q16_GRANULE_WORDS; g++)
                     if ((s->acc.w[g] & (s->op.r[g] | s->op.w[g])) || (s->op.w[g] & s->acc.r[g]))
@@ -661,7 +835,73 @@ q16_conv_group_plan(const Q16Program *p, const void *const *placement, uint8_t *
                 }
             }
         }
+        /* Otherwise, for heavy 3x3 convs (ci * co >= 8192) whose static staging
+         * slots collide, dynamically assign disjoint dead VTCM blocks. */
+        if (n < 2u && placement[i] && first->p[0] == 3u && first->p[2] * first->p[3] >= 8192u &&
+            q16_a16_pair_ready(p, first) && conv_rw_marks(p, first, &s->acc)) {
+            uint32_t need = conv_stage_need(p, first, (const Q16ConvTilePlan *)placement[i]);
+            for (n = 1; n < Q16_CONV_GROUP_MAX && i + n < nops; n++) {
+                const Q16Op *o = &p->ops[i + n];
+                if (!placement[i + n] || !q16_a16_pair_ready(p, o) ||
+                    o->p[2] * o->p[3] < 8192u ||
+                    !conv_rw_marks(p, o, &s->op))
+                    break;
+                uint32_t g = 0;
+                for (; g < Q16_GRANULE_WORDS; g++)
+                    if ((s->acc.w[g] & (s->op.r[g] | s->op.w[g])) || (s->op.w[g] & s->acc.r[g]))
+                        break;
+                if (g != Q16_GRANULE_WORDS)
+                    break;
+                const uint32_t add_need = conv_stage_need(p, o, (const Q16ConvTilePlan *)placement[i + n]);
+                const uint32_t *da = dead_after[i + n];
+                uint32_t avail_count = 0;
+                for (g = 0; g < Q16_GRANULE_WORDS; g++) {
+                    const uint32_t busy = s->acc.r[g] | s->acc.w[g] | s->op.r[g] | s->op.w[g];
+                    avail_count += (uint32_t)__builtin_popcount(da[g] & ~busy);
+                }
+                if (need + add_need > avail_count)
+                    break;
+                need += add_need;
+                for (g = 0; g < Q16_GRANULE_WORDS; g++) {
+                    s->acc.r[g] |= s->op.r[g];
+                    s->acc.w[g] |= s->op.w[g];
+                }
+            }
+            if (n >= 2u)
+                use_dynamic = 1;
+        }
         if (n >= 2u) {
+            if (use_dynamic) {
+                uint32_t avail[Q16_GRANULE_WORDS];
+                const uint32_t *da = dead_after[i + n - 1u];
+                for (uint32_t g = 0; g < Q16_GRANULE_WORDS; g++)
+                    avail[g] = da[g] & ~(s->acc.r[g] | s->acc.w[g]);
+                avail[Q16_GRANULE_WORDS - 1u] &= ~(1u << 31u);
+                uint32_t cursor = 0;
+                for (uint32_t m = 0; m < n; m++) {
+                    const Q16Op *o = &p->ops[i + m];
+                    Q16ConvTilePlan *plan = (Q16ConvTilePlan *)placement[i + m];
+                    const Q16Tensor *out = &p->tensors[o->out];
+                    const uint32_t k = o->p[0];
+                    const uint32_t K = (o->p[2] / 32u) * (k == 1u ? 1u : 9u), NB = o->p[3] / 32u, per = K + NB;
+                    const uint32_t tiles = ((out->full.h + 7u) / 8u) * ((out->full.w + 3u) / 4u);
+                    if (k == 3u) {
+                        for (uint32_t t = 0; t < tiles; t++)
+                            for (uint32_t kk = 0; kk < K; kk++)
+                                plan->slots[t * per + kk] = vtcm + alloc_dead_block(avail, &cursor, res && res->valid ? res->write_blocks : NULL) * Q16_GRANULE;
+                        q16_a16_bind_direct_taps(p, o, vtcm, plan);
+                    }
+                    if (plan->partial_count) {
+                        uint8_t **C = plan->slots + tiles * per;
+                        for (uint32_t j = 0; j < plan->partial_count; j++) {
+                            const uint32_t at = plan->partial[j], t = at / NB, ng = at % NB;
+                            uint8_t *addr = vtcm + alloc_dead_block(avail, &cursor, res && res->valid ? res->write_blocks : NULL) * Q16_GRANULE;
+                            plan->slots[t * per + K + ng] = addr;
+                            C[at] = addr;
+                        }
+                    }
+                }
+            }
             runs[i] = (uint8_t)(Q16_CONV_GROUP_RUN + n);
             groups++;
             i += n;

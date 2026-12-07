@@ -66,6 +66,8 @@ uint32_t q16_a16_exec(Q16Exec *, const Q16Op *, uint8_t *cursor);
 /* Fast forms; each returns 1 when it ran the op, 0 to fall back to the portable handler. */
 int q16_a16_conv_hmx(Q16Exec *, const Q16Op *, uint8_t *cursor); /* a16_conv_hmx.c: CONV_U16 on HMX */
 int q16_a16_pair_ready(const Q16Program *, const Q16Op *);
+int q16_a16_pointwise_plan_ready(const Q16Program *, const Q16Op *);
+void q16_a16_bind_direct_taps(const Q16Program *, const Q16Op *, uint8_t *vtcm, Q16ConvTilePlan *plan);
 void q16_a16_group_run(Q16Exec *, const Q16Op *, uint32_t count);
 int q16_a16_pointwise_ready(const Q16Program *, const Q16Op *);
 void q16_a16_pointwise_issue(Q16Exec *, const Q16Op *, uint8_t *);
