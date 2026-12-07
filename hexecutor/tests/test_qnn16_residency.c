@@ -7,6 +7,8 @@
  *   4. Re-staging after wake reset and error/cancellation reset
  *   5. Multi-graph residency: joint disjoint sharing and cross-graph conflict invalidation
  */
+/* The checks call the code under test inside assert(): keep them in release (NDEBUG) builds. */
+#undef NDEBUG
 #include "program.h"
 #include <assert.h>
 #include <stdint.h>
