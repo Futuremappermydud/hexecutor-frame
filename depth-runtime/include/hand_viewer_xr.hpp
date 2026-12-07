@@ -15,6 +15,12 @@ struct HandSkeleton {
     int joint_count = 21;
     bool right = false;
     std::shared_ptr<const hand_prediction::AdaptiveRigidPredictor> reprojection;
+    int track = -1;  // keys display-rate smoothing of reprojection between scenes
+};
+
+enum class HandRenderMode {
+    Skeleton,
+    SmoothMesh,
 };
 
 struct HandScene {
@@ -22,9 +28,15 @@ struct HandScene {
     // true: joints are in the OpenXR LOCAL space (world-locked at capture
     // time). false: joints are in head/VIEW space and follow the display pose.
     bool local_space = true;
+    HandRenderMode render_mode = HandRenderMode::Skeleton;
+    bool finger_collision = true;
+    float mesh_fill_alpha = 0.28f;
+    float mesh_outline_alpha = 0.85f;
+    float mesh_outline_width_m = 0.0012f;
     std::array<std::string, 3> hud{};
     std::array<uint8_t, 3> hud_color{110, 215, 255};
-    double reprojection_max_seconds = 0.075;
+    double reprojection_max_seconds = 0.100;
+    double reprojection_smoothing_seconds = 0.020;  // decay of each new prediction's jump; 0 = off
     uint64_t reprojection_space = 0;
 };
 
@@ -42,6 +54,7 @@ struct XrFrameTiming {
     uint64_t latch_ns = 0;    // the scene was taken for this frame (0: nothing was rendered)
     uint64_t display_ns = 0;  // predicted display time (needs XR_KHR_convert_timespec_time)
     uint64_t period_ns = 0;   // predicted display period
+    int64_t display_xr_time = 0;  // predicted display time as an XrTime (for XR_EXT_hand_tracking)
 };
 
 // 3D hand joints and bones in a transparent stereo projection layer over
@@ -56,9 +69,21 @@ public:
     // Test aid: draw and submit frames while the runtime says shouldRender is false (nobody wearing the headset), so
     // frame timing can be measured. Off by default.
     void renderWhenHidden(bool on);
+    // Enable XR_EXT_hand_tracking (when the runtime offers it) and create left/right hand trackers. Call before
+    // initialize(). SteamVR provides it from hand-role controllers' skeleton input, e.g. the frame_nir_hands driver.
+    void enableHandTracking(bool on);
+    bool handTrackingSupported() const;
+    // Locates both hands' 26 XR_EXT_hand_tracking joints in LOCAL at an XrTime (normally
+    // XrFrameTiming::display_xr_time) and appends the active ones to `hands` (joint_count 26, radii set). Render
+    // thread only, e.g. inside a SceneSource. Returns the number of hands appended.
+    int locateHands(int64_t xr_time, std::vector<HandSkeleton>& hands) const;
+    // Optional: load converted MANO runtime meshes (mano_left.hmesh, mano_right.hmesh) from `dir`
+    // before initialize(). Without this, built-in procedural Catmull-Clark smooth hand meshes are used.
+    void loadManoMeshes(const std::string& dir);
     void initialize(const char* app_name = "Frame Hand Joints");
     bool pollEvents();
     bool active() const;
+    bool smoothMeshAvailable() const;
     bool capturePoseSupported() const;
     uint64_t referenceSpaceChanges() const;
     // Display refresh rate from the last predicted display period (0 before the first frame).

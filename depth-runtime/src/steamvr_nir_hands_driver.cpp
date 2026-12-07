@@ -1,0 +1,568 @@
+// SteamVR driver "frame_nir_hands": stereo NIR hand tracking (capture stream, CDSP or ONNX Runtime inference,
+// tracking, display-time prediction) inside vrserver, published as two hand-role controllers with skeleton input.
+// Each hand device holds its role only while the stream shows that hand and none of the headset's controllers is in
+// it, so the controllers keep working.
+// SteamVR's OpenXR runtime turns their /input/skeleton components into XR_EXT_hand_tracking joints, which
+// frame_nir_hand_viewer and any other OpenXR application read.
+//
+// Settings section "driver_frame_nir_hands" (resources/settings/default.vrsettings; SteamVR's own `enable` key turns
+// the driver off): `arguments`, or when empty the file named by `argumentsFile`, holds the options of
+// nir_hand_engine::usage() plus the driver options in driver_usage().
+#include <openvr_driver.h>
+
+#include "hand_pose_predictor.hpp"
+#include "nir_hand_engine.hpp"
+#include "openxr_hand_joints.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace frame_nir_hands {
+
+constexpr const char* kSection = "driver_frame_nir_hands";
+
+void log(const std::string& line) {
+    if (auto* l = vr::VRDriverLog()) l->Log(("[frame_nir_hands] " + line + "\n").c_str());
+}
+
+const char* driver_usage() {
+    return "  driver: [--update-hz HZ (250)] [--predict-ahead-ms MS (-1 = 3 display periods)] [--predict-max-ms 0..100 (100)]\n"
+           "          [--predict-smooth-ms 0..100 (20)] [--result-timeout-ms MS (500)] [--hand-priority N (100)]\n"
+           "          [--controller-handoff-m M (0.15; 0 = never yield to a controller)] [--hand-lost-ms MS (1000; 0 = keep the role)]\n";
+}
+
+struct DriverOptions {
+    double update_hz = 250;
+    double predict_ahead_ms = -1;   // < 0: three display periods (SteamVR's prediction horizon from xrWaitFrame)
+    double predict_max_seconds = hand_prediction::AdaptiveRigidPredictor::kMaxHorizon;
+    double predict_smooth_seconds = 0.020;
+    double result_timeout_seconds = 0.5;
+    int hand_priority = 100;
+    // A hand gives its role back to the headset's controller while a controller is within this distance of the
+    // palm, and takes it again once every controller is 0.10 m further away for 0.3 s.
+    double controller_handoff_m = 0.15;
+    // A hand not seen for this long gives its role back (a hand holding a controller is often not detected).
+    double hand_lost_seconds = 1.0;
+};
+
+std::string read_setting(const char* key) {
+    char buffer[4096] = {};
+    vr::EVRSettingsError error = vr::VRSettingsError_None;
+    vr::VRSettings()->GetString(kSection, key, buffer, sizeof buffer, &error);
+    return error == vr::VRSettingsError_None ? std::string(buffer) : std::string();
+}
+
+std::string expand_home(std::string path) {
+    if (path.rfind("~/", 0) == 0) {
+        const char* home = std::getenv("HOME");
+        if (home) path = std::string(home) + path.substr(1);
+    }
+    return path;
+}
+
+// Whitespace-separated words; double quotes group, '#' starts a comment to the end of the line.
+std::vector<std::string> split_arguments(const std::string& text) {
+    std::vector<std::string> words;
+    std::string word;
+    bool quoted = false, have = false;
+    auto flush = [&] {
+        if (have) words.push_back(expand_home(word));
+        word.clear();
+        have = false;
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (!quoted && c == '#') {
+            while (i + 1 < text.size() && text[i + 1] != '\n') ++i;
+            flush();
+        } else if (c == '"') {
+            quoted = !quoted;
+            have = true;
+        } else if (!quoted && std::isspace(static_cast<unsigned char>(c))) {
+            flush();
+        } else {
+            word += c;
+            have = true;
+        }
+    }
+    flush();
+    return words;
+}
+
+// HMD poses sampled from vrserver, so the engine can locate the head at each pair's capture time.
+class HeadHistory {
+public:
+    struct Sample { uint64_t ns; openxr_hand_joints::Quat q; openxr_hand_joints::Vec3 p; };
+
+    void add(uint64_t ns, const vr::HmdMatrix34_t& m) {
+        openxr_hand_joints::Mat3 r{{m.m[0][0], m.m[1][0], m.m[2][0]}, {m.m[0][1], m.m[1][1], m.m[2][1]},
+                                   {m.m[0][2], m.m[1][2], m.m[2][2]}};
+        Sample s{ns, openxr_hand_joints::quatFromMat(r), {m.m[0][3], m.m[1][3], m.m[2][3]}};
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!samples_.empty() && ns <= samples_.back().ns) return;
+        samples_.push_back(s);
+        while (samples_.size() > kCapacity) samples_.pop_front();
+    }
+    void invalidate() { std::lock_guard<std::mutex> lock(mutex_); samples_.clear(); }
+
+    // Interpolated head pose. Up to 10 ms past the newest sample, that sample is used.
+    bool at(uint64_t ns, nirhands::Pose& out) const {
+        Sample s;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (samples_.empty() || ns < samples_.front().ns || ns > samples_.back().ns + 10000000ull) return false;
+            auto hi = std::lower_bound(samples_.begin(), samples_.end(), ns, [](const Sample& a, uint64_t t) { return a.ns < t; });
+            if (hi == samples_.end()) s = samples_.back();
+            else if (hi == samples_.begin() || hi->ns == ns) s = *hi;
+            else {
+                const Sample& a = *(hi - 1);
+                const Sample& b = *hi;
+                if (b.ns - a.ns > 50000000ull) return false;  // a tracking gap
+                const double t = double(ns - a.ns) / double(b.ns - a.ns);
+                openxr_hand_joints::Quat qb = b.q;
+                if (a.q.x * qb.x + a.q.y * qb.y + a.q.z * qb.z + a.q.w * qb.w < 0) qb = {-qb.x, -qb.y, -qb.z, -qb.w};
+                openxr_hand_joints::Quat q{a.q.x + (qb.x - a.q.x) * t, a.q.y + (qb.y - a.q.y) * t,
+                                           a.q.z + (qb.z - a.q.z) * t, a.q.w + (qb.w - a.q.w) * t};
+                const double n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+                s = {ns, {q.x / n, q.y / n, q.z / n, q.w / n}, openxr_hand_joints::lerp(a.p, b.p, t)};
+            }
+        }
+        const auto r = openxr_hand_joints::matFromQuat(s.q);
+        out.R.m = {r.x[0], r.y[0], r.z[0], r.x[1], r.y[1], r.z[1], r.x[2], r.y[2], r.z[2]};
+        out.t = {s.p[0], s.p[1], s.p[2]};
+        return true;
+    }
+
+private:
+    static constexpr size_t kCapacity = 1500;  // 3 s at 500 Hz
+    mutable std::mutex mutex_;
+    std::deque<Sample> samples_;
+};
+
+vr::HmdQuaternion_t to_hmd(const openxr_hand_joints::Quat& q) { return {q.w, q.x, q.y, q.z}; }
+
+class HandDevice : public vr::ITrackedDeviceServerDriver {
+public:
+    HandDevice(bool right, int priority) : right_(right), priority_(priority) {
+        pose_ = invalid_pose(false);
+    }
+    const char* serial() const { return right_ ? "frame_nir_hand_right" : "frame_nir_hand_left"; }
+    uint32_t id() const { return id_; }
+    bool right() const { return right_; }
+
+    vr::EVRInitError Activate(uint32_t object_id) override {
+        auto* props = vr::VRProperties();
+        const auto c = props->TrackedDeviceToPropertyContainer(object_id);
+        props->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "frame_nir_hands");
+        props->SetStringProperty(c, vr::Prop_ModelNumber_String, right_ ? "Frame NIR hand (right)" : "Frame NIR hand (left)");
+        props->SetStringProperty(c, vr::Prop_SerialNumber_String, serial());
+        props->SetStringProperty(c, vr::Prop_ManufacturerName_String, "frame-spatial-runtime");
+        props->SetStringProperty(c, vr::Prop_ControllerType_String, "frame_nir_hand");
+        props->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{frame_nir_hands}/input/frame_nir_hand_profile.json");
+        // Without a render model SteamVR draws its generic controller at the device pose (the palm). Apps draw the
+        // hand from the skeleton, so the device gets a single sub-millimetre triangle instead.
+        props->SetStringProperty(c, vr::Prop_RenderModelName_String, "{frame_nir_hands}frame_nir_hand_empty");
+        props->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
+                                right_ ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+        // A device is connected only while the stream shows its hand and no controller is in that hand (see the
+        // publisher), so the rest of the time the headset's own controllers keep the hand roles.
+        props->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, priority_);
+        props->SetBoolProperty(c, vr::Prop_WillDriftInYaw_Bool, false);
+        vr::VRInputComponentHandle_t skeleton = vr::k_ulInvalidInputComponentHandle;
+        const auto error = vr::VRDriverInput()->CreateSkeletonComponent(
+            c, right_ ? "/input/skeleton/right" : "/input/skeleton/left",
+            right_ ? "/skeleton/hand/right" : "/skeleton/hand/left", "/pose/raw", vr::VRSkeletalTracking_Full,
+            nullptr, 0, &skeleton);
+        if (error != vr::VRInputError_None) log(std::string("CreateSkeletonComponent failed for ") + serial() + ": " + std::to_string(int(error)));
+        skeleton_ = skeleton;
+        id_ = object_id;
+        return vr::VRInitError_None;
+    }
+    void Deactivate() override { id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* response, uint32_t size) override { if (size) response[0] = 0; }
+    vr::DriverPose_t GetPose() override { std::lock_guard<std::mutex> lock(mutex_); return pose_; }
+
+    // Publisher thread only.
+    void publish_hand(const openxr_hand_joints::SteamVrSkeleton& skeleton) {
+        const uint32_t id = id_;
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        std::array<vr::VRBoneTransform_t, openxr_hand_joints::kSteamVrBones> bones{};
+        for (size_t b = 0; b < bones.size(); ++b) {
+            const auto& pose = skeleton.bones[b];
+            const auto q = openxr_hand_joints::quatFromMat(pose.rotation);
+            bones[b].position = {{float(pose.position[0]), float(pose.position[1]), float(pose.position[2]), 1.f}};
+            bones[b].orientation = {float(q.w), float(q.x), float(q.y), float(q.z)};
+        }
+        if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+            vr::VRDriverInput()->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithController, bones.data(), uint32_t(bones.size()));
+            vr::VRDriverInput()->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithoutController, bones.data(), uint32_t(bones.size()));
+        }
+        missing_ = false;
+        vr::DriverPose_t pose = invalid_pose(true);
+        pose.poseIsValid = true;
+        pose.result = vr::TrackingResult_Running_OK;
+        const auto q = openxr_hand_joints::quatFromMat(skeleton.device.rotation);
+        pose.qRotation = to_hmd(q);
+        for (int k = 0; k < 3; ++k) pose.vecPosition[k] = skeleton.device.position[size_t(k)];
+        send(id, pose);
+    }
+    // Repeats an unchanged missing state only every 100 ms.
+    void publish_missing(bool connected, uint64_t now_ns) {
+        const uint32_t id = id_;
+        if (id == vr::k_unTrackedDeviceIndexInvalid) return;
+        if (missing_ && connected == missing_connected_ && now_ns - missing_sent_ns_ < 100000000ull) return;
+        missing_ = true;
+        missing_connected_ = connected;
+        missing_sent_ns_ = now_ns;
+        vr::DriverPose_t pose = invalid_pose(connected);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pose.qRotation = pose_.qRotation;
+            for (int k = 0; k < 3; ++k) pose.vecPosition[k] = pose_.vecPosition[k];
+        }
+        send(id, pose);
+    }
+
+    hand_prediction::DisplaySmoother smoother;
+    int shown_track = -1;
+    // Role handoff (publisher thread only).
+    bool active = false, held = false;
+    uint64_t seen_ns = 0, free_since_ns = 0;
+    openxr_hand_joints::Vec3 palm{};
+
+private:
+    static vr::DriverPose_t invalid_pose(bool connected) {
+        vr::DriverPose_t p{};
+        p.qWorldFromDriverRotation = {1, 0, 0, 0};
+        p.qDriverFromHeadRotation = {1, 0, 0, 0};
+        p.qRotation = {1, 0, 0, 0};
+        // No velocities and no time offset: the pose is already predicted to display time (see the publisher), and
+        // SteamVR extrapolates only the device pose, not the skeleton.
+        p.poseTimeOffset = 0;
+        p.result = connected ? vr::TrackingResult_Running_OutOfRange : vr::TrackingResult_Uninitialized;
+        p.poseIsValid = false;
+        p.deviceIsConnected = connected;
+        p.willDriftInYaw = false;
+        p.shouldApplyHeadModel = false;
+        return p;
+    }
+    void send(uint32_t id, const vr::DriverPose_t& pose) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pose_ = pose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(id, pose, sizeof(vr::DriverPose_t));
+    }
+
+    const bool right_;
+    const int priority_;
+    std::atomic<uint32_t> id_{vr::k_unTrackedDeviceIndexInvalid};
+    vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
+    std::mutex mutex_;
+    vr::DriverPose_t pose_{};
+    bool missing_ = false, missing_connected_ = false;  // publisher thread only
+    uint64_t missing_sent_ns_ = 0;
+};
+
+class Provider : public vr::IServerTrackedDeviceProvider {
+public:
+    vr::EVRInitError Init(vr::IVRDriverContext* context) override {
+        VR_INIT_SERVER_DRIVER_CONTEXT(context);
+        std::vector<std::string> args;
+        try {
+            std::string text = read_setting("arguments");
+            std::string source = "setting arguments";
+            if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+                std::string file = read_setting("argumentsFile");
+                if (file.empty()) file = "~/.config/frame-nir-hands/driver.args";
+                file = expand_home(file);
+                std::ifstream in(file);
+                if (!in) throw std::runtime_error("no arguments: set " + std::string(kSection) + ".arguments or write " + file +
+                                                  " (depth-runtime/scripts/install_nir_hand_driver.sh does)");
+                std::stringstream all;
+                all << in.rdbuf();
+                text = all.str();
+                source = file;
+            }
+            args = split_arguments(text);
+            auto options = nir_hand_engine::parse_options(args, [&](const std::string& flag, const std::function<std::string()>& value) {
+                auto number = [&](double lo, double hi) {
+                    const std::string t = value();
+                    size_t parsed = 0;
+                    const double v = std::stod(t, &parsed);
+                    if (parsed != t.size() || !(v >= lo && v <= hi))
+                        throw std::runtime_error(flag + " must be between " + std::to_string(lo) + " and " + std::to_string(hi));
+                    return v;
+                };
+                if (flag == "--update-hz") driver_.update_hz = number(30, 1000);
+                else if (flag == "--predict-ahead-ms") driver_.predict_ahead_ms = number(-1, 100);
+                else if (flag == "--predict-max-ms") driver_.predict_max_seconds = number(0, hand_prediction::AdaptiveRigidPredictor::kMaxHorizon * 1000) / 1000;
+                else if (flag == "--predict-smooth-ms") driver_.predict_smooth_seconds = number(0, 100) / 1000;
+                else if (flag == "--result-timeout-ms") driver_.result_timeout_seconds = number(50, 5000) / 1000;
+                else if (flag == "--hand-priority") driver_.hand_priority = int(number(-100000, 100000));
+                else if (flag == "--controller-handoff-m") driver_.controller_handoff_m = number(0, 1);
+                else if (flag == "--hand-lost-ms") driver_.hand_lost_seconds = number(0, 60000) / 1000;
+                else return false;
+                return true;
+            });
+            log("options from " + source);
+            engine_ = std::make_unique<nir_hand_engine::Engine>(
+                std::move(options), [this](uint64_t ns, nirhands::Pose& pose) { return head_.at(ns, pose); },
+                [](const std::string& line) { log(line); });
+        } catch (const std::exception& e) {
+            log(std::string("not starting: ") + e.what() + "\noptions:\n" + nir_hand_engine::usage() + driver_usage());
+            return vr::VRInitError_Driver_Failed;
+        }
+        for (const bool right : {false, true}) {
+            hands_[right ? 1 : 0] = std::make_unique<HandDevice>(right, driver_.hand_priority);
+            auto& hand = *hands_[right ? 1 : 0];
+            if (!vr::VRServerDriverHost()->TrackedDeviceAdded(hand.serial(), vr::TrackedDeviceClass_Controller, &hand))
+                log(std::string("TrackedDeviceAdded failed for ") + hand.serial());
+        }
+        running_ = true;
+        sampler_ = std::thread([this] { sample_head(); });
+        try {
+            engine_->start();
+        } catch (const std::exception& e) {
+            log(std::string("engine did not start: ") + e.what());
+            stop_threads();
+            engine_.reset();
+            return vr::VRInitError_Driver_Failed;
+        }
+        log("waiting for FRNIR001 pairs on " + engine_->options().fifo);
+        publisher_ = std::thread([this] { publish(); });
+        return vr::VRInitError_None;
+    }
+
+    void Cleanup() override {
+        stop_threads();
+        if (engine_) {
+            engine_->stop();  // closes the inference (and DSP) session
+            engine_.reset();
+        }
+        VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+    }
+    const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
+    void RunFrame() override {}
+    bool ShouldBlockStandbyMode() override { return false; }
+    void EnterStandby() override {}
+    void LeaveStandby() override {}
+
+private:
+    void stop_threads() {
+        running_ = false;
+        if (publisher_.joinable()) publisher_.join();
+        if (sampler_.joinable()) sampler_.join();
+    }
+
+    void sample_head() {
+        // 500 Hz, like the earlier pose recorders: interpolation error at 2 ms spacing is far below tracking noise.
+        auto next = std::chrono::steady_clock::now();
+        while (running_) {
+            vr::TrackedDevicePose_t pose{};
+            vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, &pose, 1);
+            const uint64_t now = nir_hand_engine::monotonic_ns();
+            if (pose.bPoseIsValid) head_.add(now, pose.mDeviceToAbsoluteTracking);
+            next += std::chrono::microseconds(2000);
+            std::this_thread::sleep_until(next);
+            if (std::chrono::steady_clock::now() - next > std::chrono::milliseconds(50)) next = std::chrono::steady_clock::now();
+        }
+    }
+
+    double ahead_seconds(uint64_t now) {
+        if (driver_.predict_ahead_ms >= 0) return driver_.predict_ahead_ms * 1e-3;
+        if (now - ahead_checked_ns_ > 2000000000ull) {
+            ahead_checked_ns_ = now;
+            vr::ETrackedPropertyError error = vr::TrackedProp_Success;
+            const auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+            const float hz = vr::VRProperties()->GetFloatProperty(c, vr::Prop_DisplayFrequency_Float, &error);
+            // SteamVR predicts about three display periods ahead of xrWaitFrame (latch->display 25.7 ms at 120 Hz).
+            if (error == vr::TrackedProp_Success && hz > 30 && hz < 500) ahead_s_ = std::clamp(3.0 / hz, 0.010, 0.060);
+        }
+        return ahead_s_;
+    }
+
+    // Positions of the other drivers' connected, tracked controllers (the headset's own), in the same raw tracking
+    // space as the hand poses. A device whose class cannot be read counts as a controller.
+    void foreign_controllers(uint64_t now, std::vector<openxr_hand_joints::Vec3>& out) {
+        out.clear();
+        if (now - classes_checked_ns_ > 2000000000ull) {
+            classes_checked_ns_ = now;
+            for (uint32_t i = 0; i < vr::k_unMaxTrackedDeviceCount; ++i) {
+                vr::ETrackedPropertyError error = vr::TrackedProp_Success;
+                const auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(i);
+                const int32_t cls = vr::VRProperties()->GetInt32Property(c, vr::Prop_DeviceClass_Int32, &error);
+                device_class_[i] = error == vr::TrackedProp_Success ? cls : -1;
+            }
+        }
+        std::array<vr::TrackedDevicePose_t, vr::k_unMaxTrackedDeviceCount> poses{};
+        vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, poses.data(), uint32_t(poses.size()));
+        for (uint32_t i = 1; i < poses.size(); ++i) {
+            bool own = false;
+            for (const auto& device : hands_) own = own || (device && device->id() == i);
+            if (own || !poses[i].bPoseIsValid || !poses[i].bDeviceIsConnected) continue;
+            if (device_class_[i] != -1 && device_class_[i] != vr::TrackedDeviceClass_Controller) continue;
+            const auto& m = poses[i].mDeviceToAbsoluteTracking.m;
+            out.push_back({m[0][3], m[1][3], m[2][3]});
+        }
+    }
+
+    static const nir_hand_engine::Hand* pick(const nir_hand_engine::Snapshot& snap, bool right, int track) {
+        const nir_hand_engine::Hand* found = nullptr;
+        for (const auto& hand : snap.hands) {
+            if (hand.right != right) continue;
+            if (hand.track == track) return &hand;
+            if (!found) found = &hand;
+        }
+        return found;
+    }
+
+    void publish() {
+        const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / driver_.update_hz));
+        auto next = std::chrono::steady_clock::now();
+        uint64_t ticks = 0, valid[2] = {0, 0}, last_report = nir_hand_engine::monotonic_ns();
+        bool was_streaming = false;
+        std::vector<openxr_hand_joints::Vec3> controllers;
+        while (running_) {
+            const uint64_t now = nir_hand_engine::monotonic_ns();
+            const auto stats = engine_->stats();
+            const bool connected = stats.streaming && !stats.failed;
+            if (connected != was_streaming) {
+                log(connected ? "pairs arriving" : stats.failed ? "hands disconnected: " + stats.error
+                                                             : "hands disconnected (no pairs)");
+                was_streaming = connected;
+            }
+            const auto snap = connected ? engine_->latest() : nullptr;
+            const bool fresh = connected && snap && now - snap->publish_ns < uint64_t(driver_.result_timeout_seconds * 1e9);
+            const double ahead = ahead_seconds(now);
+            if (fresh && !snap->hands.empty() && driver_.controller_handoff_m > 0)
+                foreign_controllers(now, controllers);
+            for (auto& device : hands_) {
+                if (!device) continue;
+                HandDevice& dev = *device;
+                const nir_hand_engine::Hand* hand = fresh ? pick(*snap, dev.right(), dev.shown_track) : nullptr;
+                bool have_skeleton = false;
+                openxr_hand_joints::SteamVrSkeleton skeleton;
+                if (hand) {
+                    if (hand->track != dev.shown_track) { dev.smoother = {}; dev.shown_track = hand->track; }
+                    openxr_hand_joints::Joints21 joints{};
+                    bool have = false;
+                    if (hand->predictor) {
+                        const auto predicted = dev.smoother.evaluate(hand->predictor, int64_t(now + uint64_t(ahead * 1e9)),
+                                                                     driver_.predict_max_seconds, driver_.predict_smooth_seconds);
+                        for (size_t j = 0; j < joints.size(); ++j) joints[j] = {predicted[j].x, predicted[j].y, predicted[j].z};
+                        have = true;
+                    } else if (hand->world_locked) {
+                        for (size_t j = 0; j < joints.size(); ++j) joints[j] = {hand->joints[j].x, hand->joints[j].y, hand->joints[j].z};
+                        have = true;
+                    } else {
+                        // Head-frame joints (no capture-time head pose): follow the current head.
+                        nirhands::Pose head;
+                        if (head_.at(now, head)) {
+                            for (size_t j = 0; j < joints.size(); ++j) {
+                                const auto p = head * nirhands::Vec3{hand->joints[j].x, hand->joints[j].y, hand->joints[j].z};
+                                joints[j] = {p[0], p[1], p[2]};
+                            }
+                            have = true;
+                        }
+                    }
+                    bool finite = have;
+                    for (const auto& p : joints) finite = finite && std::isfinite(p[0] + p[1] + p[2]);
+                    if (finite) {
+                        const auto xr = openxr_hand_joints::xrJointsFrom21(joints, dev.right());
+                        skeleton = openxr_hand_joints::steamVrSkeletonFromXr(xr, dev.right());
+                        dev.palm = xr[openxr_hand_joints::Palm].position;
+                        dev.seen_ns = now;
+                        have_skeleton = true;
+                    }
+                }
+                if (!hand) dev.shown_track = -1;
+
+                // Role handoff. The tracker keeps running while the device is disconnected, so the palm stays known.
+                const char* side = dev.right() ? "right" : "left";
+                if (driver_.controller_handoff_m > 0 && have_skeleton) {
+                    double nearest = 1e9;
+                    for (const auto& c : controllers) nearest = std::min(nearest, openxr_hand_joints::norm(openxr_hand_joints::sub(c, dev.palm)));
+                    if (nearest <= driver_.controller_handoff_m) {
+                        dev.held = true;
+                        dev.free_since_ns = 0;
+                    } else if (dev.held && nearest > driver_.controller_handoff_m + 0.10) {
+                        if (!dev.free_since_ns) dev.free_since_ns = now;
+                        if (now - dev.free_since_ns >= 300000000ull) { dev.held = false; dev.free_since_ns = 0; }
+                    } else {
+                        dev.free_since_ns = 0;
+                    }
+                }
+                if (driver_.controller_handoff_m <= 0 || !connected) dev.held = false;
+                const bool seen = dev.seen_ns && (driver_.hand_lost_seconds <= 0 ? connected : now - dev.seen_ns < uint64_t(driver_.hand_lost_seconds * 1e9));
+                const bool active = connected && seen && !dev.held;
+                if (active != dev.active && connected) {
+                    log(std::string(side) + (active ? " hand: taking the hand role" : dev.held ? " hand: role with the controller" : " hand: lost, role with the controller"));
+                }
+                dev.active = active;
+                if (!connected) dev.seen_ns = 0;
+                if (active && have_skeleton) {
+                    dev.publish_hand(skeleton);
+                    ++valid[dev.right() ? 1 : 0];
+                } else {
+                    dev.publish_missing(active, now);
+                }
+            }
+            ++ticks;
+            if (now - last_report > 30000000000ull && connected) {
+                char line[200];
+                std::snprintf(line, sizeof line, "published %llu updates in %.0f s: left valid %.0f%%, right valid %.0f%%, ahead %.1f ms, results %llu, session %s",
+                              (unsigned long long)ticks, double(now - last_report) * 1e-9, 100.0 * double(valid[0]) / double(ticks),
+                              100.0 * double(valid[1]) / double(ticks), ahead * 1e3, (unsigned long long)stats.results,
+                              stats.session_open ? "open" : "closed");
+                log(line);
+                ticks = valid[0] = valid[1] = 0;
+                last_report = now;
+            } else if (!connected) {
+                ticks = valid[0] = valid[1] = 0;
+                last_report = now;
+            }
+            next += period;
+            std::this_thread::sleep_until(next);
+            if (std::chrono::steady_clock::now() - next > std::chrono::milliseconds(50)) next = std::chrono::steady_clock::now();
+        }
+    }
+
+    DriverOptions driver_;
+    std::unique_ptr<nir_hand_engine::Engine> engine_;
+    HeadHistory head_;
+    std::array<std::unique_ptr<HandDevice>, 2> hands_;
+    std::atomic<bool> running_{false};
+    std::thread sampler_, publisher_;
+    uint64_t ahead_checked_ns_ = 0, classes_checked_ns_ = 0;
+    std::array<int32_t, vr::k_unMaxTrackedDeviceCount> device_class_{};
+    double ahead_s_ = 0.025;
+};
+
+Provider provider;
+
+}  // namespace frame_nir_hands
+
+extern "C" __attribute__((visibility("default"))) void* HmdDriverFactory(const char* interface_name, int* return_code) {
+    if (!std::strcmp(interface_name, vr::IServerTrackedDeviceProvider_Version)) return &frame_nir_hands::provider;
+    if (return_code) *return_code = vr::VRInitError_Init_InterfaceNotFound;
+    return nullptr;
+}

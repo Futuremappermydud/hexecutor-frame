@@ -5,6 +5,8 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "hand_viewer_xr.hpp"
+#include "hand_collision.hpp"
+#include "hand_mesh.hpp"
 #include "hand_pose_predictor.hpp"
 #include "openxr_geometry.hpp"
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -48,6 +51,8 @@ std::vector<uint32_t> spirv(const std::string& name) {
 
 struct Vertex { float position[3]; float normal[3]; uint32_t rgba; };
 struct Push { float view_projection[16]; float eye[4]; };
+struct MeshPush { float view_projection[16]; float eye[4]; float style[4]; };
+static_assert(sizeof(MeshPush) == 96, "MeshPush must fit within 128-byte Vulkan push constant guarantee");
 using Vec3 = std::array<float,3>;
 Vec3 operator+(Vec3 a, Vec3 b) { return {a[0]+b[0],a[1]+b[1],a[2]+b[2]}; }
 Vec3 operator-(Vec3 a, Vec3 b) { return {a[0]-b[0],a[1]-b[1],a[2]-b[2]}; }
@@ -133,10 +138,21 @@ struct HandViewerXr::Impl {
     PFN_xrEnumerateDisplayRefreshRatesFB enumerateRates = nullptr;
     PFN_xrGetDisplayRefreshRateFB getRate = nullptr;
     PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
+    // XR_EXT_hand_tracking (enabled only when requested).
+    bool wantHands = false;
+    bool handTracking = false;
+    PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
+    PFN_xrDestroyHandTrackerEXT destroyHandTracker = nullptr;
+    PFN_xrLocateHandJointsEXT locateHandJoints = nullptr;
+    std::array<XrHandTrackerEXT,2> handTrackers{XR_NULL_HANDLE, XR_NULL_HANDLE};  // left, right
     std::atomic<bool> running{false};  // also read by headPoseAt on the worker
     mutable std::mutex capturePoseMutex;
     uint64_t spaceChanges=0;
     XrTime localChangeTime=0;
+    // Reprojected tracks drawn in the last frame, for display-rate smoothing (render thread only).
+    struct ShownHand { int track=-1; bool seen=false; hand_prediction::DisplaySmoother smoother; };
+    std::array<ShownHand,kMaxHands> shownHands{};
+    uint64_t shownSpace=0;
     VkInstance vk_instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
@@ -146,6 +162,10 @@ struct HandViewerXr::Impl {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout mesh_layout = VK_NULL_HANDLE;
+    VkPipeline mesh_depth_pipeline = VK_NULL_HANDLE;
+    VkPipeline mesh_fill_pipeline = VK_NULL_HANDLE;
+    VkPipeline mesh_outline_pipeline = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     struct Eye {
         XrSwapchain swapchain = XR_NULL_HANDLE;
@@ -165,14 +185,31 @@ struct HandViewerXr::Impl {
         VkBuffer vertices = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         Vertex* mapped = nullptr;
+        VkBuffer mesh_vertices = VK_NULL_HANDLE;
+        VkDeviceMemory mesh_vertex_memory = VK_NULL_HANDLE;
+        Vertex* mesh_vertex_mapped = nullptr;
+        size_t mesh_vertex_capacity = 0;
+        VkBuffer mesh_indices = VK_NULL_HANDLE;
+        VkDeviceMemory mesh_index_memory = VK_NULL_HANDLE;
+        uint32_t* mesh_index_mapped = nullptr;
+        size_t mesh_index_capacity = 0;
     };
     std::array<InFlight,2> in_flight;
     std::vector<Vec3> sphere = unitSphere();
+    std::array<hand_mesh::HandMeshTemplate, 2> hand_templates{};
+    std::array<bool, 2> custom_templates{false, false};
+    hand_mesh::SkinnedHandMesh scratch_mesh{};
     uint64_t frames = 0;
 
     ~Impl() {
         if (device) vkDeviceWaitIdle(device);
         for (auto& f : in_flight) {
+            if (f.mesh_index_mapped) vkUnmapMemory(device,f.mesh_index_memory);
+            if (f.mesh_indices) vkDestroyBuffer(device,f.mesh_indices,nullptr);
+            if (f.mesh_index_memory) vkFreeMemory(device,f.mesh_index_memory,nullptr);
+            if (f.mesh_vertex_mapped) vkUnmapMemory(device,f.mesh_vertex_memory);
+            if (f.mesh_vertices) vkDestroyBuffer(device,f.mesh_vertices,nullptr);
+            if (f.mesh_vertex_memory) vkFreeMemory(device,f.mesh_vertex_memory,nullptr);
             if (f.mapped) vkUnmapMemory(device,f.memory);
             if (f.vertices) vkDestroyBuffer(device,f.vertices,nullptr);
             if (f.memory) vkFreeMemory(device,f.memory,nullptr);
@@ -187,9 +224,14 @@ struct HandViewerXr::Impl {
             if (eye.depth_memory) vkFreeMemory(device,eye.depth_memory,nullptr);
             if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
         }
+        if (mesh_outline_pipeline) vkDestroyPipeline(device,mesh_outline_pipeline,nullptr);
+        if (mesh_fill_pipeline) vkDestroyPipeline(device,mesh_fill_pipeline,nullptr);
+        if (mesh_depth_pipeline) vkDestroyPipeline(device,mesh_depth_pipeline,nullptr);
+        if (mesh_layout) vkDestroyPipelineLayout(device,mesh_layout,nullptr);
         if (pipeline) vkDestroyPipeline(device,pipeline,nullptr);
         if (layout) vkDestroyPipelineLayout(device,layout,nullptr);
         if (render_pass) vkDestroyRenderPass(device,render_pass,nullptr);
+        for (auto tracker : handTrackers) if (tracker && destroyHandTracker) destroyHandTracker(tracker);
         if (view) xrDestroySpace(view);
         if (local) xrDestroySpace(local);
         if (session) xrDestroySession(session);
@@ -217,6 +259,9 @@ struct HandViewerXr::Impl {
         const bool refresh=wantedRate>0 && has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
         if (refresh) extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
         else if (wantedRate>0) std::cerr << "[Hand OpenXR] XR_FB_display_refresh_rate unavailable; keeping the runtime's refresh rate\n";
+        const bool hands=wantHands && has(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        if (hands) extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        else if (wantHands) std::cerr << "[Hand OpenXR] XR_EXT_hand_tracking unavailable\n";
         XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
         std::strncpy(info.applicationInfo.applicationName,appName,sizeof(info.applicationInfo.applicationName)-1);
         info.applicationInfo.apiVersion = XR_MAKE_VERSION(1,0,0);
@@ -233,6 +278,17 @@ struct HandViewerXr::Impl {
         }
         XrSystemGetInfo get{XR_TYPE_SYSTEM_GET_INFO}; get.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         check(xrGetSystem(instance,&get,&system),"xrGetSystem");
+        if (hands) {
+            XrSystemHandTrackingPropertiesEXT handProperties{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+            XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES}; properties.next=&handProperties;
+            check(xrGetSystemProperties(instance,system,&properties),"xrGetSystemProperties");
+            handTracking=handProperties.supportsHandTracking==XR_TRUE;
+            if (handTracking) {
+                createHandTracker=proc<PFN_xrCreateHandTrackerEXT>(instance,"xrCreateHandTrackerEXT");
+                destroyHandTracker=proc<PFN_xrDestroyHandTrackerEXT>(instance,"xrDestroyHandTrackerEXT");
+                locateHandJoints=proc<PFN_xrLocateHandJointsEXT>(instance,"xrLocateHandJointsEXT");
+            } else std::cerr << "[Hand OpenXR] the system does not support hand tracking\n";
+        }
     }
     void createDevice(const char* appName) {
         XrGraphicsRequirementsVulkan2KHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
@@ -275,6 +331,13 @@ struct HandViewerXr::Impl {
         check(xrCreateReferenceSpace(session,&sp,&local),"xrCreateReferenceSpace(LOCAL)");
         sp.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
         check(xrCreateReferenceSpace(session,&sp,&view),"xrCreateReferenceSpace(VIEW)");
+        if (handTracking) {
+            for (int h=0;h<2;++h) {
+                XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+                info.hand=h ? XR_HAND_RIGHT_EXT : XR_HAND_LEFT_EXT; info.handJointSet=XR_HAND_JOINT_SET_DEFAULT_EXT;
+                check(createHandTracker(session,&info,&handTrackers[size_t(h)]),"xrCreateHandTrackerEXT");
+            }
+        }
         uint32_t count=0;
         check(xrEnumerateEnvironmentBlendModes(instance,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,0,&count,nullptr),"xrEnumerateEnvironmentBlendModes");
         std::vector<XrEnvironmentBlendMode> blends(count);
@@ -356,6 +419,99 @@ struct HandViewerXr::Impl {
         const VkResult result=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&pipeline);
         vkDestroyShaderModule(device,vertex,nullptr); vkDestroyShaderModule(device,fragment,nullptr);
         check(result,"vkCreateGraphicsPipelines");
+        createMeshPipelines();
+    }
+    void createMeshPipelines() {
+        std::vector<uint32_t> vert_code, frag_code;
+        try {
+            vert_code=spirv("hand_mesh.vert.spv");
+            frag_code=spirv("hand_mesh.frag.spv");
+        } catch (const std::exception& e) {
+            std::cerr << "[Hand OpenXR] smooth hand mesh unavailable (" << e.what() << "); falling back to skeleton\n";
+            return;
+        }
+        auto module=[&](const std::vector<uint32_t>& code) {
+            VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            info.codeSize=code.size()*4; info.pCode=code.data();
+            VkShaderModule result=VK_NULL_HANDLE; check(vkCreateShaderModule(device,&info,nullptr,&result),"vkCreateShaderModule");
+            return result;
+        };
+        const VkShaderModule vertex=module(vert_code), fragment=module(frag_code);
+        struct DestroyModules {
+            VkDevice dev; VkShaderModule v, f;
+            ~DestroyModules() {
+                if (v) vkDestroyShaderModule(dev,v,nullptr);
+                if (f) vkDestroyShaderModule(dev,f,nullptr);
+            }
+        } guard{device,vertex,fragment};
+
+        VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+        stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT; stages[0].module=vertex; stages[0].pName="main";
+        stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module=fragment; stages[1].pName="main";
+        VkVertexInputBindingDescription binding{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attributes[3]{
+            {0,0,VK_FORMAT_R32G32B32_SFLOAT,uint32_t(offsetof(Vertex,position))},
+            {1,0,VK_FORMAT_R32G32B32_SFLOAT,uint32_t(offsetof(Vertex,normal))},
+            {2,0,VK_FORMAT_R8G8B8A8_UNORM,uint32_t(offsetof(Vertex,rgba))}};
+        VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        input.vertexBindingDescriptionCount=1; input.pVertexBindingDescriptions=&binding;
+        input.vertexAttributeDescriptionCount=3; input.pVertexAttributeDescriptions=attributes;
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewport.viewportCount=1; viewport.scissorCount=1;
+        VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        multisample.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+        const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount=2; dynamic.pDynamicStates=states;
+
+        VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(MeshPush)};
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.pushConstantRangeCount=1; layout_info.pPushConstantRanges=&push;
+        check(vkCreatePipelineLayout(device,&layout_info,nullptr,&mesh_layout),"vkCreatePipelineLayout(mesh)");
+
+        // Pass 1: front-face depth prepass (prevents self-overlapping translucency artifacts).
+        VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        raster.polygonMode=VK_POLYGON_MODE_FILL;
+        raster.cullMode=VK_CULL_MODE_BACK_BIT;
+        raster.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        raster.lineWidth=1;
+        VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depth.depthTestEnable=VK_TRUE; depth.depthWriteEnable=VK_TRUE; depth.depthCompareOp=VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState color_attachment{};
+        color_attachment.colorWriteMask=0;
+        VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blending.attachmentCount=1; blending.pAttachments=&color_attachment;
+
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        info.stageCount=1; info.pStages=stages; info.pVertexInputState=&input; info.pInputAssemblyState=&assembly;
+        info.pViewportState=&viewport; info.pRasterizationState=&raster; info.pMultisampleState=&multisample;
+        info.pDepthStencilState=&depth; info.pColorBlendState=&blending; info.pDynamicState=&dynamic;
+        info.layout=mesh_layout; info.renderPass=render_pass;
+        check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&mesh_depth_pipeline),
+              "vkCreateGraphicsPipelines(mesh_depth)");
+
+        // Pass 2: front-face translucent surface + Fresnel silhouette rim (premultiplied alpha).
+        info.stageCount=2;
+        depth.depthWriteEnable=VK_FALSE;
+        depth.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+        color_attachment.blendEnable=VK_TRUE;
+        color_attachment.srcColorBlendFactor=VK_BLEND_FACTOR_ONE;
+        color_attachment.dstColorBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        color_attachment.colorBlendOp=VK_BLEND_OP_ADD;
+        color_attachment.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;
+        color_attachment.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        color_attachment.alphaBlendOp=VK_BLEND_OP_ADD;
+        color_attachment.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
+        check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&mesh_fill_pipeline),
+              "vkCreateGraphicsPipelines(mesh_fill)");
+
+        // Pass 3: inverted-hull outer silhouette outline (extruded backfaces, less translucent).
+        raster.cullMode=VK_CULL_MODE_FRONT_BIT;
+        depth.depthCompareOp=VK_COMPARE_OP_LESS;
+        check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&info,nullptr,&mesh_outline_pipeline),
+              "vkCreateGraphicsPipelines(mesh_outline)");
     }
     void createEyes() {
         uint32_t count=0;
@@ -400,7 +556,56 @@ struct HandViewerXr::Impl {
             }
         }
     }
+    void createHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer& buffer, VkDeviceMemory& memory, void*& mapped) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size=bytes; bi.usage=usage;
+        check(vkCreateBuffer(device,&bi,nullptr,&buffer),"vkCreateBuffer");
+        VkMemoryRequirements needs{}; vkGetBufferMemoryRequirements(device,buffer,&needs);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize=needs.size;
+        ai.memoryTypeIndex=memoryType(needs.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        check(vkAllocateMemory(device,&ai,nullptr,&memory),"vkAllocateMemory");
+        check(vkBindBufferMemory(device,buffer,memory,0),"vkBindBufferMemory");
+        check(vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&mapped),"vkMapMemory");
+    }
+    void loadManoMeshes(const std::string& dir) {
+        namespace fs = std::filesystem;
+        const fs::path p(dir);
+        bool loaded_any=false;
+        auto try_load=[&](const fs::path& file, int expected_side) {
+            if (!fs::is_regular_file(file)) return;
+            auto tpl=hand_mesh::loadHandMeshTemplate(file.string());
+            const int side=expected_side>=0 ? expected_side : (tpl.is_right ? 1 : 0);
+            tpl.is_right=(side==1);
+            hand_templates[side]=std::move(tpl);
+            custom_templates[side]=true;
+            loaded_any=true;
+            std::cout << "[Hand OpenXR] loaded " << (side ? "right" : "left") << " MANO mesh: " << file.string()
+                      << " (" << hand_templates[side].rest_vertices.size() << " verts, "
+                      << (hand_templates[side].indices.size()/3) << " tris)\n";
+        };
+        if (fs::is_regular_file(p)) {
+            try_load(p, -1);
+        } else {
+            // Prefer generic hand_{left,right}.hmesh (e.g. WebXR generic-hand), fall back to mano_{left,right}.hmesh.
+            if (fs::is_regular_file(p/"hand_left.hmesh")) try_load(p/"hand_left.hmesh", 0);
+            else try_load(p/"mano_left.hmesh", 0);
+            if (fs::is_regular_file(p/"hand_right.hmesh")) try_load(p/"hand_right.hmesh", 1);
+            else try_load(p/"mano_right.hmesh", 1);
+        }
+        if (!loaded_any)
+            throw std::runtime_error("no hand_{left,right}.hmesh or mano_{left,right}.hmesh found in " + dir);
+    }
+    void ensureTemplates() {
+        for (int side=0; side<2; ++side) {
+            if (!custom_templates[side])
+                hand_templates[side]=hand_mesh::buildProceduralHandTemplate(side==1, 2);
+        }
+    }
     void createFrames() {
+        const size_t verts_per_hand=std::max<size_t>({hand_templates[0].rest_vertices.size(),
+                                                      hand_templates[1].rest_vertices.size(), 4096});
+        const size_t indices_per_hand=std::max<size_t>({hand_templates[0].indices.size(),
+                                                        hand_templates[1].indices.size(), 24576});
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pi.queueFamilyIndex=family; pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         check(vkCreateCommandPool(device,&pi,nullptr,&pool),"vkCreateCommandPool");
@@ -410,23 +615,35 @@ struct HandViewerXr::Impl {
             check(vkAllocateCommandBuffers(device,&ca,&f.command),"vkAllocateCommandBuffers");
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;
             check(vkCreateFence(device,&fi,nullptr,&f.fence),"vkCreateFence");
-            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bi.size=(kMaxHands*kVerticesPerHand+kHudVertices)*sizeof(Vertex); bi.usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-            check(vkCreateBuffer(device,&bi,nullptr,&f.vertices),"vkCreateBuffer");
-            VkMemoryRequirements needs{}; vkGetBufferMemoryRequirements(device,f.vertices,&needs);
-            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize=needs.size;
-            ai.memoryTypeIndex=memoryType(needs.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            check(vkAllocateMemory(device,&ai,nullptr,&f.memory),"vkAllocateMemory");
-            check(vkBindBufferMemory(device,f.vertices,f.memory,0),"vkBindBufferMemory");
-            void* mapped=nullptr; check(vkMapMemory(device,f.memory,0,VK_WHOLE_SIZE,0,&mapped),"vkMapMemory");
+            void* mapped=nullptr;
+            createHostBuffer((kMaxHands*kVerticesPerHand+kHudVertices)*sizeof(Vertex),
+                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,f.vertices,f.memory,mapped);
             f.mapped=static_cast<Vertex*>(mapped);
+
+            f.mesh_vertex_capacity=kMaxHands*verts_per_hand;
+            void* mv=nullptr;
+            createHostBuffer(f.mesh_vertex_capacity*sizeof(Vertex),
+                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,f.mesh_vertices,f.mesh_vertex_memory,mv);
+            f.mesh_vertex_mapped=static_cast<Vertex*>(mv);
+
+            f.mesh_index_capacity=kMaxHands*indices_per_hand;
+            void* mi=nullptr;
+            createHostBuffer(f.mesh_index_capacity*sizeof(uint32_t),
+                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,f.mesh_indices,f.mesh_index_memory,mi);
+            f.mesh_index_mapped=static_cast<uint32_t*>(mi);
         }
     }
     void initialize(const char* appName) {
         if (sphere.size()!=kSphereVertices) throw std::runtime_error("hand sphere template size");
+        ensureTemplates();
         createInstance(appName); createDevice(appName); createSession(); createRenderPass(); createPipeline(); createEyes(); createFrames();
         std::cout << "[Hand OpenXR] Session created, eyes " << eyes[0].width << 'x' << eyes[0].height
-                  << (convertTime ? ", world-locked at capture time\n" : ", head-locked\n");
+                  << (convertTime ? ", world-locked at capture time" : ", head-locked")
+                  << ", smooth mesh " << (mesh_fill_pipeline ? "ready" : "unavailable")
+                  << " (L=" << hand_templates[0].rest_vertices.size() << "v/" << (hand_templates[0].indices.size()/3) << "t"
+                  << (hand_templates[0].from_mano ? " MANO" : " procedural")
+                  << ", R=" << hand_templates[1].rest_vertices.size() << "v/" << (hand_templates[1].indices.size()/3) << "t"
+                  << (hand_templates[1].from_mano ? " MANO" : " procedural") << ")\n";
     }
     bool poll() {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
@@ -535,17 +752,54 @@ struct HandViewerXr::Impl {
         out.space_generation=spaceChanges;
         return true;
     }
-    // Lit spheres at joints and cylinders along bones, in LOCAL space.
-    size_t build(const HandScene& scene, XrTime display, Vertex* out) const {
+    int locateHands(XrTime time, std::vector<HandSkeleton>& hands) const {
+        if (!handTracking || !running || time<=0) return 0;
+        int found=0;
+        for (int h=0;h<2;++h) {
+            if (!handTrackers[size_t(h)]) continue;
+            std::array<XrHandJointLocationEXT,XR_HAND_JOINT_COUNT_EXT> joints{};
+            XrHandJointLocationsEXT located{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+            located.jointCount=XR_HAND_JOINT_COUNT_EXT; located.jointLocations=joints.data();
+            XrHandJointsLocateInfoEXT info{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT}; info.baseSpace=local; info.time=time;
+            if (XR_FAILED(locateHandJoints(handTrackers[size_t(h)],&info,&located)) || !located.isActive) continue;
+            HandSkeleton hand; hand.right=h==1; hand.joint_count=XR_HAND_JOINT_COUNT_EXT; hand.track=h;
+            bool valid=true;
+            for (size_t j=0;j<joints.size();++j) {
+                valid=valid && (joints[j].locationFlags&XR_SPACE_LOCATION_POSITION_VALID_BIT);
+                const auto& p=joints[j].pose.position;
+                hand.joints[j]={p.x,p.y,p.z};
+                hand.radii[j]=joints[j].radius;
+            }
+            if (!valid) continue;
+            hands.push_back(hand);
+            ++found;
+        }
+        return found;
+    }
+    struct BuiltScene {
+        size_t opaque_vertices = 0;
+        size_t mesh_indices = 0;
+        float fill_alpha = 0.28f;
+        float outline_alpha = 0.85f;
+        float outline_width_m = 0.0012f;
+    };
+    // Builds either lit joint spheres + bone cylinders (Skeleton) or collision-resolved skinned
+    // smooth hand meshes (SmoothMesh), plus optional HUD overlay, in LOCAL space.
+    BuiltScene build(const HandScene& scene, XrTime display, InFlight& frame_buf) {
+        BuiltScene built;
+        built.fill_alpha=std::clamp(scene.mesh_fill_alpha,0.0f,1.0f);
+        built.outline_alpha=std::clamp(scene.mesh_outline_alpha,0.0f,1.0f);
+        built.outline_width_m=std::max(0.0f,scene.mesh_outline_width_m);
         XrPosef head{}; head.orientation.w=1;
-        if (!scene.local_space && !locate(display,head)) return 0;
+        if (!scene.local_space && !locate(display,head)) return built;
+        Vertex* out=frame_buf.mapped;
         size_t n=0;
         auto emit=[&](Vec3 p, Vec3 normal, uint32_t color) {
             auto& v=out[n++];
             std::memcpy(v.position,p.data(),12); std::memcpy(v.normal,normal.data(),12); v.rgba=color;
         };
         if (!scene.hud.front().empty()) {
-            if (scene.local_space && !locate(display,head)) return 0;
+            if (scene.local_space && !locate(display,head)) return built;
             const auto orientation=head.orientation;
             const Vec3 eye{head.position.x,head.position.y,head.position.z};
             const Vec3 normal=rotate(orientation,{0,0,1});
@@ -574,15 +828,38 @@ struct HandViewerXr::Impl {
                 }
             }
         }
+        if (shownSpace!=spaceChanges) { shownHands={}; shownSpace=spaceChanges; }
+        for (auto& shown:shownHands) shown.seen=false;
+
+        struct ResolvedHand {
+            std::array<Vec3,26> joints{};
+            std::array<float,26> radii{};
+            int joint_count = 21;
+            bool right = false;
+        };
+        std::vector<ResolvedHand> resolved;
         const size_t count=std::min(scene.hands.size(),size_t(kMaxHands));
+        resolved.reserve(count);
         for (size_t h=0;h<count;++h) {
             const auto& hand=scene.hands[h];
             if (hand.joint_count!=21 && hand.joint_count!=26) continue;
             auto joint=hand.joints;
             if (scene.local_space && hand.joint_count==21 && hand.reprojection) {
                 if (scene.reprojection_space!=spaceChanges) continue;
-                const double age=double(display-hand.reprojection->captureTime())*1e-9;
-                const auto predicted=hand.reprojection->predict(age,scene.reprojection_max_seconds);
+                ShownHand* shown=nullptr;
+                if (hand.track>=0) {
+                    for (auto& s:shownHands) if (s.track==hand.track) shown=&s;
+                    for (auto& s:shownHands) if (!shown && s.track<0) { shown=&s; shown->track=hand.track; }
+                }
+                hand_prediction::DisplaySmoother::Joints predicted;
+                if (shown) {
+                    shown->seen=true;
+                    predicted=shown->smoother.evaluate(hand.reprojection,display,scene.reprojection_max_seconds,
+                                                       scene.reprojection_smoothing_seconds);
+                } else {
+                    predicted=hand.reprojection->predict(double(display-hand.reprojection->captureTime())*1e-9,
+                                                         scene.reprojection_max_seconds);
+                }
                 for (size_t i=0;i<predicted.size();++i) {
                     const auto& p=predicted[i];
                     joint[i]={float(p.x),float(p.y),float(p.z)};
@@ -595,6 +872,55 @@ struct HandViewerXr::Impl {
             for (int i=0;i<hand.joint_count;++i)
                 finite=finite && std::isfinite(joint[i][0]+joint[i][1]+joint[i][2]);
             if (!finite) continue;
+            resolved.push_back({joint,hand.radii,hand.joint_count,hand.right});
+        }
+        for (auto& shown:shownHands) if (!shown.seen) shown=ShownHand{};
+
+        const bool use_smooth=scene.render_mode==HandRenderMode::SmoothMesh && mesh_fill_pipeline!=VK_NULL_HANDLE;
+        if (use_smooth && !resolved.empty()) {
+            std::vector<hand_collision::Joints21> mesh_hands;
+            std::vector<bool> mesh_rights;
+            mesh_hands.reserve(resolved.size());
+            mesh_rights.reserve(resolved.size());
+            for (const auto& hand : resolved) {
+                if (hand.joint_count==26) {
+                    mesh_hands.push_back(hand_mesh::map26To21(hand.joints));
+                } else {
+                    hand_collision::Joints21 j21{};
+                    for (int i=0;i<21;++i) j21[i]=hand.joints[i];
+                    mesh_hands.push_back(j21);
+                }
+                mesh_rights.push_back(hand.right);
+            }
+            if (scene.finger_collision) {
+                hand_collision::resolveHandCollisions(mesh_hands,mesh_rights);
+            }
+            size_t out_v=0, out_i=0;
+            for (size_t h=0;h<mesh_hands.size();++h) {
+                const auto& tpl=hand_templates[mesh_rights[h] ? 1 : 0];
+                const size_t nv=tpl.rest_vertices.size(), ni=tpl.indices.size();
+                if (out_v+nv>frame_buf.mesh_vertex_capacity || out_i+ni>frame_buf.mesh_index_capacity) break;
+                hand_mesh::skinHandMesh(tpl,mesh_hands[h],scratch_mesh);
+                const uint32_t base_color=mesh_rights[h] ? rgba(95,205,255) : rgba(255,175,85);
+                for (size_t v=0;v<nv;++v) {
+                    auto& dst=frame_buf.mesh_vertex_mapped[out_v+v];
+                    std::memcpy(dst.position,scratch_mesh.positions[v].data(),12);
+                    std::memcpy(dst.normal,scratch_mesh.normals[v].data(),12);
+                    dst.rgba=base_color;
+                }
+                for (size_t k=0;k<ni;++k) {
+                    frame_buf.mesh_index_mapped[out_i+k]=uint32_t(out_v)+tpl.indices[k];
+                }
+                out_v+=nv;
+                out_i+=ni;
+            }
+            built.opaque_vertices=n;
+            built.mesh_indices=out_i;
+            return built;
+        }
+
+        for (const auto& hand : resolved) {
+            const auto& joint=hand.joints;
             const uint32_t joint_color=hand.right?rgba(110,215,255):rgba(255,180,90);
             const uint32_t tip_color=hand.right?rgba(200,245,255):rgba(255,230,170);
             const uint32_t bone_color=hand.right?rgba(40,140,215):rgba(215,115,40);
@@ -625,7 +951,8 @@ struct HandViewerXr::Impl {
                 for (const auto& bone : kBones) draw_bone(bone);
             }
         }
-        return n;
+        built.opaque_vertices=n;
+        return built;
     }
     XrFrameTiming render(const SceneSource& source) {
         XrFrameTiming timing;
@@ -635,6 +962,7 @@ struct HandViewerXr::Impl {
         timing.wait_ns=monotonicNow();
         timing.display_ns=monotonicFrom(frame.predictedDisplayTime);
         timing.period_ns=frame.predictedDisplayPeriod>0 ? uint64_t(frame.predictedDisplayPeriod) : 0;
+        timing.display_xr_time=frame.predictedDisplayTime;
         keepRefreshRate(timing.wait_ns,frame.predictedDisplayPeriod);
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO}; check(xrBeginFrame(session,&begin),"xrBeginFrame");
         std::array<XrView,2> views{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};
@@ -659,7 +987,7 @@ struct HandViewerXr::Impl {
                 }
                 // Latch the scene only now: everything that can block has already returned.
                 timing.latch_ns=monotonicNow();
-                const size_t vertices=build(source(timing),frame.predictedDisplayTime,f.mapped);
+                const BuiltScene built=build(source(timing),frame.predictedDisplayTime,f);
                 check(vkResetFences(device,1,&f.fence),"vkResetFences");
                 check(vkResetCommandBuffer(f.command,0),"vkResetCommandBuffer");
                 VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; cb.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -671,19 +999,48 @@ struct HandViewerXr::Impl {
                     rp.renderPass=render_pass; rp.framebuffer=eye.framebuffers.at(index[i]);
                     rp.renderArea.extent={eye.width,eye.height}; rp.clearValueCount=2; rp.pClearValues=clear;
                     vkCmdBeginRenderPass(f.command,&rp,VK_SUBPASS_CONTENTS_INLINE);
-                    if (vertices) {
+                    if (built.opaque_vertices || built.mesh_indices) {
                         const VkViewport viewport{0,0,float(eye.width),float(eye.height),0,1};
                         const VkRect2D scissor{{0,0},{eye.width,eye.height}};
                         vkCmdSetViewport(f.command,0,1,&viewport); vkCmdSetScissor(f.command,0,1,&scissor);
-                        vkCmdBindPipeline(f.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
-                        const VkDeviceSize offset=0; vkCmdBindVertexBuffers(f.command,0,1,&f.vertices,&offset);
-                        Push push{};
                         const Mat4 matrix=FrameSpatialCloud::multiply(FrameSpatialCloud::projectionFromFov(views[i].fov,.03f,20.f),
                                                                       FrameSpatialCloud::viewFromPose(views[i].pose));
-                        std::memcpy(push.view_projection,matrix.m,sizeof(matrix.m));
-                        push.eye[0]=views[i].pose.position.x; push.eye[1]=views[i].pose.position.y; push.eye[2]=views[i].pose.position.z;
-                        vkCmdPushConstants(f.command,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
-                        vkCmdDraw(f.command,uint32_t(vertices),1,0,0);
+                        const VkDeviceSize offset=0;
+                        if (built.opaque_vertices) {
+                            vkCmdBindPipeline(f.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+                            vkCmdBindVertexBuffers(f.command,0,1,&f.vertices,&offset);
+                            Push push{};
+                            std::memcpy(push.view_projection,matrix.m,sizeof(matrix.m));
+                            push.eye[0]=views[i].pose.position.x; push.eye[1]=views[i].pose.position.y; push.eye[2]=views[i].pose.position.z;
+                            vkCmdPushConstants(f.command,layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
+                            vkCmdDraw(f.command,uint32_t(built.opaque_vertices),1,0,0);
+                        }
+                        if (built.mesh_indices) {
+                            vkCmdBindVertexBuffers(f.command,0,1,&f.mesh_vertices,&offset);
+                            vkCmdBindIndexBuffer(f.command,f.mesh_indices,0,VK_INDEX_TYPE_UINT32);
+                            MeshPush mp{};
+                            std::memcpy(mp.view_projection,matrix.m,sizeof(matrix.m));
+                            mp.eye[0]=views[i].pose.position.x; mp.eye[1]=views[i].pose.position.y;
+                            mp.eye[2]=views[i].pose.position.z; mp.eye[3]=0.0f;
+                            mp.style[0]=built.fill_alpha; mp.style[1]=built.outline_alpha;
+                            mp.style[2]=1.35f; mp.style[3]=0.0f;
+                            const VkShaderStageFlags stages=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
+                            // Pass 1: front-face depth prepass.
+                            vkCmdBindPipeline(f.command,VK_PIPELINE_BIND_POINT_GRAPHICS,mesh_depth_pipeline);
+                            vkCmdPushConstants(f.command,mesh_layout,stages,0,sizeof(mp),&mp);
+                            vkCmdDrawIndexed(f.command,uint32_t(built.mesh_indices),1,0,0,0);
+                            // Pass 2: translucent lit surface + less-translucent Fresnel silhouette rim.
+                            vkCmdBindPipeline(f.command,VK_PIPELINE_BIND_POINT_GRAPHICS,mesh_fill_pipeline);
+                            vkCmdDrawIndexed(f.command,uint32_t(built.mesh_indices),1,0,0,0);
+                            // Pass 3: inverted-hull outer silhouette outline.
+                            if (built.outline_width_m>0.0f) {
+                                mp.eye[3]=built.outline_width_m;
+                                mp.style[3]=1.0f;
+                                vkCmdBindPipeline(f.command,VK_PIPELINE_BIND_POINT_GRAPHICS,mesh_outline_pipeline);
+                                vkCmdPushConstants(f.command,mesh_layout,stages,0,sizeof(mp),&mp);
+                                vkCmdDrawIndexed(f.command,uint32_t(built.mesh_indices),1,0,0,0);
+                            }
+                        }
                     }
                     vkCmdEndRenderPass(f.command);
                 }
@@ -713,9 +1070,11 @@ struct HandViewerXr::Impl {
 };
 HandViewerXr::HandViewerXr() : impl_(std::make_unique<Impl>()) {}
 HandViewerXr::~HandViewerXr()=default;
+void HandViewerXr::loadManoMeshes(const std::string& dir) { impl_->loadManoMeshes(dir); }
 void HandViewerXr::initialize(const char* appName) { impl_->initialize(appName); }
 bool HandViewerXr::pollEvents() { return impl_->poll(); }
 bool HandViewerXr::active() const { return impl_->running && (impl_->state==XR_SESSION_STATE_VISIBLE || impl_->state==XR_SESSION_STATE_FOCUSED); }
+bool HandViewerXr::smoothMeshAvailable() const { return impl_->mesh_fill_pipeline != VK_NULL_HANDLE; }
 bool HandViewerXr::capturePoseSupported() const { return impl_->convertTime != nullptr; }
 uint64_t HandViewerXr::referenceSpaceChanges() const { return impl_->spaceChanges; }
 bool HandViewerXr::headPoseAt(uint64_t ns, HeadPose& pose, bool requireTracked) const {
@@ -723,6 +1082,9 @@ bool HandViewerXr::headPoseAt(uint64_t ns, HeadPose& pose, bool requireTracked) 
 }
 void HandViewerXr::requestRefreshRate(float hz) { impl_->wantedRate=hz>0 ? hz : 0; }
 void HandViewerXr::renderWhenHidden(bool on) { impl_->renderHidden=on; }
+void HandViewerXr::enableHandTracking(bool on) { impl_->wantHands=on; }
+bool HandViewerXr::handTrackingSupported() const { return impl_->handTracking; }
+int HandViewerXr::locateHands(int64_t xrTime, std::vector<HandSkeleton>& hands) const { return impl_->locateHands(XrTime(xrTime),hands); }
 float HandViewerXr::refreshRate() const { return impl_->currentRate; }
 XrFrameTiming HandViewerXr::render(const SceneSource& source) { return impl_->render(source); }
 void HandViewerXr::render(const HandScene& scene) {
