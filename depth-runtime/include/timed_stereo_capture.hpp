@@ -57,11 +57,17 @@ public:
     // Waits for a verified pair whose sequence is newer than the last one returned.
     // Pixel pointers stay valid until the next acquire(). UV is copied only if requested.
     bool acquire(TimedStereoPair& out, int timeoutMs, bool includeUV);
+    // Exposure-matched variant for multi-camera recording: delivers the completed pair whose left
+    // end of readout is closest to targetEofNs (CLOCK_MONOTONIC). It waits until a pair at or after the
+    // target has completed (no later frame can be closer), or until the clock passes targetEofNs + settleNs,
+    // then returns the closest pair it has. Pairs older than the last one returned are never used.
+    bool acquireNearest(TimedStereoPair& out, int64_t targetEofNs, int64_t settleNs, int timeoutMs, bool includeUV);
     const uint8_t* leftY() const { return leftY_.data(); }
     const uint8_t* rightY() const { return rightY_.data(); }
     const uint8_t* leftUV() const { return uvValid_ ? leftUV_.data() : nullptr; }
     const uint8_t* rightUV() const { return uvValid_ ? rightUV_.data() : nullptr; }
     TimedStereoStats stats() const;
+    std::vector<int> ownerPids() const;  // processes owning the V4L2 nodes whose clocks are duplicated
     std::string error() const;
 
 private:
@@ -77,6 +83,7 @@ private:
     std::condition_variable cv_;
     bool stop_ = false, want_ = false, wantUV_ = false, ready_ = false, uvValid_ = false;
     uint32_t lastDelivered_ = 0;
+    int64_t wantTargetNs_ = 0, wantSettleNs_ = 0; // 0 = newest pair (acquire)
     TimedStereoPair result_;
     std::vector<uint8_t> leftY_, rightY_, leftUV_, rightUV_;
     TimedStereoStats stats_;

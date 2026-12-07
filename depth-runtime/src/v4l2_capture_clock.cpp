@@ -94,6 +94,7 @@ V4l2CaptureClock::V4l2CaptureClock(const std::string& node) {
     const pid_t xr = findXrService();
     if (xr > 0 && (fd_ = grabCameraNode(xr, node)) >= 0) {
         description_ = node + " (XRService pid " + std::to_string(xr) + ")";
+        ownerPid_ = xr;
         return;
     }
     if (DIR* proc = opendir("/proc")) {
@@ -107,6 +108,7 @@ V4l2CaptureClock::V4l2CaptureClock(const std::string& node) {
                 std::string name;
                 std::getline(comm, name);
                 description_ = node + " (" + name + " pid " + std::to_string(pid) + ")";
+                ownerPid_ = pid;
             }
         }
         closedir(proc);

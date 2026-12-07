@@ -8,12 +8,11 @@ namespace FrameSpatial {
 
 // Read-only QUERYBUF grab of XRService's OG01A1B pair (video9 right, video13 left).
 // Never opens /dev/video*; duplicates XRService FDs via pidfd_getfd.
-// Only long exposures are returned. XRService alternates long and short exposures
-// (mean about 55 vs 4 of 255 in every E10A recording; short frames carry no dots).
-// They are told apart by brightness against the neighbouring frame, because a dropped
-// frame can shift a camera's sequence parity.
+// Alternating mode selects long exposures by comparison with a neighbouring frame.
+// Continuous mode pairs every exposure by timestamp.
 class IrPairCapture {
 public:
+    enum class ExposureMode { Alternating, Continuous };
     static constexpr int Width = 1056, Height = 1024;
     struct Pair {
         std::vector<uint8_t> left, right;  // video13, video9
@@ -21,10 +20,10 @@ public:
         int64_t leftTsNs = 0, rightTsNs = 0;  // CLOCK_MONOTONIC_RAW
         int64_t leftMonotonicNs = 0;          // leftTsNs on CLOCK_MONOTONIC
     };
-    IrPairCapture();
+    explicit IrPairCapture(ExposureMode mode = ExposureMode::Alternating);
     ~IrPairCapture();
     bool initialize();
-    // The newest long-exposure pair not yet returned. With copyPixels false only the
+    // The newest matching pair not yet returned. With copyPixels false only the
     // sequences and timestamps are filled; fetchPixels can then copy that same pair.
     bool grab(Pair& out, int timeoutMs = 200, bool copyPixels = true);
     bool fetchPixels(Pair& pair);

@@ -38,33 +38,44 @@ static volatile std::sig_atomic_t running = 1;
 static void stop(int) { running = 0; }
 
 int main(int argc, char** argv) {
+    using ExposureMode = FrameSpatial::IrPairCapture::ExposureMode;
     int limit = 0, quality = 70;
     bool raw = false;
+    auto exposureMode = ExposureMode::Alternating;
     for (int i=1; i<argc; ++i) {
         if (!std::strcmp(argv[i], "--raw")) raw = true;
+        else if (!std::strcmp(argv[i], "--continuous")) exposureMode = ExposureMode::Continuous;
+        else if (!std::strcmp(argv[i], "--alternating")) exposureMode = ExposureMode::Alternating;
         else if ((!std::strcmp(argv[i], "--max-pairs") || !std::strcmp(argv[i], "--jpeg-quality")) && i+1<argc) {
             const bool q = !std::strcmp(argv[i], "--jpeg-quality");
             const int n = std::atoi(argv[++i]);
             if (q) quality = n; else limit = n;
-        } else { std::cerr << "usage: stream_nir_pairs [--max-pairs N] [--jpeg-quality 1..100] [--raw]\n"; return 2; }
+        } else { std::cerr << "usage: stream_nir_pairs [--continuous|--alternating] [--max-pairs N] [--jpeg-quality 1..100] [--raw]\n"; return 2; }
     }
     if (quality < 1 || quality > 100 || limit < 0) return 2;
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
-    FrameSpatial::IrPairCapture capture;
+    FrameSpatial::IrPairCapture capture(exposureMode);
     if (!capture.initialize()) { std::cerr << capture.lastError() << '\n'; return 1; }
     int emitted = 0;
     int misses = 0;
+    // Keep the full-size raw buffers across pairs, including JPEG output mode.
+    FrameSpatial::IrPairCapture::Pair pair;
     while (running && (!limit || emitted < limit)) {
-        FrameSpatial::IrPairCapture::Pair pair;
         if (!capture.grab(pair, 500) || pair.left.size() != 1056u*1024u ||
             pair.right.size() != 1056u*1024u) {
             if (++misses % 4 == 0) std::cerr << "NIR capture waiting: " << capture.lastError() << '\n';
             continue;
         }
         misses = 0;
-        if (!raw) { pair.left = jpeg(pair.left,quality); pair.right = jpeg(pair.right,quality); }
-        const uint32_t leftSize = uint32_t(pair.left.size()), rightSize = uint32_t(pair.right.size());
+        std::vector<uint8_t> leftJpeg, rightJpeg;
+        if (!raw) {
+            leftJpeg = jpeg(pair.left, quality);
+            rightJpeg = jpeg(pair.right, quality);
+        }
+        const auto& left = raw ? pair.left : leftJpeg;
+        const auto& right = raw ? pair.right : rightJpeg;
+        const uint32_t leftSize = uint32_t(left.size()), rightSize = uint32_t(right.size());
         const char magic[8] = {'F','R','N','I','R','0','0',raw ? '1' : '2'};
         if (std::fwrite(magic,1,8,stdout)!=8 ||
             std::fwrite(&pair.leftTsNs,8,1,stdout)!=1 ||
@@ -72,9 +83,9 @@ int main(int argc, char** argv) {
             std::fwrite(&pair.leftSeq,4,1,stdout)!=1 ||
             std::fwrite(&pair.rightSeq,4,1,stdout)!=1 ||
             (!raw && (std::fwrite(&leftSize,4,1,stdout)!=1 || std::fwrite(&rightSize,4,1,stdout)!=1)) ||
-            std::fwrite(pair.left.data(),1,pair.left.size(),stdout)!=pair.left.size() ||
-            std::fwrite(pair.right.data(),1,pair.right.size(),stdout)!=pair.right.size()) break;
-        std::fflush(stdout);
+            std::fwrite(left.data(),1,leftSize,stdout)!=leftSize ||
+            std::fwrite(right.data(),1,rightSize,stdout)!=rightSize ||
+            std::fflush(stdout) != 0) break;
         ++emitted;
     }
     return 0; // RAII closes duplicates and mappings; XRService was never stopped.
