@@ -85,7 +85,7 @@ hand-viewer-host:
 	cmake -S .. -B $(HAND_NATIVE_BUILD) -DCMAKE_BUILD_TYPE=Release $(if $(MERCURY_EIGEN_INCLUDE),-DMERCURY_EIGEN_INCLUDE="$(MERCURY_EIGEN_INCLUDE)")
 	cmake --build $(HAND_NATIVE_BUILD) --parallel --target hand_tracking_host mercury_executor_networks mercury_hand_tracking hexecutor_host
 
-HAND_SPV = shaders/hand_joints.vert.spv shaders/hand_joints.frag.spv
+HAND_SPV = shaders/hand_joints.vert.spv shaders/hand_joints.frag.spv shaders/hand_mesh.vert.spv shaders/hand_mesh.frag.spv
 hand-viewer: bin/frame_hand_viewer $(HAND_SPV)
 
 NIR_GEOMETRY = ../samples/hand-tracking/nirhands
@@ -123,12 +123,13 @@ bin/frame_nir_hand_viewer: tools/frame_nir_hand_viewer.cpp $(wildcard ../samples
 		-L/opt/steamvr/bin/linuxarm64 -lopenxr_loader -Wl,-rpath,/opt/steamvr/bin/linuxarm64 -lvulkan -lpthread -o $@
 
 GLSLC ?= glslc
+GLSLANG ?= glslangValidator
 
-shaders/hand_joints.vert.spv: shaders/hand_joints.vert
-	@if command -v $(GLSLC) >/dev/null 2>&1; then $(GLSLC) -O $< -o $@; elif [ -f $@ ]; then echo "glslc not found; using existing $@"; else echo "Error: glslc not found and $@ missing" >&2; exit 1; fi
-
-shaders/hand_joints.frag.spv: shaders/hand_joints.frag
-	@if command -v $(GLSLC) >/dev/null 2>&1; then $(GLSLC) -O $< -o $@; elif [ -f $@ ]; then echo "glslc not found; using existing $@"; else echo "Error: glslc not found and $@ missing" >&2; exit 1; fi
+shaders/hand_joints.vert.spv shaders/hand_joints.frag.spv shaders/hand_mesh.vert.spv shaders/hand_mesh.frag.spv: %.spv: %
+	@if command -v $(GLSLC) >/dev/null 2>&1; then $(GLSLC) -O $< -o $@; \
+	elif command -v $(GLSLANG) >/dev/null 2>&1; then $(GLSLANG) -V $< -o $@; \
+	elif [ -f $@ ]; then echo "glslc/glslangValidator not found; using existing $@"; \
+	else echo "Error: glslc/glslangValidator not found and $@ missing" >&2; exit 1; fi
 
 bin/frame_hand_viewer: tools/frame_hand_viewer.cpp src/hand_viewer_xr.o ../samples/hand-tracking/include/hand_tracking/viewer_geometry.hpp src/dma_capture.o src/timed_stereo_capture.o src/v4l2_capture_clock.o src/vk_detile.o src/depth_pipeline.o hand-viewer-host | dirs
 	$(CXX) $(CXXFLAGS) -I../samples/hand-tracking/include -I../samples/hand-tracking/mercury/include -I../hexecutor/include \

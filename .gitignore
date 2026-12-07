@@ -17,6 +17,8 @@
 *.npz
 *.pkl
 *.pickle
+*.hmesh
+*.glb
 *.qdrx
 *.hxfg
 *.task
