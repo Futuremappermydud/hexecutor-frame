@@ -247,6 +247,11 @@ struct Transport::Impl {
                     _exit(126);
                 if (dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0)
                     _exit(126);
+                // The eye client outlives this process: do not keep the application's stdin (the NIR viewer's
+                // capture pipe) open, or the capture writer never sees the reader exit.
+                int null_in = ::open("/dev/null", O_RDONLY);
+                if (null_in < 0 || dup2(null_in, STDIN_FILENO) < 0)
+                    _exit(126);
                 // Do not leak the worker's inherited application socket into eye tracking.
                 long limit = sysconf(_SC_OPEN_MAX);
                 for (int fd = 3; fd < limit; fd++)
@@ -798,7 +803,38 @@ void Transport::close() { impl_->close(); }
 bool Transport::has_run() const { return impl_->active || impl_->persistent || impl_->calls != 0; }
 bool Transport::worker_errors() const { return impl_->any_worker_errors(); }
 
-void verify_chunk_map(const Artifacts &artifacts, bool *restored) {
+void Transport::prepare_inference_after_probe(const Artifacts &artifacts, bool fourth) {
+#ifdef __linux__
+    auto bootstrap = load_elf(read_file(artifacts.bootstrap), payload_base, payload_bytes);
+    std::lock_guard<std::recursive_mutex> guard(impl_->mutex);
+    auto &p = *impl_;
+    require(p.installed && p.registered && p.calls == 1 && !p.active && !p.persistent &&
+                p.retained.empty() && p.idle() && p.load(work + 24) == code_base &&
+                p.eye_paused() && !p.any_worker_errors() &&
+                get<uint32_t>(p.arena(), 256) != 0x41584931 &&
+                get<uint32_t>(p.arena(), 512) != 0x484d5831,
+            "chunk-map probe did not leave the transport idle for inference");
+    if (fourth)
+        p.workers.push_back(5);
+    p.artifacts.timeout_seconds = artifacts.timeout_seconds;
+    // Withdraw the probe callback and clear its work before exposing the
+    // bootstrap. The fixed loader invalidates the payload range on dispatch.
+    p.store(work + 24, 0);
+    fence();
+    std::copy(p.saved_work.begin(), p.saved_work.end(), p.memory + work);
+    std::memset(p.arena(), 0, arena_bytes);
+    std::copy(bootstrap.begin(), bootstrap.end(), p.memory + payload_offset);
+    fence();
+    p.registered = false;
+    p.sequence = p.generation = p.calls = 0;
+#else
+    (void)artifacts;
+    (void)fourth;
+    throw std::runtime_error("Frame transport requires Linux");
+#endif
+}
+
+static std::unique_ptr<Transport> run_chunk_map_probe(const Artifacts &artifacts, bool *restored) {
     if (restored)
         *restored = true;
 #ifdef __linux__
@@ -824,7 +860,7 @@ void verify_chunk_map(const Artifacts &artifacts, bool *restored) {
     const size_t window = window_mb << 20;
     auto probe_options = artifacts;
     probe_options.timeout_seconds = 30;
-    Transport probe(probe_options, artifacts.chunk_probe);
+    auto probe = std::make_unique<Transport>(probe_options, artifacts.chunk_probe);
     int fd = ::open("/dev/cdsp_mem", O_RDWR | O_CLOEXEC);
     require(fd >= 0, "cannot open memory-map probe window");
     void *p = mmap(nullptr, window, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -836,10 +872,10 @@ void verify_chunk_map(const Artifacts &artifacts, bool *restored) {
         uint32_t nonce = std::random_device{}() & keep;
         for (unsigned i = 0; i < chunks; i++)
             put<uint32_t>(p, size_t(i) << 21, (i << 21) ^ nonce);
-        auto *arena = probe.arena();
+        auto *arena = probe->arena();
         if (restored)
             *restored = false;
-        probe.invoke(
+        probe->invoke(
             [&](uint32_t seq) {
                 std::memset(arena, 0, 4096);
                 put<uint32_t>(arena, 16, nonce);
@@ -864,18 +900,36 @@ void verify_chunk_map(const Artifacts &artifacts, bool *restored) {
     } catch (...) {
         munmap(p, window);
         if (restored) {
-            probe.close();
+            probe->close();
             *restored = true;
         }
         throw;
     }
     munmap(p, window);
-    probe.close();
-    if (restored)
-        *restored = true;
+    return probe;
 #else
     (void)artifacts;
     throw std::runtime_error("Frame memory verification requires Linux");
 #endif
+}
+
+void verify_chunk_map(const Artifacts &artifacts, bool *restored) {
+    run_chunk_map_probe(artifacts, restored)->close();
+    if (restored)
+        *restored = true;
+}
+
+std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &artifacts, bool fourth,
+                                                        bool &restored) {
+    auto transport = run_chunk_map_probe(artifacts, &restored);
+    try {
+        transport->prepare_inference_after_probe(artifacts, fourth);
+    } catch (...) {
+        transport->close();
+        restored = true;
+        throw;
+    }
+    restored = true;
+    return transport;
 }
 } // namespace hexecutor::detail

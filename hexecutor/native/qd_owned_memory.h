@@ -90,7 +90,7 @@ static uint64_t qdo_tlbr(uint32_t index) {
 static void qdo_tlbw(uint32_t index,uint64_t e) {
     __asm__ volatile("tlbw(%0,%1)\n isync"::"r"(e),"r"(index):"memory");
 }
-static uint32_t qdo_map(QdoMap *s) {
+static inline uint32_t qdo_map_with_clean_reuse(QdoMap *s,int reuse_clean) {
     if(s->active)return 1;
     for(uint32_t i=0;i<128;i++) {
         uint64_t e=qdo_tlbr(i);
@@ -122,9 +122,10 @@ static uint32_t qdo_map(QdoMap *s) {
     }
     const int all=s->clean!=QDO_CLEAN_SIG;
     s->clean=0;
-    qdo_clean(0,all);
+    if(all || !reuse_clean)qdo_clean(0,all);
     return 0;
 }
+static inline uint32_t qdo_map(QdoMap *s) { return qdo_map_with_clean_reuse(s,0); }
 static uint32_t qdo_unmap(QdoMap *s) {
     if(s->active!=QDO_MAGIC)return 0;
     qdo_clean(1,0);
