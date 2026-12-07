@@ -465,18 +465,22 @@ class Lowering:
             fi = self.const_values(ins[1], "I")
             if len(fi) != 13 or fi[0] != 514 or fi[12] != 1 or fi[6] & 0x80000000:
                 raise ValueError("unsupported U16 linearclip descriptor")
-            multiplier, shift = fi[10] & 65535, 15 - (fi[10] >> 24)
+            # fi[10]: multiplier (low half), then two right shifts, each rounded half up: by
+            # 15 - byte 3, then by byte 2 (QNN's rounding, matched exactly on trained V9 W8A16 traces).
+            multiplier, shift, second = fi[10] & 65535, 15 - (fi[10] >> 24), (fi[10] >> 16) & 255
             input_zero, output_zero = fi[11] & 65535, fi[11] >> 16
-            if (not multiplier or not 1 <= shift <= 31
+            if (not multiplier or not 1 <= shift <= 31 or second > 16
                     or input_zero != source["quantization"]["zero_point"]
                     or output_zero != target["quantization"]["zero_point"]):
                 raise ValueError("U16 linearclip constants disagree with tensor encodings")
             if name == "linearclip@FH*2.fi":
-                if fi[1] > 1 << 18 or fi[2] > 0xffff:
+                if fi[1] > 1 << 18 or fi[2] > 0xffff or second:
                     raise ValueError("unsupported flat U16 linearclip coefficients")
                 # The flat kernel rounds once to Q3, adds its Q3 bias,
                 # then rounds back to an integer output.
                 params = (fi[1], 18, 0, 0, ((fi[2] + 4) << 15) + (1 << 14))
+            elif second:
+                params = (multiplier, shift, input_zero, output_zero, 1 << (shift - 1), second)
             else:
                 params = (multiplier, shift, input_zero, output_zero, 1 << (shift - 1))
             self.op("LINCLIP_U16", self.tensor(ins[0]), out=self.tensor(outs[0]), p=params)
@@ -1069,7 +1073,7 @@ def zero_point_fills(graph, rows, entries, trace_dir):
     return {seq: [(blocks, value) for value, blocks in groups.items()] for seq, groups in fills.items()}
 
 
-def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, context_binary=None):
+def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, context_binary=None, fuse_s2d=True):
     graph = load(Path(context_dir) / "graph.json")
     if context_binary is not None:
         if hashlib.sha256(Path(context_binary).read_bytes()).hexdigest() != graph["context_sha256"]:
@@ -1095,6 +1099,14 @@ def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, conte
             L.current = node["sequence"]
             L.lower_node(node)
     L.compact_stride2_weights()
+    if fuse_s2d:
+        try:
+            from .qnn16_fuse import fuse_s2d_dw3x3_s2
+        except ImportError:
+            from qnn16_fuse import fuse_s2d_dw3x3_s2
+        L.tensor_rows, L.ops, L.words, L.op_nodes, _ = fuse_s2d_dw3x3_s2(
+            L.tensor_rows, L.ops, L.words, L.op_nodes
+        )
 
     io = []
     exchange = 0
@@ -1221,8 +1233,10 @@ def main():
     ap.add_argument("--output", type=Path, required=True, help="output prefix")
     ap.add_argument("--context-binary", type=Path,
                     help="the QNN context .bin (default: the one beside CONTEXT with the recorded SHA-256)")
+    ap.add_argument("--no-fuse-s2d", action="store_true",
+                    help="keep Q16_S2D and Q16_DW3X3_S2 separate instead of fusing single-consumer pairs")
     a = ap.parse_args()
-    s = lower(a.context, a.trace, a.tensors, a.output, load(a.known), a.context_binary)
+    s = lower(a.context, a.trace, a.tensors, a.output, load(a.known), a.context_binary, fuse_s2d=not a.no_fuse_s2d)
     print(f"Q16P: {s['ops']} ops, {s['tensors']} tensors, {s['constant_bytes']} constant bytes, "
           f"scratch {s['scratch_bytes']} -> {a.output}.q16p")
 
