@@ -332,6 +332,13 @@ bin/test_model_temporal: tools/test_model_temporal.cpp src/model_temporal.cpp in
 bin/probe_timed_pairs: tools/probe_timed_pairs.cpp src/dma_capture.o src/timed_stereo_capture.o src/v4l2_capture_clock.o src/vk_detile.o | dirs
 	$(CXX) $(CXXFLAGS) $^ -lvulkan -lpthread -o $@
 
+# One-process NIR + colour recorder / hand-driver capture helper (scripts/frame_capture.sh). Needs libjpeg-dev.
+.PHONY: frame-capture
+frame-capture: bin/frame_capture
+
+bin/frame_capture: tools/frame_capture.cpp src/raw_color_capture.o src/v4l2_capture_clock.o src/ir_pair_capture.o | dirs
+	$(CXX) $(CXXFLAGS) $^ -ljpeg -lpthread -o $@
+
 bin/capture_model_inputs: tools/capture_model_inputs.cpp src/dma_capture.o src/timed_stereo_capture.o src/v4l2_capture_clock.o src/vk_detile.o src/depth_pipeline.o | dirs
 	$(CXX) $(CXXFLAGS) $^ -lvulkan -lpthread -o $@
 
