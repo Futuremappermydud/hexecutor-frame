@@ -191,6 +191,33 @@ void qnn16_dw3x3_s2_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oh, ui
         }
     }
 }
+void qnn16_dw3x3_s2_direct_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oh, uint32_t ow, uint32_t channels,
+                               const float *w, Qnn16Epilogue e, uint32_t part, uint32_t parts) {
+    /* Fused S2D + DW3X3_S2: read pre-S2D row 2*oy + ky, col 2*ox + kx (0 outside input extent). */
+    for (uint32_t r = part; r < xs.b * oh; r += parts) {
+        uint32_t b = r / oh, oy = r % oh;
+        for (uint32_t ox = 0; ox < ow; ox++) {
+            float *out = y + (r * ow + ox) * channels;
+            for (uint32_t ch = 0; ch < channels; ch++) {
+                float acc = 0;
+                if (ch < xs.c) {
+                    for (uint32_t ky = 0; ky < 3; ky++) {
+                        uint32_t iy = 2u * oy + ky;
+                        if (iy >= xs.h)
+                            continue;
+                        for (uint32_t kx = 0; kx < 3; kx++) {
+                            uint32_t ix = 2u * ox + kx;
+                            if (ix < xs.w)
+                                acc += x[((b * xs.h + iy) * xs.w + ix) * xs.c + ch] *
+                                       w[ch * 9u + ky * 3u + kx];
+                        }
+                    }
+                }
+                out[ch] = finish(acc, e, ch);
+            }
+        }
+    }
+}
 void qnn16_conv3x3_s2_f32(float *y, const float *x, Qnn16Shape xs, uint32_t oh, uint32_t ow,
                           uint32_t oc, const float *w, Qnn16Epilogue e, uint32_t part, uint32_t parts) {
     uint32_t ic = xs.c / 4u;

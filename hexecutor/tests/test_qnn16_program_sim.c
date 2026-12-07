@@ -6,6 +6,7 @@
  * float path then HVX tile path, and reports their output differences.
  * Inputs, programs and outputs are ignored local files. */
 #include "program.h"
+#include "../native/qnn_a8/a8.h"
 
 #include <hexagon_sim_timer.h>
 #include <hexagon_standalone.h>
@@ -426,27 +427,46 @@ int main(int argc, char **argv) {
             a--;
         }
     }
-    int compare = argc > 1 && !strcmp(argv[1], "--compare");
-    if (compare) {
-        argv++;
-        argc--;
-    }
-    uint32_t stop = 0xffffffffu;
-    if (argc > 2 && !strcmp(argv[1], "--stop")) { /* run only the first N operations */
-        stop = (uint32_t)strtoul(argv[2], 0, 10);
-        argv += 2;
-        argc -= 2;
-    }
-    /* --fuzz KIND [--all]: only ops of that kind (one per operand layout unless --all), random inputs. */
-    uint32_t fuzz = 0, fuzz_all = 0;
-    if (argc > 2 && !strcmp(argv[1], "--fuzz")) {
-        fuzz = (uint32_t)strtoul(argv[2], 0, 10);
-        argv += 2;
-        argc -= 2;
-        if (argc > 1 && !strcmp(argv[1], "--all")) {
+    int compare = 0, use_residency = 0, wake_reset = 0;
+    uint32_t stop = 0xffffffffu, fuzz = 0, fuzz_all = 0, runs = 1u, budget = 0u;
+    while (argc > 1 && argv[1][0] == '-') {
+        if (!strcmp(argv[1], "--compare")) {
+            compare = 1;
+            argv++;
+            argc--;
+        } else if (!strcmp(argv[1], "--stop") && argc > 2) {
+            stop = (uint32_t)strtoul(argv[2], 0, 10);
+            argv += 2;
+            argc -= 2;
+        } else if (!strcmp(argv[1], "--fuzz") && argc > 2) {
+            fuzz = (uint32_t)strtoul(argv[2], 0, 10);
+            argv += 2;
+            argc -= 2;
+        } else if (!strcmp(argv[1], "--all")) {
             fuzz_all = 1;
             argv++;
             argc--;
+        } else if (!strcmp(argv[1], "--residency")) {
+            use_residency = 1;
+            argv++;
+            argc--;
+        } else if (!strcmp(argv[1], "--runs") && argc > 2) {
+            runs = (uint32_t)strtoul(argv[2], 0, 10);
+            if (!runs)
+                runs = 1u;
+            argv += 2;
+            argc -= 2;
+        } else if (!strcmp(argv[1], "--budget") && argc > 2) {
+            budget = (uint32_t)strtoul(argv[2], 0, 10);
+            argv += 2;
+            argc -= 2;
+        } else if (!strcmp(argv[1], "--wake-reset")) {
+            wake_reset = 1;
+            argv++;
+            argc--;
+        } else {
+            printf("FAIL unknown option %s\n", argv[1]);
+            return 2;
         }
     }
     if (argc < 5) {
@@ -454,8 +474,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     uint32_t base = __rdcfg(__vtcm_base) << 16;
-    for (uint32_t i = 0; i < Q16P_VTCM_BYTES; i += 4096)
-        add_translation((void *)(base + i), (void *)(base + i), 6);
+    /* Match the VTCM mapping in the prepared HMX simulator. Sliding HMX
+     * loads may span several 4 KiB pages inside this translation. */
+    const uint32_t pn = base >> 12, index = 120u;
+    const uint64_t entry = ((uint64_t)(0xc0000000u | pn) << 32) |
+                           (0xf6000000u | (pn << 1) | 0x40u);
+    __asm__ volatile("tlbw(%0,%1)\n isync" :: "r"(entry), "r"(index) : "memory");
     uint32_t ssr;
     __asm__ volatile("%0=ssr" : "=r"(ssr));
     ssr |= 1u << 26;
@@ -490,18 +514,41 @@ int main(int argc, char **argv) {
     if (spill)
         memset(spill, 0, h->reserved[1]);
     memset(exchange, 0, h->exchange_bytes);
+    static uint8_t *in_bufs[Q16P_MAX_IO];
     for (uint32_t i = 0; i < h->inputs; i++) {
         uint32_t n = 0;
-        uint8_t *in = load(argv[4 + i], &n);
-        if (!in || n != program.io[i].bytes) {
+        in_bufs[i] = load(argv[4 + i], &n);
+        if (!in_bufs[i] || n != program.io[i].bytes) {
             printf("FAIL input %u: %u bytes, want %u\n", (unsigned)i, (unsigned)n, (unsigned)program.io[i].bytes);
             return 1;
         }
-        memcpy(exchange + program.io[i].offset, in, n);
+        memcpy(exchange + program.io[i].offset, in_bufs[i], n);
     }
-    Q16Exec e = {&program, (uint8_t *)base, exchange, scratch, constants, qnn16_conv1x1, qnn16_hmx_finish, emulate, 0, 0, spill};
+    static Q16A8LutCache a8_luts;
+    static Q16Residency sim_res;
+    static uint32_t sim_tensor_offsets[Q16P_MAX_TENSORS];
+    static uint32_t sim_op_bits[Q16_VTCM_BITMAP_WORDS];
+    Q16Residency *res_ptr = NULL;
+    if (use_residency) {
+        q16_residency_plan(&program, &sim_res, sim_tensor_offsets, Q16P_MAX_TENSORS,
+                           sim_op_bits, Q16_VTCM_BITMAP_WORDS, budget);
+        uint32_t copy_ops = 0, copy_bytes = 0;
+        for (uint32_t i = 0; i < h->ops; i++)
+            if (program.ops[i].kind == Q16_COPY) {
+                copy_ops++;
+                copy_bytes += program.ops[i].p[1];
+            }
+        printf("residency: pinned %u/%u COPY ops (%u inplace, %u relocated), %u/%u bytes (%u KiB VTCM, budget %u)\n",
+               (unsigned)sim_res.pinned_ops, (unsigned)copy_ops, (unsigned)sim_res.inplace_ops,
+               (unsigned)sim_res.relocated_ops, (unsigned)sim_res.pinned_bytes, (unsigned)copy_bytes,
+               (unsigned)(sim_res.vtcm_bytes / 1024u), (unsigned)budget);
+        res_ptr = &sim_res;
+    }
+    Q16Exec e = {&program, (uint8_t *)base, exchange, scratch, constants, qnn16_conv1x1,
+                 qnn16_hmx_finish, emulate, 0, 0, spill, NULL, &a8_luts, NULL, res_ptr};
     static uint64_t kind_cycles[Q16_KIND_END];
     static uint32_t kind_count[Q16_KIND_END];
+    static uint8_t *ref_outs[Q16P_MAX_IO];
     qnn16_hmx_reset();
     if (fuzz) {
         static uint32_t seen[4096];
@@ -546,38 +593,86 @@ int main(int argc, char **argv) {
         printf(compare_failures || !compared ? "FAIL qnn16 fuzz\n" : "PASS qnn16 fuzz\n");
         return compare_failures || !compared ? 1 : 0;
     }
-    uint64_t start = pcycles();
-    for (uint32_t i = 0; i < h->ops && i < stop;) {
-        uint64_t t = pcycles();
-        uint32_t k = program.ops[i].kind, ran = 1;
-        if (compare && (k == Q16_DW3X3 || k == Q16_DW3X3_S2 || k == Q16_DW1X1 || k == Q16_S2D || k == Q16_CONV3X3 || k == Q16_PW1X1 || k == Q16_CONV3X3_S2 || k == Q16_SWISH || k == Q16_ADD_SWISH ||
-                        k == Q16_INSTANCE_NORM || k == Q16_WELFORD_PARTIAL ||
-                        k == Q16_MUL || k == Q16_MINMAX || k == Q16_X2S || k == Q16_TRANSPOSE ||
-                        k == Q16_FORMAT || k == Q16_CAST_F32 || k == Q16_AVGPOOL || k == Q16_CONCAT || k == Q16_IM2COL ||
-                        k == Q16_SHUFFLE || k == Q16_RESHAPE || k == Q16_RESIZE_BILINEAR || k == Q16_RESIZE_NEAREST ||
-                        k == Q16_DECIMATE || k == Q16_SOFTMAX || k == Q16_REDUCE_SUM || k == Q16_REDUCE_MEAN || k == Q16_L2NORM || k == Q16_CAST_F16 ||
-                        k == Q16_SLICE_F32 || k == Q16_WELFORD_MERGE || k == Q16_CONV_U16))
-            err = compare_op(&e, i);
-        else if (stop == 0xffffffffu)
-            err = q16_exec_run(&e, i, &ran);
-        else
-            err = q16_exec_op(&e, i);
-        if (err) {
-            printf("FAIL op %u kind %u: error %u\n", (unsigned)i, (unsigned)program.ops[i].kind, (unsigned)err);
-            return 1;
+    uint64_t total = 0;
+    for (uint32_t run = 0; run < runs; run++) {
+        if (run > 0u) {
+            if (wake_reset && run == runs - 1u) {
+                memset((void *)base, 0x5A, Q16P_COMPLETION_OFFSET);
+                if (use_residency)
+                    q16_residency_reset_wake(&sim_res, 1u);
+            }
+            memset(exchange, 0, h->exchange_bytes);
+            for (uint32_t i = 0; i < h->inputs; i++)
+                memcpy(exchange + program.io[i].offset, in_bufs[i], program.io[i].bytes);
+            memset(scratch, 0, h->scratch_bytes);
+            if (spill)
+                memset(spill, 0, h->reserved[1]);
         }
-        kind_cycles[k] += pcycles() - t;
-        kind_count[k] += ran;
+        memset(kind_cycles, 0, sizeof kind_cycles);
+        memset(kind_count, 0, sizeof kind_count);
+        e.matrix_ops = 0;
+        const int was_staged = use_residency && sim_res.staged;
+        if (use_residency)
+            q16_residency_begin_run(&sim_res, 1u, 0u);
+        qnn16_hmx_reset();
+        uint64_t start = pcycles();
+        for (uint32_t i = 0; i < h->ops && i < stop;) {
+            uint64_t t = pcycles();
+            uint32_t k = program.ops[i].kind, ran = 1;
+            if (compare && (k == Q16_DW3X3 || k == Q16_DW3X3_S2 || k == Q16_DW1X1 || k == Q16_S2D || k == Q16_CONV3X3 || k == Q16_PW1X1 || k == Q16_CONV3X3_S2 || k == Q16_SWISH || k == Q16_ADD_SWISH ||
+                            k == Q16_INSTANCE_NORM || k == Q16_WELFORD_PARTIAL ||
+                            k == Q16_MUL || k == Q16_MINMAX || k == Q16_X2S || k == Q16_TRANSPOSE ||
+                            k == Q16_FORMAT || k == Q16_CAST_F32 || k == Q16_AVGPOOL || k == Q16_CONCAT || k == Q16_IM2COL ||
+                            k == Q16_SHUFFLE || k == Q16_RESHAPE || k == Q16_RESIZE_BILINEAR || k == Q16_RESIZE_NEAREST ||
+                            k == Q16_DECIMATE || k == Q16_SOFTMAX || k == Q16_REDUCE_SUM || k == Q16_REDUCE_MEAN || k == Q16_L2NORM || k == Q16_CAST_F16 ||
+                            k == Q16_SLICE_F32 || k == Q16_WELFORD_MERGE || k == Q16_CONV_U16))
+                err = compare_op(&e, i);
+            else if (stop == 0xffffffffu)
+                err = q16_exec_run(&e, i, &ran);
+            else
+                err = q16_exec_op(&e, i);
+            if (err) {
+                printf("FAIL op %u kind %u: error %u\n", (unsigned)i, (unsigned)program.ops[i].kind, (unsigned)err);
+                return 1;
+            }
+            kind_cycles[k] += pcycles() - t;
+            kind_count[k] += ran;
 #ifdef Q16_SIM_PER_OP /* QNN16_SIM_CFLAGS=-DQ16_SIM_PER_OP: one line per operation (or batched run) */
-        printf("op %u kind %u: %llu pcycles\n", (unsigned)i, (unsigned)k, (unsigned long long)(pcycles() - t));
+            printf("op %u kind %u: %llu pcycles\n", (unsigned)i, (unsigned)k, (unsigned long long)(pcycles() - t));
 #endif
-        i += ran;
+            i += ran;
+        }
+        total = pcycles() - start;
+        if (use_residency)
+            q16_residency_end_run(&sim_res, 0u, Q16_OK);
+        if (runs > 1u)
+            printf("--- run %u/%u (%s) ---\n", (unsigned)(run + 1u), (unsigned)runs,
+                   was_staged ? "warm" : "cold");
+        for (uint32_t k = 1; k < Q16_KIND_END; k++)
+            if (kind_count[k])
+                printf("kind %2u: %4u ops %12llu pcycles\n", (unsigned)k, (unsigned)kind_count[k],
+                       (unsigned long long)kind_cycles[k]);
+        if (runs > 1u) {
+            printf("PASS run %u/%u (%s): %u ops, %u matrix ops, %llu pcycles\n", (unsigned)(run + 1u),
+                   (unsigned)runs, was_staged ? "warm" : "cold", (unsigned)h->ops, (unsigned)e.matrix_ops,
+                   (unsigned long long)total);
+            if (run == 0u) {
+                for (uint32_t i = 0; i < h->outputs; i++) {
+                    const Q16Io *io = &program.io[h->inputs + i];
+                    ref_outs[i] = malloc(io->bytes);
+                    memcpy(ref_outs[i], exchange + io->offset, io->bytes);
+                }
+            } else {
+                for (uint32_t i = 0; i < h->outputs; i++) {
+                    const Q16Io *io = &program.io[h->inputs + i];
+                    if (memcmp(ref_outs[i], exchange + io->offset, io->bytes) != 0) {
+                        printf("FAIL run %u output %u differs from run 1\n", (unsigned)(run + 1u), (unsigned)i);
+                        return 1;
+                    }
+                }
+            }
+        }
     }
-    uint64_t total = pcycles() - start;
-    for (uint32_t k = 1; k < Q16_KIND_END; k++)
-        if (kind_count[k])
-            printf("kind %2u: %4u ops %12llu pcycles\n", (unsigned)k, (unsigned)kind_count[k],
-                   (unsigned long long)kind_cycles[k]);
     for (uint32_t i = 0; i < h->outputs; i++) {
         char path[512];
         snprintf(path, sizeof path, "%s/out%u.f32", argv[3], (unsigned)i);

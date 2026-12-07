@@ -65,9 +65,15 @@ uint32_t q16_a16_scratch(const Q16Program *, const Q16Op *);
 uint32_t q16_a16_exec(Q16Exec *, const Q16Op *, uint8_t *cursor);
 /* Fast forms; each returns 1 when it ran the op, 0 to fall back to the portable handler. */
 int q16_a16_conv_hmx(Q16Exec *, const Q16Op *, uint8_t *cursor); /* a16_conv_hmx.c: CONV_U16 on HMX */
+int q16_a16_pair_ready(const Q16Program *, const Q16Op *);
+void q16_a16_group_run(Q16Exec *, const Q16Op *, uint32_t count);
+int q16_a16_pointwise_ready(const Q16Program *, const Q16Op *);
+void q16_a16_pointwise_issue(Q16Exec *, const Q16Op *, uint8_t *);
 /* a16_fast.c: HVX forms of U16 S2D, LINCLIP_U16, ADD_U16, INPUT_U16, OUTPUT_U16 (core kinds as the
  * W8A16 programs use them), MUL_EW_U16 and INPUT_PAD_U16; called by q16_exec_op before its own
  * handlers unless Q16_EXEC_NO_TILE. */
+int q16_a16_s2d_ready(const Q16Program *, const Q16Op *);
+void q16_a16_s2d_run(Q16Exec *, const Q16Op *, uint32_t count);
 int q16_a16_fast(Q16Exec *, const Q16Op *);
 #ifdef __cplusplus
 }

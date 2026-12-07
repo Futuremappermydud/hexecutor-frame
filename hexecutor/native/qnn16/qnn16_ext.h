@@ -14,11 +14,13 @@
 #include <stdint.h>
 #include "program.h"
 
-static inline uint8_t *q16x_base(const Q16Exec *e, const Q16Tensor *t) {
-    return (t->direct == 2u ? e->scratch : e->vtcm) + t->offset;
+static inline uint8_t *q16x_base(const Q16Exec *e, uint32_t id) {
+    const Q16Tensor *t = &e->program->tensors[id];
+    uint32_t off = t->direct == 1u ? q16_tensor_vtcm_offset(e, id) : t->offset;
+    return (t->direct == 2u ? e->scratch : e->vtcm) + off;
 }
 static inline void *q16x_at(const Q16Exec *e, uint32_t id) {
-    return q16x_base(e, &e->program->tensors[id]);
+    return q16x_base(e, id);
 }
 /* Element size in bytes of a Q16P dtype. */
 static inline uint32_t q16x_esize(uint32_t dtype) {
@@ -30,7 +32,7 @@ static inline uint8_t *q16x_ptr(const Q16Exec *e, uint32_t id, uint32_t b, uint3
     uint32_t fb = b + t->padding.b, fy = y + t->padding.h, fx = x + t->padding.w, fc = c + t->padding.c;
     uint32_t es = q16x_esize(t->dtype);
     if (t->direct)
-        return q16x_base(e, t) + (uint64_t)es * ((((uint64_t)fb * f.h + fy) * f.w + fx) * f.c + fc);
+        return q16x_base(e, id) + (uint64_t)es * ((((uint64_t)fb * f.h + fy) * f.w + fx) * f.c + fc);
     uint32_t bw = t->dtype == Q16_U8 ? 8u : 4u;
     uint32_t nh = (f.h + 7u) / 8u, nw = (f.w + bw - 1u) / bw, nc = (f.c + 31u) / 32u;
     uint32_t off = e->program->words[t->block_first + ((fb * nh + fy / 8u) * nw + fx / bw) * nc + fc / 32u];

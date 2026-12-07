@@ -4,6 +4,7 @@
 #include "../qnn_a16/a16.h"
 #include "../qnn_a8/a8.h"
 #include <stddef.h>
+#include <string.h>
 
 static int span(uint64_t at, uint64_t n, uint64_t size) { return at <= size && n <= size - at; }
 static uint32_t dim(Qnn16Shape s, uint32_t a) { return a == 0 ? s.b : a == 1 ? s.h : a == 2 ? s.w : s.c; }
@@ -476,13 +477,16 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
         return f16_or_u16_pair(p, o->x, o->out) && TX.dims.c &&
                TO.dims.c == 4u * ((TX.dims.c + 31u) / 32u * 32u) && TO.dims.b == TX.dims.b;
     case Q16_DW3X3_S2: {
-        if (!is_f16(p, o->x) || !is_f16(p, o->out))
+        if (!is_f16(p, o->x) || !is_f16(p, o->out) || o->p[1] > 1u || o->p[2] > 1u)
             return 0;
         uint32_t c = TO.dims.c, groups = (c + 31u) / 32u;
-        return c && TX.dims.c == 128u * groups && TX.dims.b == TO.dims.b &&
-               TO.dims.h + 1 <= TX.dims.h && TO.dims.w + 1 <= TX.dims.w &&
-               o->p[1] <= 1u &&
-               weights(p, o->y, o->z, (uint64_t)groups * 9u * (o->p[1] ? 128u : 2048u), groups, o->p[0]);
+        if (!c || TX.dims.b != TO.dims.b ||
+            !weights(p, o->y, o->z, (uint64_t)groups * 9u * (o->p[1] ? 128u : 2048u), groups, o->p[0]))
+            return 0;
+        if (o->p[2])
+            return TX.dims.h && TX.dims.w && TO.dims.h && TO.dims.w &&
+                   TX.dims.c && (TX.dims.c + 31u) / 32u == groups;
+        return TX.dims.c == 128u * groups && TO.dims.h + 1 <= TX.dims.h && TO.dims.w + 1 <= TX.dims.w;
     }
     case Q16_IM2COL:
         return is_f32(p, o->x) && is_f16(p, o->out) && TX.dims.c == 1 && TX.dims.h >= 3 &&
@@ -508,7 +512,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
     case Q16_LINCLIP_U16: {
         if (!tensor_ok(p, o->x) || !tensor_ok(p, o->out) || TX.dtype != Q16_U16 || TO.dtype != Q16_U16 ||
             !same(TX.dims, TO.dims) || !o->p[0] || o->p[0] > (1u << 18) ||
-            !o->p[1] || o->p[1] > 31u || o->p[2] > UINT16_MAX || o->p[3] > UINT16_MAX)
+            !o->p[1] || o->p[1] > 31u || o->p[2] > UINT16_MAX || o->p[3] > UINT16_MAX || o->p[5] > 16u)
             return 0;
         if (TX.direct || TO.direct)
             return compact(&TX) && compact(&TO) &&
@@ -808,4 +812,456 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
         }
     }
     return Q16_OK;
+}
+
+/* ---- Dynamic VTCM weight residency planner ---- */
+#define Q16_SHARE_MAX_GRAPHS 8u
+#define Q16_SHARE_OP_WORDS 512u /* 16384 ops across graphs in a shared session */
+
+static inline int rbm_get(const uint32_t *bm, uint32_t idx) {
+    return (int)((bm[idx >> 5] >> (idx & 31u)) & 1u);
+}
+static inline void rbm_set(uint32_t *bm, uint32_t idx) {
+    bm[idx >> 5] |= 1u << (idx & 31u);
+}
+static inline void rbm_clr(uint32_t *bm, uint32_t idx) {
+    bm[idx >> 5] &= ~(1u << (idx & 31u));
+}
+
+static void mark_vtcm_span(uint32_t *bm, uint32_t off, uint32_t bytes) {
+    if (!bytes || off >= Q16P_COMPLETION_OFFSET)
+        return;
+    uint64_t end = (uint64_t)off + bytes;
+    if (end > Q16P_COMPLETION_OFFSET)
+        end = Q16P_COMPLETION_OFFSET;
+    uint32_t b0 = off / Q16_VTCM_GRANULE;
+    uint32_t b1 = (uint32_t)((end - 1u) / Q16_VTCM_GRANULE);
+    for (uint32_t b = b0; b <= b1; b++)
+        rbm_set(bm, b);
+}
+
+static void mark_vtcm_tensor(const Q16Program *p, uint32_t tid, uint32_t *bm) {
+    if (tid >= p->header->tensors)
+        return;
+    const Q16Tensor *t = &p->tensors[tid];
+    if (t->direct == 1u) {
+        mark_vtcm_span(bm, t->offset, t->bytes);
+    } else if (t->direct == 0u) {
+        for (uint32_t k = 0; k < t->block_count; k++) {
+            uint32_t off = p->words[t->block_first + k];
+            if (off != Q16P_NONE && off < Q16P_COMPLETION_OFFSET)
+                rbm_set(bm, off / Q16_VTCM_GRANULE);
+        }
+    }
+}
+
+static void mark_staging_blocks(const Q16Program *p, uint32_t word_idx, uint32_t count, uint32_t *bm) {
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t off = p->words[word_idx + k];
+        if (off < Q16P_COMPLETION_OFFSET)
+            rbm_set(bm, off / Q16_VTCM_GRANULE);
+    }
+}
+
+/* Scans one validated program for all non-COPY VTCM writes and marks eligible Q16_COPY ops. */
+static void scan_program_writes(const Q16Program *p, uint32_t *noncopy_write, uint32_t *elig_bits,
+                                uint32_t op_base) {
+    const Q16Header *h = p->header;
+    uint32_t nc_tensor[Q16_VTCM_BITMAP_WORDS] = {0};
+    uint32_t has_copy[Q16_VTCM_BITMAP_WORDS] = {0};
+    uint32_t multi_copy[Q16_VTCM_BITMAP_WORDS] = {0};
+    memset(noncopy_write, 0, sizeof(uint32_t) * Q16_VTCM_BITMAP_WORDS);
+    for (uint32_t i = 0; i < h->ops; i++) {
+        const Q16Op *o = &p->ops[i];
+        switch (o->kind) {
+        case Q16_COPY:
+            if (o->out < h->tensors) {
+                if (rbm_get(has_copy, o->out))
+                    rbm_set(multi_copy, o->out);
+                rbm_set(has_copy, o->out);
+            }
+            break;
+        case Q16_OUTPUT:
+        case Q16_OUTPUT_U16:
+        case Q16_OUTPUT_U8:
+            break;
+        case Q16_FILL:
+        case Q16_ZAP:
+        case Q16_ZAP_U8:
+            mark_staging_blocks(p, o->p[0], o->p[1], noncopy_write);
+            break;
+        case Q16_SPILL_FILL:
+            for (uint32_t k = 0; k < o->p[1]; k++) {
+                const uint32_t *copy = p->words + o->p[0] + k * 3u;
+                mark_vtcm_span(noncopy_write, copy[0], copy[2]);
+            }
+            break;
+        case Q16_CONV1X1: {
+            uint32_t m = o->p[0], k = o->p[1], n = o->p[2], at = o->p[4];
+            mark_staging_blocks(p, at + m * k, m * n, noncopy_write);
+            if (o->out < h->tensors) {
+                rbm_set(nc_tensor, o->out);
+                mark_vtcm_tensor(p, o->out, noncopy_write);
+            }
+            break;
+        }
+        default:
+            if (o->out < h->tensors) {
+                rbm_set(nc_tensor, o->out);
+                mark_vtcm_tensor(p, o->out, noncopy_write);
+            }
+            if ((o->kind == Q16_CONV3X3 || o->kind == Q16_CONV3X3_S2 || o->kind == Q16_PW1X1) && o->p[4])
+                mark_staging_blocks(p, o->p[3], o->p[4], noncopy_write);
+            else if ((o->kind == Q16_CONV_U8 || o->kind == Q16_CONV_U16) && o->p[6])
+                mark_staging_blocks(p, o->p[5], o->p[6], noncopy_write);
+            else if ((o->kind == Q16_ADD_U8 || o->kind == Q16_MUL_U8) && o->p[7])
+                mark_staging_blocks(p, o->p[6], o->p[7], noncopy_write);
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < h->ops; i++) {
+        const Q16Op *o = &p->ops[i];
+        if (o->kind == Q16_COPY && o->out < h->tensors && p->tensors[o->out].direct == 1u &&
+            o->p[1] > 0u && !rbm_get(nc_tensor, o->out) && !rbm_get(multi_copy, o->out))
+            rbm_set(elig_bits, op_base + i);
+    }
+}
+
+static uint32_t find_best_fit_run(const uint32_t *avail, uint32_t nb) {
+    uint32_t best_b0 = Q16P_NONE, best_len = Q16_VTCM_GRANULES + 1u;
+    uint32_t run_b0 = 0, run_len = 0;
+    for (uint32_t b = 0; b <= Q16_VTCM_GRANULES; b++) {
+        int is_free = (b < Q16_VTCM_GRANULES) && rbm_get(avail, b);
+        /* Split contiguous runs at the 4 MiB HMX page boundary (block 2048) for multi-block weights. */
+        if (is_free && run_len > 0u && b == 2048u && nb > 1u) {
+            if (run_len >= nb && run_len < best_len) {
+                best_len = run_len;
+                best_b0 = run_b0;
+            }
+            run_b0 = b;
+            run_len = 1u;
+            continue;
+        }
+        if (is_free) {
+            if (!run_len)
+                run_b0 = b;
+            run_len++;
+        } else if (run_len) {
+            if (run_len >= nb && run_len < best_len) {
+                best_len = run_len;
+                best_b0 = run_b0;
+            }
+            run_len = 0;
+        }
+    }
+    return best_b0;
+}
+
+static int vtcm_blocks_overlap(const uint32_t *a, const uint32_t *b) {
+    for (uint32_t w = 0; w < Q16_VTCM_BITMAP_WORDS; w++)
+        if (a[w] & b[w])
+            return 1;
+    return 0;
+}
+
+typedef struct {
+    const Q16Program *const *programs;
+    uint32_t count;
+    uint32_t op_base[Q16_SHARE_MAX_GRAPHS];
+    uint32_t total_op_words;
+    const uint32_t *elig_bits;
+    const uint32_t *base_forbidden;
+    uint32_t budget_bytes;
+    int allow_reloc[Q16_SHARE_MAX_GRAPHS];
+    Q16Residency *out_res; /* NULL for dry-run */
+} PackCtx;
+
+static uint32_t find_largest_candidate(const PackCtx *ctx, const uint32_t *tried, const uint32_t *exclude,
+                                       int require_reloc, uint32_t *out_g, uint32_t *out_op) {
+    uint32_t best_sz = 0, best_g = 0, best_op = 0;
+    for (uint32_t g = 0; g < ctx->count; g++) {
+        if (require_reloc && !ctx->allow_reloc[g])
+            continue;
+        const Q16Program *p = ctx->programs[g];
+        const uint32_t base = ctx->op_base[g], nops = p->header->ops;
+        for (uint32_t local = 0; local < nops;) {
+            uint32_t idx = base + local;
+            if ((idx & 31u) == 0u && local + 32u <= nops) {
+                uint32_t w = idx >> 5;
+                uint32_t mask = ctx->elig_bits[w] & ~tried[w];
+                if (exclude)
+                    mask &= ~exclude[w];
+                if (!mask) {
+                    local += 32u;
+                    continue;
+                }
+            }
+            if (rbm_get(ctx->elig_bits, idx) && !rbm_get(tried, idx) &&
+                (!exclude || !rbm_get(exclude, idx))) {
+                uint32_t sz = p->ops[local].p[1];
+                if (sz > best_sz) {
+                    best_sz = sz;
+                    best_g = g;
+                    best_op = local;
+                }
+            }
+            local++;
+        }
+    }
+    *out_g = best_g;
+    *out_op = best_op;
+    return best_sz;
+}
+
+static uint32_t run_residency_pack(const PackCtx *ctx) {
+    uint32_t forbidden[Q16_VTCM_BITMAP_WORDS];
+    uint32_t avail[Q16_VTCM_BITMAP_WORDS];
+    uint32_t streamed[Q16_VTCM_BITMAP_WORDS];
+    uint32_t pinned_all[Q16_VTCM_BITMAP_WORDS];
+    uint32_t trial_pinned[Q16_SHARE_OP_WORDS];
+    uint32_t trial_tried[Q16_SHARE_OP_WORDS];
+    memcpy(forbidden, ctx->base_forbidden, sizeof forbidden);
+    uint32_t total_pinned_bytes = 0;
+    for (;;) {
+        memset(avail, 0, sizeof avail);
+        for (uint32_t b = 0; b < Q16_VTCM_GRANULES; b++)
+            if (!rbm_get(forbidden, b))
+                rbm_set(avail, b);
+        memset(trial_pinned, 0, ctx->total_op_words * sizeof(uint32_t));
+        memset(pinned_all, 0, sizeof pinned_all);
+        total_pinned_bytes = 0;
+        uint32_t used_vtcm = 0;
+        if (ctx->out_res) {
+            for (uint32_t g = 0; g < ctx->count; g++) {
+                Q16Residency *r = &ctx->out_res[g];
+                const Q16Header *h = ctx->programs[g]->header;
+                memset(r->op_pinned, 0, r->op_words * sizeof(uint32_t));
+                memset(r->pinned_blocks, 0, sizeof r->pinned_blocks);
+                r->pinned_ops = 0;
+                r->inplace_ops = 0;
+                r->relocated_ops = 0;
+                r->pinned_bytes = 0;
+                r->vtcm_bytes = 0;
+                r->staged = 0;
+                if (r->tensor_offset)
+                    for (uint32_t t = 0; t < h->tensors; t++)
+                        r->tensor_offset[t] = ctx->programs[g]->tensors[t].offset;
+            }
+        }
+        /* Pass 1: Keep largest-first Q16_COPY targets in-place when their original blocks are free. */
+        memset(trial_tried, 0, ctx->total_op_words * sizeof(uint32_t));
+        for (;;) {
+            uint32_t g = 0, op = 0;
+            uint32_t sz = find_largest_candidate(ctx, trial_tried, NULL, 0, &g, &op);
+            if (!sz)
+                break;
+            rbm_set(trial_tried, ctx->op_base[g] + op);
+            const Q16Program *p = ctx->programs[g];
+            const Q16Op *o = &p->ops[op];
+            uint32_t off = p->tensors[o->out].offset;
+            uint32_t b0 = off / Q16_VTCM_GRANULE;
+            uint32_t b1 = (uint32_t)(((uint64_t)off + sz + Q16_VTCM_GRANULE - 1u) / Q16_VTCM_GRANULE);
+            uint32_t nb = b1 - b0;
+            if (ctx->budget_bytes && (uint64_t)used_vtcm + (uint64_t)nb * Q16_VTCM_GRANULE > ctx->budget_bytes)
+                continue;
+            int fits = 1;
+            for (uint32_t b = b0; b < b1; b++)
+                if (!rbm_get(avail, b)) {
+                    fits = 0;
+                    break;
+                }
+            if (!fits)
+                continue;
+            for (uint32_t b = b0; b < b1; b++) {
+                rbm_clr(avail, b);
+                rbm_set(pinned_all, b);
+            }
+            rbm_set(trial_pinned, ctx->op_base[g] + op);
+            used_vtcm += nb * Q16_VTCM_GRANULE;
+            total_pinned_bytes += sz;
+            if (ctx->out_res) {
+                Q16Residency *r = &ctx->out_res[g];
+                for (uint32_t b = b0; b < b1; b++)
+                    rbm_set(r->pinned_blocks, b);
+                rbm_set(r->op_pinned, op);
+                r->pinned_ops++;
+                r->inplace_ops++;
+                r->pinned_bytes += sz;
+                r->vtcm_bytes += nb * Q16_VTCM_GRANULE;
+            }
+        }
+        /* Pass 2: Relocate remaining largest-first Q16_COPY targets into best-fit contiguous free blocks. */
+        memset(trial_tried, 0, ctx->total_op_words * sizeof(uint32_t));
+        for (;;) {
+            uint32_t g = 0, op = 0;
+            uint32_t sz = find_largest_candidate(ctx, trial_tried, trial_pinned, 1, &g, &op);
+            if (!sz)
+                break;
+            rbm_set(trial_tried, ctx->op_base[g] + op);
+            uint32_t nb = (sz + Q16_VTCM_GRANULE - 1u) / Q16_VTCM_GRANULE;
+            if (ctx->budget_bytes && (uint64_t)used_vtcm + (uint64_t)nb * Q16_VTCM_GRANULE > ctx->budget_bytes)
+                continue;
+            uint32_t b0 = find_best_fit_run(avail, nb);
+            if (b0 == Q16P_NONE)
+                continue;
+            for (uint32_t b = b0; b < b0 + nb; b++) {
+                rbm_clr(avail, b);
+                rbm_set(pinned_all, b);
+            }
+            rbm_set(trial_pinned, ctx->op_base[g] + op);
+            used_vtcm += nb * Q16_VTCM_GRANULE;
+            total_pinned_bytes += sz;
+            if (ctx->out_res) {
+                Q16Residency *r = &ctx->out_res[g];
+                for (uint32_t b = b0; b < b0 + nb; b++)
+                    rbm_set(r->pinned_blocks, b);
+                rbm_set(r->op_pinned, op);
+                r->tensor_offset[ctx->programs[g]->ops[op].out] = b0 * Q16_VTCM_GRANULE;
+                r->pinned_ops++;
+                r->relocated_ops++;
+                r->pinned_bytes += sz;
+                r->vtcm_bytes += nb * Q16_VTCM_GRANULE;
+            }
+        }
+        /* Check whether any unpinned (streamed) Q16_COPY overwrites a pinned block. */
+        memset(streamed, 0, sizeof streamed);
+        for (uint32_t g = 0; g < ctx->count; g++) {
+            const Q16Program *p = ctx->programs[g];
+            for (uint32_t op = 0; op < p->header->ops; op++) {
+                const Q16Op *o = &p->ops[op];
+                if (o->kind == Q16_COPY && p->tensors[o->out].direct == 1u &&
+                    !rbm_get(trial_pinned, ctx->op_base[g] + op))
+                    mark_vtcm_span(streamed, p->tensors[o->out].offset, o->p[1]);
+            }
+        }
+        if (!vtcm_blocks_overlap(pinned_all, streamed))
+            break;
+        for (uint32_t w = 0; w < Q16_VTCM_BITMAP_WORDS; w++)
+            forbidden[w] |= streamed[w];
+    }
+    return total_pinned_bytes;
+}
+
+static void populate_write_blocks(const Q16Program *p, const uint32_t *noncopy, Q16Residency *r) {
+    memcpy(r->write_blocks, noncopy, sizeof r->write_blocks);
+    for (uint32_t op = 0; op < p->header->ops; op++) {
+        const Q16Op *o = &p->ops[op];
+        if (o->kind == Q16_COPY && p->tensors[o->out].direct == 1u && !q16_residency_op_pinned(r, op))
+            mark_vtcm_span(r->write_blocks, p->tensors[o->out].offset, o->p[1]);
+    }
+    for (uint32_t w = 0; w < Q16_VTCM_BITMAP_WORDS; w++)
+        r->write_blocks[w] |= r->pinned_blocks[w];
+    r->valid = 1u;
+}
+
+void q16_residency_plan(const Q16Program *p, Q16Residency *r, uint32_t *tensor_offsets,
+                        uint32_t offset_cap, uint32_t *op_bits, uint32_t op_bit_cap,
+                        uint32_t budget_bytes) {
+    if (!r)
+        return;
+    memset(r, 0, sizeof *r);
+    if (!p || !p->header)
+        return;
+    const Q16Header *h = p->header;
+    uint32_t req_words = (h->ops + 31u) / 32u;
+    if (!op_bits || op_bit_cap < req_words)
+        return;
+    r->op_pinned = op_bits;
+    r->op_words = req_words;
+    r->budget_bytes = budget_bytes;
+    if (tensor_offsets && offset_cap >= h->tensors) {
+        r->tensor_offset = tensor_offsets;
+        r->tensor_count = h->tensors;
+    }
+    uint32_t noncopy[Q16_VTCM_BITMAP_WORDS];
+    uint32_t elig_bits[Q16_VTCM_BITMAP_WORDS] = {0};
+    scan_program_writes(p, noncopy, elig_bits, 0u);
+    PackCtx ctx = {0};
+    ctx.programs = &p;
+    ctx.count = 1u;
+    ctx.op_base[0] = 0u;
+    ctx.total_op_words = req_words;
+    ctx.elig_bits = elig_bits;
+    ctx.base_forbidden = noncopy;
+    ctx.budget_bytes = budget_bytes;
+    ctx.allow_reloc[0] = r->tensor_offset != NULL;
+    ctx.out_res = r;
+    run_residency_pack(&ctx);
+    populate_write_blocks(p, noncopy, r);
+}
+
+int q16_residency_share(const Q16Program *const *programs, Q16Residency *res, uint32_t count) {
+    if (!programs || !res || count < 2u || count > Q16_SHARE_MAX_GRAPHS)
+        return 0;
+    uint32_t total_ops = 0, standalone_sum = 0, standalone_max = 0;
+    PackCtx ctx = {0};
+    ctx.programs = programs;
+    ctx.count = count;
+    for (uint32_t g = 0; g < count; g++) {
+        if (!programs[g] || !programs[g]->header || !res[g].valid || !res[g].op_pinned)
+            return 0;
+        if (res[g].budget_bytes)
+            return 0;
+        ctx.op_base[g] = total_ops;
+        ctx.allow_reloc[g] = res[g].tensor_offset != NULL;
+        total_ops += programs[g]->header->ops;
+        standalone_sum += res[g].pinned_bytes;
+        if (res[g].pinned_bytes > standalone_max)
+            standalone_max = res[g].pinned_bytes;
+    }
+    if (!standalone_sum || total_ops > Q16_SHARE_OP_WORDS * 32u)
+        return 0;
+    ctx.total_op_words = (total_ops + 31u) / 32u;
+    uint32_t union_noncopy[Q16_VTCM_BITMAP_WORDS] = {0};
+    uint32_t elig_bits[Q16_SHARE_OP_WORDS] = {0};
+    for (uint32_t g = 0; g < count; g++) {
+        uint32_t nc[Q16_VTCM_BITMAP_WORDS];
+        scan_program_writes(programs[g], nc, elig_bits, ctx.op_base[g]);
+        for (uint32_t w = 0; w < Q16_VTCM_BITMAP_WORDS; w++)
+            union_noncopy[w] |= nc[w];
+    }
+    ctx.elig_bits = elig_bits;
+    ctx.base_forbidden = union_noncopy;
+    ctx.out_res = NULL;
+    uint32_t shared_bytes = run_residency_pack(&ctx);
+    if (!shared_bytes || shared_bytes < standalone_max ||
+        (uint64_t)shared_bytes * 4ull < (uint64_t)standalone_sum * 3ull)
+        return 0;
+    ctx.out_res = res;
+    run_residency_pack(&ctx);
+    for (uint32_t g = 0; g < count; g++) {
+        uint32_t nc[Q16_VTCM_BITMAP_WORDS];
+        uint32_t dummy[Q16_VTCM_BITMAP_WORDS] = {0};
+        scan_program_writes(programs[g], nc, dummy, 0u);
+        populate_write_blocks(programs[g], nc, &res[g]);
+    }
+    return 1;
+}
+
+void q16_residency_begin_run(Q16Residency *res, uint32_t count, uint32_t active) {
+    if (!res || active >= count)
+        return;
+    const Q16Residency *act = &res[active];
+    for (uint32_t i = 0; i < count; i++) {
+        if (i == active || !res[i].valid || !res[i].staged)
+            continue;
+        if (!act->valid || vtcm_blocks_overlap(res[i].pinned_blocks, act->write_blocks))
+            res[i].staged = 0u;
+    }
+}
+
+void q16_residency_end_run(Q16Residency *res, uint32_t active, uint32_t error) {
+    if (!res)
+        return;
+    if (res[active].valid && res[active].pinned_ops > 0u && !error)
+        res[active].staged = 1u;
+    else
+        res[active].staged = 0u;
+}
+
+void q16_residency_reset_wake(Q16Residency *res, uint32_t count) {
+    if (!res)
+        return;
+    for (uint32_t i = 0; i < count; i++)
+        res[i].staged = 0u;
 }

@@ -23,10 +23,10 @@
 
 typedef struct {
     uint8_t *const *a; /* K activation tiles */
-    uint8_t *const *w; /* NB*K weight tiles, [n][pair] */
+    const uint8_t *w; /* packed weight tiles */
     const uint8_t *fi; /* NB Fi tables, 256 bytes each */
     uint8_t *const *c; /* NB output tiles */
-    uint32_t k, nb;
+    uint32_t k, nb, w_pair_step, w_group_step;
 } A8ConvTile;
 void a8_conv_tile(const A8ConvTile *); /* a8_hmx.S */
 
@@ -103,13 +103,12 @@ static void stage_tile(const StageJob *j, uint32_t i) {
  * taps (ky, kx) for each kx, so each source row is loaded once per input group, its three column
  * shifts formed with valign and stored three times. Absent blocks and pixels outside the grid
  * read 0 (see window_row). */
-static void stage_tile_s1(const StageJob *j, uint32_t i) {
+static void stage_tile_s1(const StageJob *j, uint32_t i, uint32_t begin, uint32_t end) {
     const uint32_t t = j->first + i;
     const int32_t by = (int32_t)(t / j->tw), bx = (int32_t)(t % j->tw);
     const int32_t ix_base = 8 * bx - j->pw, fx_base = ix_base + j->xpw;
-    const uint32_t kg = j->K / 9u;
     uint8_t *const *slot = j->slots + i * j->per;
-    for (uint32_t kb = 0; kb < kg; kb++) {
+    for (uint32_t kb = begin; kb < end; kb++) {
         uint8_t *dst[9]; /* by tap t = ky * 3 + kx */
         for (uint32_t tp = 0; tp < 9u; tp++)
             dst[tp] = slot[kb * 9u + j->tile_of[tp]];
@@ -158,13 +157,23 @@ static void stage_task(void *ctx, uint32_t part, uint32_t parts) {
 #else
     const StageJob *j = (const StageJob *)ctx;
 #endif
-    const int s1 = j->kernel == 3u && j->group_step == 1u;
-    for (uint32_t i = part; i < j->count; i += parts) {
-        if (s1)
-            stage_tile_s1(j, i);
-        else
-            stage_tile(j, i);
+    if (j->kernel == 3u && j->group_step == 1u) {
+        /* A crop may have fewer spatial tiles than workers. The nine windows
+         * for one channel group share loads and have disjoint staging slots. */
+        const uint32_t groups = j->K / 9u, items = j->count * groups;
+        uint32_t start = items * part / parts;
+        const uint32_t stop = items * (part + 1u) / parts;
+        while (start < stop) {
+            const uint32_t tile = start / groups, group = start % groups;
+            const uint32_t avail = groups - group;
+            const uint32_t count = stop - start < avail ? stop - start : avail;
+            stage_tile_s1(j, tile, group, group + count);
+            start += count;
+        }
+        return;
     }
+    for (uint32_t i = part; i < j->count; i += parts)
+        stage_tile(j, i);
 }
 
 /* Output block (by, bx, group n) is wholly logical: written by the HMX directly. */
@@ -201,6 +210,262 @@ static void copy_logical(const uint8_t *src, uint8_t *dst, int32_t r0, int32_t c
             Q6_vmem_QRIV(q[v & 1u], dst + v * 128u, ((const HVX_Vector *)src)[v]);
 }
 
+/* Reuses the prepared engine's sliding HMX leaf. Each column and channel
+ * group needs only the last row of one block, all of the next block, and the
+ * first row of the third block. Keep each triple contiguous: arbitrary block
+ * deltas work in the simulator but can wedge silicon. */
+void qd_hmx_slide3_n(const uint32_t *, const void *, const void *, const uint32_t *, uint32_t, uint32_t);
+typedef struct {
+    const StageJob *job;
+    const uint32_t *rec;
+    uint32_t groups, count;
+    int32_t y, x;
+    const uint32_t *sources;
+} SlideStage;
+
+static void slide_stage(void *ctx, uint32_t part, uint32_t parts) {
+    const SlideStage *s = ctx;
+    const volatile HVX_Vector *last = 0;
+    for (uint32_t i = part; i < s->count; i += parts) {
+        const HVX_Vector *a, *b, *c;
+        if (s->sources) {
+            a = (const HVX_Vector *)(uintptr_t)s->sources[3u * i];
+            b = (const HVX_Vector *)(uintptr_t)s->sources[3u * i + 1u];
+            c = (const HVX_Vector *)(uintptr_t)s->sources[3u * i + 2u];
+        } else {
+            const int32_t x = s->x + 8 * (int32_t)(i / s->groups);
+            const uint32_t g = i % s->groups;
+            a = block_row(s->job, s->y + 7, x, g);
+            b = block_row(s->job, s->y + 8, x, g);
+            c = block_row(s->job, s->y + 16, x, g);
+        }
+        HVX_Vector *dst = (HVX_Vector *)(uintptr_t)(s->rec[4u * i] & ~2047u);
+        const HVX_Vector zero = Q6_V_vzero();
+        dst[14] = a ? a[0] : zero;
+        dst[15] = a ? a[1] : zero;
+        if (b) {
+            for (uint32_t v = 0; v < 16u; v++)
+                dst[16u + v] = b[v];
+        } else {
+            for (uint32_t v = 0; v < 16u; v++)
+                dst[16u + v] = zero;
+        }
+        dst[32] = c ? c[0] : zero;
+        dst[33] = c ? c[1] : zero;
+        last = dst + 33;
+    }
+    /* Complete this worker's VTCM writes before the HMX reads the strip. */
+    __asm__ volatile("barrier" ::: "memory");
+    if (last) {
+        const int value = Q6_R_vextract_VR(*last, 0);
+        __asm__ volatile("" :: "r"(value) : "memory");
+    }
+}
+
+static inline int slide_occupied(const uint32_t *bits, uint32_t offset) {
+    return (bits[offset >> 16] >> ((offset >> 11) & 31u)) & 1u;
+}
+
+static inline void slide_mark(uint32_t *bits, uint32_t offset) {
+    bits[offset >> 16] |= 1u << ((offset >> 11) & 31u);
+}
+
+static int slide_block_plan(uint8_t *base, uint32_t K, uint32_t nb, uint32_t tw, uint32_t th,
+                            const uint32_t *input, uint32_t input_blocks, const uint32_t *out,
+                            const uint8_t *w, const uint8_t *fi, const uint32_t *slots, uint32_t slot_count,
+                            uint32_t *rec, uint8_t **temp) {
+    const uint32_t count = (tw + 2u) * (K / 9u);
+    uint32_t taken[Q16P_VTCM_BYTES / (2048u * 32u)] = {0};
+    for (uint32_t i = 0; i < input_blocks; i++)
+        if (input[i] != Q16P_NONE)
+            slide_mark(taken, input[i]);
+    const uint32_t wa = (uint32_t)(w - base), fa = (uint32_t)(fi - base);
+    for (uint32_t a = wa & ~2047u; a < wa + K * nb * 1024u; a += 2048u)
+        slide_mark(taken, a);
+    for (uint32_t a = fa & ~2047u; a < fa + nb * 256u; a += 2048u)
+        slide_mark(taken, a);
+    /* A strip can write while later strips still need their input. Distinct
+     * output blocks also make the group-major HMX store order safe. */
+    for (uint32_t i = 0; i < th * tw * nb; i++) {
+        const uint32_t off = out[i];
+        if (off == Q16P_NONE)
+            continue;
+        if (slide_occupied(taken, off))
+            return 0;
+        slide_mark(taken, off);
+    }
+    uint32_t groups_bound = 0;
+    for (uint32_t i = 0; i + 2u < slot_count && groups_bound < count;) {
+        const uint32_t a = slots[i], b = slots[i + 1u], c = slots[i + 2u];
+        if (b == a + 2048u && c == b + 2048u && ((uintptr_t)(base + a) >> 22) == ((uintptr_t)(base + c) >> 22) &&
+            !slide_occupied(taken, a) && !slide_occupied(taken, b) && !slide_occupied(taken, c)) {
+            const uint32_t addr = (uint32_t)(uintptr_t)(base + a);
+            uint32_t *r = rec + 4 * groups_bound++;
+            r[0] = addr | 0x740u;
+            r[1] = 0x800u | 0x71fu;
+            r[2] = (addr + 2048u) | 0x140u;
+            r[3] = r[1];
+            for (uint32_t off = a; off <= c; off += 2048u)
+                slide_mark(taken, off);
+            i += 3;
+        } else {
+            i++;
+        }
+    }
+    if (groups_bound != count)
+        return 0;
+    uint32_t bound = 0;
+    for (uint32_t i = 0; i < slot_count && bound < tw * nb; i++) {
+        const uint32_t off = slots[i];
+        if (!slide_occupied(taken, off)) {
+            temp[bound++] = base + off;
+            slide_mark(taken, off);
+        }
+    }
+    if (bound != tw * nb)
+        return 0;
+    return 1;
+}
+
+int q16_a8_slide_plan_res(const Q16Program *p, const Q16Op *o, uint8_t *base, const Q16Residency *res,
+                          Q16A8SlidePlan *plan, uint32_t *records, uint32_t record_capacity, uint8_t **temp,
+                          uint32_t temp_capacity, uint32_t *record_words, uint32_t *temp_count) {
+    if (o->kind != Q16_CONV_U8 || o->p[0] != 3u || o->p[1] != 1u || !o->p[6])
+        return 0;
+    const Q16Tensor *X = &p->tensors[o->x], *Y = &p->tensors[o->out];
+    const Q16Tensor *W = &p->tensors[o->y], *F = &p->tensors[o->z];
+    if (X->direct || Y->direct || W->direct != 1u || F->direct != 1u ||
+        X->full.b != 1u || Y->full.b != 1u || X->padding.b || Y->padding.b ||
+        ((X->padding.w - Y->padding.w) & 7u) != 7u || ((X->padding.h - Y->padding.h) & 7u) != 7u)
+        return 0;
+    const uint32_t tw = (Y->full.w + 7u) / 8u, th = (Y->full.h + 7u) / 8u;
+    const uint32_t nb = o->p[3] / 32u, groups = o->p[2] / 32u, K = groups * 9u;
+    const uint64_t r = 4ull * (tw + 2u) * groups, t = (uint64_t)tw * nb;
+    if (!tw || !th || !nb || !groups || r > record_capacity || t > temp_capacity ||
+        (uint64_t)th * tw * nb != Y->block_count)
+        return 0;
+    const uint32_t w_off = (res && res->tensor_offset && o->y < res->tensor_count) ? res->tensor_offset[o->y] : W->offset;
+    const uint32_t f_off = (res && res->tensor_offset && o->z < res->tensor_count) ? res->tensor_offset[o->z] : F->offset;
+    const uint8_t *w = base + w_off, *fi = base + f_off;
+    const uintptr_t w_begin = (uintptr_t)w, w_last = w_begin + (uintptr_t)K * nb * 1024u - 1u;
+    if ((w_begin >> 22) != (w_last >> 22) ||
+        4u * (r + 2ull * (tw + 2u) + t) > q16_a8_scratch(p, o))
+        return 0;
+    if (!slide_block_plan(base, K, nb, tw, th, p->words + X->block_first, X->block_count,
+                          p->words + Y->block_first, w, fi, p->words + o->p[5], o->p[6], records, temp))
+        return 0;
+    const uint32_t ncol = tw + 2u;
+    const uint64_t source_words = 3ull * th * ncol * groups;
+    uint32_t *sources = NULL;
+    if (r + source_words <= record_capacity && !(X->padding.c & 31u) &&
+        (uint64_t)groups + X->padding.c / 32u <= (X->full.c + 31u) / 32u) {
+        sources = records + (uint32_t)r;
+        uint32_t *dst = sources;
+        Q16Exec e = {.vtcm = base};
+        const StageJob geometry = {.e = &e, .xblocks = p->words + X->block_first,
+                                   .xfh = (int32_t)X->full.h, .xfw = (int32_t)X->full.w,
+                                   .xnw = (X->full.w + 7u) / 8u, .xnc = (X->full.c + 31u) / 32u,
+                                   .xpc = X->padding.c / 32u};
+        const int32_t y0 = ((int32_t)X->padding.h - (int32_t)Y->padding.h) & ~7;
+        const int32_t x0 = ((int32_t)X->padding.w - (int32_t)Y->padding.w) & ~7;
+        for (uint32_t row = 0; row < th; row++)
+            for (uint32_t col = 0; col < ncol; col++)
+                for (uint32_t g = 0; g < groups; g++) {
+                    const int32_t y = y0 + 8 * (int32_t)row, x = x0 + 8 * (int32_t)col;
+                    *dst++ = (uint32_t)(uintptr_t)block_row(&geometry, y + 7, x, g);
+                    *dst++ = (uint32_t)(uintptr_t)block_row(&geometry, y + 8, x, g);
+                    *dst++ = (uint32_t)(uintptr_t)block_row(&geometry, y + 16, x, g);
+                }
+    }
+    *plan = (Q16A8SlidePlan){records, temp, sources};
+    *record_words = (uint32_t)(r + (sources ? source_words : 0));
+    *temp_count = (uint32_t)t;
+    return 1;
+}
+
+int q16_a8_slide_plan(const Q16Program *p, const Q16Op *o, uint8_t *base, Q16A8SlidePlan *plan,
+                      uint32_t *records, uint32_t record_capacity, uint8_t **temp, uint32_t temp_capacity,
+                      uint32_t *record_words, uint32_t *temp_count) {
+    return q16_a8_slide_plan_res(p, o, base, NULL, plan, records, record_capacity, temp, temp_capacity,
+                                 record_words, temp_count);
+}
+
+static int conv_slide(const StageJob *j, const uint32_t *slots, uint32_t slot_count, uint8_t *cursor,
+                      uint32_t cursor_bytes, const uint8_t *w, const uint8_t *fi, uint32_t nb, uint32_t th,
+                      Qnn16Shape y, Qnn16Shape yp, const uint32_t *out, uint32_t input_blocks, const Q16A8SlidePlan *plan) {
+    const int32_t x0 = j->xpw - j->pw, y0 = j->xph - j->ph;
+    if ((x0 & 7) != 7 || (y0 & 7) != 7)
+        return 0;
+    const uint32_t tw = j->tw, ncol = tw + 2u, groups = j->K / 9u, count = ncol * groups;
+    const uintptr_t w_begin = (uintptr_t)w, w_last = w_begin + (uintptr_t)j->K * nb * 1024u - 1u;
+    if ((w_begin >> 22) != (w_last >> 22) ||
+        4u * (4ull * count + 2ull * ncol + (uint64_t)tw * nb) > cursor_bytes)
+        return 0;
+    uint32_t *rec = (uint32_t *)cursor, *stores = rec + count * 4u;
+    uint8_t **temp = (uint8_t **)(stores + ncol * 2u);
+    uint8_t *base = j->e->vtcm;
+    if (!plan && !slide_block_plan(base, j->K, nb, tw, th, j->xblocks, input_blocks, out,
+                                   w, fi, slots, slot_count, rec, temp))
+        return 0;
+    const uint32_t *records = plan ? plan->records : rec;
+    uint8_t *const *temps = plan ? plan->temp : temp;
+    SlideStage task = {j, records, groups, count, y0 & ~7, x0 & ~7, NULL};
+    const uint32_t *sources = plan ? plan->stage_sources : NULL;
+    /* The first two conversions seed the horizontal accumulator. Skip
+     * their stores. The next conversion writes the first output block. */
+    stores[0] = stores[1] = stores[2] = stores[3] = 0;
+    for (uint32_t row = 0; row < th; row++, task.y += 8) {
+        task.sources = sources ? sources + 3u * row * count : NULL;
+        if (j->e->parallel)
+            j->e->parallel(slide_stage, &task);
+        else
+            slide_stage(&task, 0, 1);
+        for (uint32_t n = 0; n < nb; n++) {
+            for (uint32_t col = 0; col < tw; col++) {
+                uint32_t off = out[(row * tw + col) * nb + n];
+                uint8_t *dst = temps[col * nb + n];
+                if (off != Q16P_NONE && whole_block(y, yp, row, col, n))
+                    dst = base + off;
+                stores[2u * (col + 2u)] = (uint32_t)(uintptr_t)dst | 0xe0u;
+                stores[2u * (col + 2u) + 1u] = 0x700u;
+            }
+            qd_hmx_slide3_n(records, w + (size_t)n * j->K * 1024u, fi + n * 256u, stores, groups, ncol);
+        }
+        j->e->finish(base + Q16P_COMPLETION_OFFSET);
+        for (uint32_t col = 0; col < tw; col++)
+            for (uint32_t n = 0; n < nb; n++) {
+                const uint32_t off = out[(row * tw + col) * nb + n];
+                if (off == Q16P_NONE || whole_block(y, yp, row, col, n) || y.c <= 32u * n)
+                    continue;
+                const uint32_t channels = y.c - 32u * n;
+                copy_logical(temps[col * nb + n], base + off, (int32_t)yp.h - 8 * (int32_t)row,
+                             (int32_t)yp.w - 8 * (int32_t)col, y.h, y.w, channels < 32u ? channels : 32u);
+            }
+    }
+    j->e->matrix_ops++;
+    return 1;
+}
+
+static void copy_planned_output(Q16Exec *e, const Q16Tensor *out, const Q16ConvTilePlan *plan,
+                                uint8_t *const *C, uint32_t tw, uint32_t nb) {
+    const uint32_t *offsets = e->program->words + out->block_first;
+    for (uint32_t j = 0; j < plan->partial_count; j++) {
+        const uint32_t at = plan->partial[j], t = at / nb, n = at % nb;
+        const uint32_t channels = out->dims.c - 32u * n;
+        copy_logical(C[at], e->vtcm + offsets[at], (int32_t)out->padding.h - 8 * (int32_t)(t / tw),
+                     (int32_t)out->padding.w - 8 * (int32_t)(t % tw), out->dims.h, out->dims.w,
+                     channels < 32u ? channels : 32u);
+    }
+}
+
+static void issue_planned_pointwise(const Q16ConvTilePlan *plan, const uint8_t *weights, const uint8_t *fi,
+                                    uint32_t tiles, uint32_t K, uint32_t NB) {
+    const uint32_t per = K + NB;
+    A8ConvTile tile = {plan->slots, weights, fi, plan->slots + tiles * per, K, NB, NB * 1024u, 1024u};
+    for (uint32_t i = 0; i < tiles; i++, tile.a += per, tile.c += NB)
+        a8_conv_tile(&tile);
+}
+
 static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     PROF_T(t_entry);
     const Q16Program *p = e->program;
@@ -211,7 +476,7 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     if (!count || !e->finish || (k != 1u && k != 3u) || (s != 1u && s != 2u) || (k == 1u && s != 1u))
         return 0;
     if (T[o->x].direct || T[o->out].direct || T[o->y].direct != 1u || T[o->z].direct != 1u ||
-        (T[o->y].offset & 1023u) || (T[o->z].offset & 255u))
+        (q16_tensor_vtcm_offset(e, o->y) & 1023u) || (q16_tensor_vtcm_offset(e, o->z) & 255u))
         return 0;
     const Qnn16Shape X = T[o->x].dims, Xf = T[o->x].full, Xp = T[o->x].padding;
     const Qnn16Shape Y = T[o->out].dims, Yf = T[o->out].full, Yp = T[o->out].padding;
@@ -228,21 +493,28 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         return 0;
     if (chunk > tiles)
         chunk = tiles;
-    /* Pointer arrays live in the cursor: staging slots, output pointers, weight pointers. */
-    const uint64_t bytes = 4u * ((uint64_t)chunk * per + (uint64_t)chunk * NB + (uint64_t)NB * K);
+    /* Pointer arrays live in the cursor: staging slots and output pointers. */
+    const uint64_t bytes = 4u * ((uint64_t)chunk * per + (uint64_t)chunk * NB);
     if (bytes > q16_a8_scratch(p, o))
         return 0;
 
+    const Q16ConvTilePlan *plan = k == 1u && e->conv_placement ? e->conv_placement[o - p->ops] : NULL;
+    if (k == 1u && plan) {
+        issue_planned_pointwise(plan, (const uint8_t *)q16x_at(e, o->y), (const uint8_t *)q16x_at(e, o->z),
+                                tiles, K, NB);
+        e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
+        copy_planned_output(e, &T[o->out], plan, plan->slots + tiles * per, tw, NB);
+        e->matrix_ops++;
+        return 1;
+    }
+
     uint8_t **S = (uint8_t **)cursor;
     uint8_t **C = S + chunk * per;
-    uint8_t **W = C + chunk * NB;
-    for (uint32_t j = 0; j < chunk * per; j++)
-        S[j] = e->vtcm + p->words[o->p[5] + j];
-    uint8_t *const y = (uint8_t *)q16x_at(e, o->y);
+    const uint8_t *w = (const uint8_t *)q16x_at(e, o->y);
     const uint8_t *fi = (const uint8_t *)q16x_at(e, o->z);
-    for (uint32_t n = 0; n < NB; n++)
-        for (uint32_t pr = 0; pr < K; pr++)
-            W[n * K + pr] = y + (size_t)(k == 1u ? pr * NB + n : n * K + pr) * 1024u;
+    /* 1x1 packs [pair][group]; 3x3 packs [group][pair]. */
+    const uint32_t w_pair_step = (k == 1u ? NB : 1u) * 1024u;
+    const uint32_t w_group_step = (k == 1u ? 1u : K) * 1024u;
 
     /* Tap t reads window (dy, dx) of channel group kb * group_step + cgo and uses weight tile T = tile_of[t]. */
     static const uint32_t s2_tile[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
@@ -269,6 +541,13 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     job.xnw = (Xf.w + 7u) / 8u;
     job.xnc = (Xf.c + 31u) / 32u;
     job.xpc = Xp.c / 32u;
+    const Q16A8SlidePlan *slide_plan = k == 3u && e->conv_placement ? e->conv_placement[o - p->ops] : NULL;
+    if (k == 3u && s == 1u && conv_slide(&job, p->words + o->p[5], count, cursor,
+                                        q16_a8_scratch(p, o), w, fi, NB, th, Y, Yp,
+                                        p->words + T[o->out].block_first, T[o->x].block_count, slide_plan))
+        return 1;
+    for (uint32_t j = 0; j < chunk * per; j++)
+        S[j] = e->vtcm + p->words[o->p[5] + j];
     uint32_t tile_of[9] = {0};
     for (uint32_t t = 0; t < taps; t++) {
         const uint32_t ky = t / 3u, kx = t % 3u;
@@ -334,7 +613,7 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         }
         PROF_T(t1);
         for (uint32_t i = 0; i < m; i++) {
-            A8ConvTile L = {S + i * per, W, fi, C + i * NB, K, NB};
+            A8ConvTile L = {S + i * per, w, fi, C + i * NB, K, NB, w_pair_step, w_group_step};
 #ifndef A8_SKIP_LEAF /* timing experiments only */
             a8_conv_tile(&L);
 #else

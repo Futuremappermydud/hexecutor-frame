@@ -11,6 +11,7 @@
  * weights. External I/O is compact float32 NHWC in a host exchange area. */
 #ifndef HEXECUTOR_QNN16_PROGRAM_H
 #define HEXECUTOR_QNN16_PROGRAM_H
+#include <stddef.h>
 #include <stdint.h>
 #include "qnn16.h"
 #include "qnn16_hvx.h"
@@ -29,6 +30,9 @@ extern "C" {
 #define Q16P_VTCM_BYTES 0x800000u
 /* The last VTCM tile is never placed by QNN; it holds the HMX completion store. */
 #define Q16P_COMPLETION_OFFSET (Q16P_VTCM_BYTES - 2048u)
+#define Q16_VTCM_GRANULE 2048u
+#define Q16_VTCM_GRANULES (Q16P_COMPLETION_OFFSET / Q16_VTCM_GRANULE)
+#define Q16_VTCM_BITMAP_WORDS ((Q16P_VTCM_BYTES / Q16_VTCM_GRANULE + 31u) / 32u)
 #define Q16P_MAX_TENSORS 4096u
 #define Q16P_MAX_OPS 4096u
 #define Q16P_MAX_WORDS (1u << 20)
@@ -48,8 +52,9 @@ enum {
     Q16_CONV3X3,   /* x, y, z, out; p0 tables, p1 packed input channels, p2 output channels; p3/p4 word
                     * index and count of dead VTCM blocks for HMX tile staging (0: none) */
     Q16_S2D,       /* x, out */
-    Q16_DW3X3_S2,  /* x (space-to-depth), y, z, out; p0 tables; p1 1: y holds only the diagonal,
-                    * one 128-byte vector per (group, tap ky*3+kx); 0: QNN's Xwe tiles */
+    Q16_DW3X3_S2,  /* x (space-to-depth, or pre-S2D when p2=1), y, z, out; p0 tables;
+                    * p1 1: y holds only the diagonal, one 128-byte vector per (group, tap ky*3+kx); 0: QNN's Xwe tiles;
+                    * p2 1: x is pre-S2D crouton input */
     Q16_IM2COL,    /* x float32 direct, out */
     Q16_INPUT,     /* out float32 direct; p0 slot, p1 y0, p2 x0 (int32) */
     Q16_OUTPUT,    /* x float32 direct or FP16; p0 slot, p1 y0, p2 x0 */
@@ -100,7 +105,8 @@ enum {
     Q16_NORMVALS_U16, /* SHARP four moments tables: x/y/z/p0, p1 epsilon, p2..p4 scales (f32 bits) */
     Q16_NORMALIZE_U16, /* SHARP Crouton x/out, y normvals, z interleaved int16 gamma, p0 int32 beta */
     Q16_PW_XSB_U16, /* x/out Crouton, y packed int8 weights, z Fi, p0 scale, p1 zero, p2 Fi lane scales */
-    Q16_LINCLIP_U16, /* x/out, p0 multiplier, p1 shift, p2/p3 input/output offsets, p4 fixed-point bias */
+    Q16_LINCLIP_U16, /* x/out, p0 multiplier, p1 shift, p2/p3 input/output offsets, p4 fixed-point bias,
+                      * p5 second rounding shift (0: none), applied before p3 */
     Q16_PACK_XPB_U16, /* compact U16 x -> Xpb 4K x 16N groups of signed low/high bytes */
     Q16_XPB_BIAS, /* x packed Xpb weights -> dense int32 biases correcting for p0 activation zero */
     Q16_XPB_FI, /* x dense int32 biases -> Fi; p0 first word of captured scale words */
@@ -196,11 +202,51 @@ uint32_t q16_op_scratch(const Q16Program *, const Q16Op *);
 
 /* Execution context. vtcm/exchange/scratch/constants are mapped addresses. */
 typedef struct Q16Exec Q16Exec;
+typedef struct Q16A8LutCache Q16A8LutCache;
 typedef void (*Q16Conv1x1Fn)(const Qnn16Conv1x1 *);
 typedef void (*Q16FinishFn)(void *completion_tile);
 /* Runs task(ctx, part, parts) for every part and joins; NULL runs one part. */
 typedef void (*Q16Task)(void *ctx, uint32_t part, uint32_t parts);
 typedef void (*Q16ParallelFn)(Q16Task task, void *ctx);
+typedef struct Q16InputCache {
+    const Q16Op *source;
+    uint8_t *data;
+    uint32_t ready;
+    struct Q16InputCache *next;
+} Q16InputCache;
+typedef struct {
+    uint8_t **slots; /* staging slots, followed by HMX output pointers */
+    const uint16_t *partial; /* flattened output block indices that need a copy */
+    uint32_t partial_count;
+} Q16ConvTilePlan;
+int q16_conv_tile_plan(const Q16Program *, const Q16Op *, uint32_t block_width, uint8_t *vtcm, Q16ConvTilePlan *,
+                      uint8_t **slots, uint32_t capacity, uint16_t *partial, uint32_t partial_capacity,
+                      uint32_t *used_slots);
+#ifdef __hexagon__
+#define Q16_PW_SECTION __attribute__((section(".q16_pointwise")))
+#define Q16_PW_SECTION_NOINLINE __attribute__((section(".q16_pointwise"), noinline))
+#else
+#define Q16_PW_SECTION
+#define Q16_PW_SECTION_NOINLINE
+#endif
+
+typedef struct Q16Residency {
+    uint32_t *tensor_offset; /* [tensor_count]: VTCM offset per tensor (NULL: original offset) */
+    uint32_t *op_pinned;     /* [op_words]: 1 bit per pinned Q16_COPY op */
+    uint32_t tensor_count;
+    uint32_t op_words;
+    uint32_t pinned_blocks[Q16_VTCM_BITMAP_WORDS]; /* 2 KiB VTCM blocks holding pinned weights */
+    uint32_t write_blocks[Q16_VTCM_BITMAP_WORDS];  /* 2 KiB VTCM blocks written by a run */
+    uint32_t pinned_ops;     /* count of pinned Q16_COPY ops */
+    uint32_t inplace_ops;    /* pinned Q16_COPY ops kept at original VTCM offset */
+    uint32_t relocated_ops;  /* pinned Q16_COPY ops relocated into free VTCM blocks */
+    uint32_t pinned_bytes;   /* sum of p[1] bytes across pinned Q16_COPY ops */
+    uint32_t vtcm_bytes;     /* VTCM block bytes occupied by pinned weights */
+    uint32_t staged;         /* 1 once staged in current wake; 0 after wake/clobber */
+    uint32_t budget_bytes;   /* max VTCM bytes allowed for pinning (0: all free VTCM) */
+    uint32_t valid;          /* 1 once write_blocks/plan is initialized */
+} Q16Residency;
+
 struct Q16Exec {
     const Q16Program *program;
     uint8_t *vtcm;
@@ -213,18 +259,56 @@ struct Q16Exec {
     uint32_t matrix_ops;
     uint32_t flags; /* Q16_EXEC_* */
     uint8_t *spill; /* v3 scratch backing, disjoint from VTCM and constants */
+    Q16InputCache *input_cache; /* optional, reset for each inference */
+    Q16A8LutCache *a8_luts; /* optional, one resident command thread owns it */
+    const void *const *conv_placement; /* optional, indexed by op, type follows its kind */
+    Q16Residency *residency; /* optional, dynamic VTCM weight residency & per-wake staged state */
 };
 /* Use the float32 gather/compute/scatter path even where an HVX tile form exists. */
 #define Q16_EXEC_NO_TILE 1u
+/* Bypass dynamic VTCM weight residency and run all Q16_COPY ops normally. */
+#define Q16_EXEC_NO_RESIDENCY 2u
+
+static inline int q16_residency_op_pinned(const Q16Residency *r, uint32_t op) {
+    return r && r->op_pinned && (op >> 5) < r->op_words &&
+           ((r->op_pinned[op >> 5] >> (op & 31u)) & 1u) != 0;
+}
+static inline uint32_t q16_tensor_vtcm_offset(const Q16Exec *e, uint32_t id) {
+    const Q16Residency *r = (e->flags & Q16_EXEC_NO_RESIDENCY) ? NULL : e->residency;
+    return (r && r->tensor_offset && id < r->tensor_count) ? r->tensor_offset[id]
+                                                           : e->program->tensors[id].offset;
+}
+/* Plans dynamic VTCM weight residency for one opened program. */
+void q16_residency_plan(const Q16Program *p, Q16Residency *r, uint32_t *tensor_offsets,
+                        uint32_t offset_cap, uint32_t *op_bits, uint32_t op_bit_cap,
+                        uint32_t budget_bytes);
+/* Attempts joint disjoint residency across multiple programs in a session; returns 1 if adopted. */
+int q16_residency_share(const Q16Program *const *programs, Q16Residency *res, uint32_t count);
+/* Invalidates any other program whose pinned weights are overwritten by `active`. */
+void q16_residency_begin_run(Q16Residency *res, uint32_t count, uint32_t active);
+/* Marks `active` staged on clean completion, or unstaged on error. */
+void q16_residency_end_run(Q16Residency *res, uint32_t active, uint32_t error);
+/* Clears staged flags across all programs at the start of a new DSP wake. */
+void q16_residency_reset_wake(Q16Residency *res, uint32_t count);
 /* Run one operation. Returns Q16_OK or an error code. */
 uint32_t q16_exec_op(Q16Exec *, uint32_t op);
 /* Run the consecutive Q16_COPY operations starting at `op` (at most 64) as one
  * job split over the workers, or serially if destinations overlap; *ran
  * receives how many ran. Equivalent to q16_exec_op on each in order. */
 uint32_t q16_exec_copies(Q16Exec *, uint32_t op, uint32_t *ran);
+/* Checks whether a validated fill is large and covers consecutive VTCM blocks. */
+int q16_dense_fill_ok(const Q16Program *, const Q16Op *);
 /* Runs the operation at `op`, or the run of consecutive operations from it that
  * q16_exec_copies or the batched tile forms take as one job (see exec.c).
  * *ran receives how many operations ran; the result equals q16_exec_op on each in order. */
+uint32_t q16_pointwise_plan(const Q16Program *, uint8_t *);
+#define Q16_S2D_RUN 64u
+#define Q16_S2D_RUN_MAX 16u
+#define Q16_CONV_GROUP_RUN 128u
+#define Q16_CONV_GROUP_MAX 4u
+uint32_t q16_s2d_plan(const Q16Program *, uint8_t *);
+uint32_t q16_conv_group_plan(const Q16Program *, const void *const *, uint8_t *);
+
 uint32_t q16_exec_run(Q16Exec *, uint32_t op, uint32_t *ran);
 /* Portable reference for Q16_CONV1X1 (float accumulation; reference.c, hosts only). */
 void q16_conv1x1_reference(const Qnn16Conv1x1 *);
