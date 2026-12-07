@@ -1,9 +1,14 @@
 #undef NDEBUG
 #include "nirhands/pipeline.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,15 +184,209 @@ void test_split(const std::string& dir) {
     }
 }
 
+void test_repdet_layout() {
+    constexpr int size = 256, grid = size / 4, width = 1056, height = 1024;
+    constexpr size_t plane = grid * grid;
+    constexpr int channels = nirhands::kRepDetInChannels;
+    std::vector<uint8_t> pixels(width * height);
+    uint32_t state = 7;
+    for (auto& pixel : pixels) {
+        state = state * 1664525u + 1013904223u;
+        pixel = uint8_t(state >> 24);
+    }
+    const nirhands::Image image{pixels.data(), width, height};
+    nirhands::KbCamera camera;
+    camera.fx = camera.fy = 410.0;
+    camera.cx = width / 2.0;
+    camera.cy = height / 2.0;
+    const auto planar_geo = nirhands::detector_geometry(camera, width, height, grid);
+    const auto interleaved_geo = nirhands::detector_geometry(camera, width, height, grid, true);
+    std::vector<float> planar(channels * plane), interleaved(channels * plane, 99.0f);
+    for (const bool geometry : {false, true}) {
+        nirhands::detector_input_repdet(image, size, geometry ? planar_geo.data() : nullptr, planar.data());
+        nirhands::detector_input_repdet(image, size, geometry ? interleaved_geo.data() : nullptr, interleaved.data(), true);
+        for (size_t i = 0; i < plane; ++i)
+            for (int c = 0; c < channels; ++c)
+                assert(interleaved[i * channels + c] == planar[c * plane + i]);
+    }
+}
+
+void test_deferred_detector(const std::string& dir) {
+    std::atomic<int> calls{0};
+    const std::vector<float> maps(2u * 56 * 56 * 10, -100.0f);
+    auto models = std::make_shared<nirhands::Models>(dir, [&](size_t program, const std::vector<Buffer>&, const nirhands::Geometry*) {
+        assert(program == 0);
+        ++calls;
+        return std::vector<Bytes>{to_bytes(maps)};
+    });
+    nirhands::TrackerConfig config;
+    config.async_detect = true;
+    nirhands::Pipeline pipeline(nirhands::Rig{}, models, config);
+    const std::vector<uint8_t> pixels(224u * 224, 0);
+    const nirhands::Image image{pixels.data(), 224, 224};
+    {
+        std::promise<void> first;
+        assert(!pipeline.step({image, image}, 1.0, nullptr, first.get_future().share()).detected);
+        assert(calls == 0);
+        first.set_value();
+
+        std::promise<void> second;
+        assert(pipeline.step({image, image}, 1.01, nullptr, second.get_future().share()).detected);
+        assert(calls == 1);
+    }
+    // An abandoned frame releases the waiting worker without launching another DSP command.
+    pipeline.reset();
+    assert(calls == 1);
+}
+
+// split_v9_opt_v2 with a 2-hand package (manifest npu_hands 2, npu_out_hm/s/f16 0/1/2) plus mixed programs
+// (stereo pairs S, mono slots M). The fake trunk gives each slot outputs that depend only on that slot's own crop
+// and mask row, as the real trunk does once a mono hand's mask is 0, so every mono/stereo combination must decode
+// exactly as through the padded 2-hand program, whichever program and slot it lands in.
+void test_v9_mixed(const std::string& dir) {
+    constexpr int K = 160, R4 = 32, W4 = 40, IC = 32, HH = 16, HW = 20, HC = 74, SH = 32, SW = 40, SC = 16, FH = 8,
+                  FW = 10, FC = 256, MC = 32;
+    std::map<size_t, std::pair<int, int>> layout{{1, {2, 0}}};  // Run index -> (S, M)
+    std::vector<size_t> calls;
+    int mask_rows_used = 0;  // stereo pairs with non-zero masks, over all calls
+    auto runner = [&](size_t program, const std::vector<Buffer>& inputs, const nirhands::Geometry* geo) {
+        assert(geo != nullptr && layout.count(program));
+        calls.push_back(program);
+        const auto [S, M] = layout[program];
+        const int SL = 2 * S + M;
+        assert(inputs.size() == (S ? 2u : 1u));
+        assert(inputs[0].bytes == size_t(SL) * R4 * W4 * IC * sizeof(float));
+        if (S) assert(inputs[1].bytes == size_t(2 * S) * HH * HW * MC * sizeof(float));
+        const auto* crop = static_cast<const float*>(inputs[0].data);
+        const auto* mask = S ? static_cast<const float*>(inputs[1].data) : nullptr;
+        // Independent mask check: pair p's rows are all 0 (no stereo hand) or 1 - (pixels > 0.92) / 64 per 8x8 block of
+        // the partner slot's crop, read back from its 4x4 pixel-unshuffled channels; channels 16..31 stay zero.
+        for (int slot = 0; slot < SL; ++slot)
+            for (size_t i = 0; i < size_t(R4) * W4; ++i)
+                for (int ch = 16; ch < IC; ++ch) assert(crop[(size_t(slot) * R4 * W4 + i) * IC + ch] == 0.0f);
+        for (int row = 0; row < 2 * S; ++row) {
+            const int partner = row < S ? row + S : row - S;
+            const float* m = mask + size_t(row) * HH * HW * MC;
+            const bool used = std::any_of(m, m + size_t(HH) * HW * MC, [](float v) { return v != 0.0f; });
+            for (int y = 0; y < HH && used; ++y)
+                for (int x = 0; x < HW; ++x) {
+                    int sat = 0;
+                    for (int yy = 2 * y; yy < 2 * y + 2; ++yy)
+                        for (int xx = 2 * x; xx < 2 * x + 2; ++xx)
+                            for (int ch = 0; ch < 16; ++ch)
+                                sat += crop[((size_t(partner) * R4 + yy) * W4 + xx) * IC + ch] > 0.92f ? 1 : 0;
+                    for (int ch = 0; ch < MC; ++ch)
+                        assert(m[(size_t(y) * HW + x) * MC + ch] == 1.0f - float(sat) * (1.0f / 64.0f));
+                }
+            if (row < S) mask_rows_used += used ? 1 : 0;
+        }
+        std::vector<float> hm(size_t(HH) * SL * HW * HC), sf(size_t(SH) * SL * SW * SC), f(size_t(SL) * FH * FW * FC);
+        for (int slot = 0; slot < SL; ++slot) {
+            double seed = 0;
+            const float* c = crop + size_t(slot) * R4 * W4 * IC;
+            for (size_t i = 0; i < size_t(R4) * W4 * IC; ++i) seed += c[i] * double(1 + i % 7);
+            if (slot < 2 * S) {
+                const float* m = mask + size_t(slot) * HH * HW * MC;
+                for (size_t i = 0; i < size_t(HH) * HW * MC; ++i) seed += 0.5 * m[i];
+            }
+            const float sd = float(std::fmod(seed, 97.0));
+            auto value = [&](int y, int x, int ch, int kind) {
+                return 0.25f * std::sin(0.37f * sd + 0.11f * y + 0.07f * x + 0.013f * ch + 1.7f * kind);
+            };
+            for (int y = 0; y < HH; ++y) for (int x = 0; x < HW; ++x) for (int ch = 0; ch < HC; ++ch)
+                hm[((size_t(y) * SL + slot) * HW + x) * HC + ch] = value(y, x, ch, 0);
+            for (int y = 0; y < SH; ++y) for (int x = 0; x < SW; ++x) for (int ch = 0; ch < SC; ++ch)
+                sf[((size_t(y) * SL + slot) * SW + x) * SC + ch] = value(y, x, ch, 1);
+            for (int y = 0; y < FH; ++y) for (int x = 0; x < FW; ++x) for (int ch = 0; ch < FC; ++ch)
+                f[((size_t(slot) * FH + y) * FW + x) * FC + ch] = value(y, x, ch, 2);
+        }
+        // Mixed programs return QNN's (f16, hm, s) order; the manifest program the manifest's (hm, s, f16).
+        if (program != 1) return std::vector<Bytes>{to_bytes(f), to_bytes(hm), to_bytes(sf)};
+        return std::vector<Bytes>{to_bytes(hm), to_bytes(sf), to_bytes(f)};
+    };
+    auto shapes = [&](int S, int M) {
+        const size_t SL = size_t(2 * S + M);
+        std::vector<std::vector<size_t>> in{{SL, R4, W4, IC}};
+        if (S) in.push_back({size_t(2 * S), HH, HW, MC});
+        std::vector<std::vector<size_t>> out{{1, SL * FH, FW, FC}, {1, HH, SL * HW, HC}, {1, SH, SL * SW, SC}};
+        return std::make_pair(in, out);
+    };
+    nirhands::Models padded(dir, runner), mixed(dir, runner), pairs(dir, runner);
+    for (auto* m : {&padded, &mixed, &pairs}) m->set_npu_batch(4);
+    // mixed: s0m1 (Run 2), s1m0 (3), s1m1 (4), s0m2 (5); pairs: s1m0 only (Run 3), so mono hands use pair sides.
+    for (const auto& [run, sm] : std::map<size_t, std::pair<int, int>>{{2, {0, 1}}, {3, {1, 0}}, {4, {1, 1}}, {5, {0, 2}}}) {
+        layout[run] = sm;
+        const auto [in, out] = shapes(sm.first, sm.second);
+        mixed.add_npu_keypoint_program(run, sm.first, sm.second, in, out);
+        if (run == 3) pairs.add_npu_keypoint_program(run, sm.first, sm.second, in, out);
+    }
+    bool rejected = false;
+    try {
+        auto [in, out] = shapes(1, 1);
+        out[2][2] += 1;  // wrong s_feat width
+        padded.add_npu_keypoint_program(6, 1, 1, in, out);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    assert(rejected);
+    assert(mixed.npu_keypoint_program_for(0, 1) == 2 && mixed.npu_keypoint_program_for(1, 0) == 3);
+    assert(mixed.npu_keypoint_program_for(1, 1) == 4 && mixed.npu_keypoint_program_for(0, 2) == 5);
+    assert(mixed.npu_keypoint_program_for(2, 0) == 1 && padded.npu_keypoint_program_for(0, 1) == 1);
+    assert(pairs.npu_keypoint_program_for(0, 1) == 3 && pairs.npu_keypoint_program_for(0, 2) == 3);
+    assert(pairs.npu_keypoint_program_for(1, 1) == 1);
+
+    // Two different crop pairs (some pixels > 0.92, so glare masks are not all 1).
+    std::vector<float> crops[2];
+    for (int h = 0; h < 2; ++h) {
+        crops[h].resize(2u * K * K);
+        for (size_t i = 0; i < crops[h].size(); ++i)
+            crops[h][i] = float(((i + 7919u * h) * 2654435761u) % 1000u) / 1000.0f;
+    }
+    const nirhands::Geometry geometry = test_geometry(K);
+    const std::vector<std::vector<bool>> combos{{false}, {true}, {false, false}, {true, false}, {false, true}, {true, true}};
+    for (const auto& combo : combos) {
+        const size_t n = combo.size();
+        float kp[3][2][42], disp[3][2][21], vis[3][2][21], kph[3][2][42], disph[3][2][21];
+        nirhands::Models* models[3] = {&padded, &mixed, &pairs};
+        const int st = int(std::count(combo.begin(), combo.end(), true)), mo = int(n) - st;
+        for (int k = 0; k < 3; ++k) {
+            nirhands::Models::KeypointCall call[2];
+            for (size_t h = 0; h < n; ++h) {
+                call[h].input = crops[h].data();
+                call[h].second_valid = combo[h];
+                call[h].geometry = &geometry;
+                call[h].kp = kp[k][h]; call[h].disp = disp[k][h]; call[h].vis_logit = vis[k][h];
+                call[h].kp_hm = kph[k][h]; call[h].disp_hm = disph[k][h];
+            }
+            calls.clear();
+            models[k]->keypoints_batch(call, n);
+            assert(calls.size() == 1 && int(calls[0]) == models[k]->npu_keypoint_program_for(st, mo));
+        }
+        for (int k = 1; k < 3; ++k)
+            for (size_t h = 0; h < n; ++h)
+                assert(!std::memcmp(kp[0][h], kp[k][h], sizeof kp[0][h]) &&
+                       !std::memcmp(disp[0][h], disp[k][h], sizeof disp[0][h]) &&
+                       !std::memcmp(vis[0][h], vis[k][h], sizeof vis[0][h]) &&
+                       !std::memcmp(kph[0][h], kph[k][h], sizeof kph[0][h]) &&
+                       !std::memcmp(disph[0][h], disph[k][h], sizeof disph[0][h]));
+    }
+    assert(mask_rows_used == 3 * (1 + 1 + 1 + 2));  // stereo hands in {T}, {T,F}, {F,T}, {T,T}, all three model sets
+    std::printf("split_v9 mixed mono/stereo dispatch ok\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // NPU_LAYOUT_V9_DIR: a 2-hand split_v9_opt_v2 package (heads.onnx + manifest with npu_out_* indices).
+    if (const char* v9 = std::getenv("NPU_LAYOUT_V9_DIR")) test_v9_mixed(v9);
+    test_repdet_layout();
     // argv[3] (optional): a split_v1 package (export_nirhands_onnx.py --npu-split-hands 2) for test_split.
     if (argc == 4) {
         test_split(argv[3]);
         argc = 3;
     }
     assert(argc == 2 || argc == 3);
+    test_deferred_detector(argv[1]);
     const nirhands::Geometry geometry = test_geometry();
 
     nirhands::Models models(argv[1], [](size_t program, const std::vector<Buffer>& inputs, const nirhands::Geometry* geo) {

@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -89,6 +91,10 @@ int main(int argc, char** argv) {
         std::array<double, 4> worst{};
         std::array<double, 4> sum{};
         std::array<size_t, 4> calls{};
+        // Per-Run DSP call count and wall time (detector, main keypoint program, mixed programs).
+        std::vector<size_t> run_calls;
+        std::vector<double> run_ms;
+        std::vector<std::string> run_names{"detector", "keypoints"};
 #ifdef NIRHANDS_QNN16
         std::unique_ptr<hexecutor::Session> session;
         std::shared_ptr<nirhands::Models> cpu, decoder;
@@ -113,6 +119,21 @@ int main(int argc, char** argv) {
                 const auto prefix = (std::filesystem::path(qnn16_dir) / name).string();
                 programs.push_back(hexecutor::load_qnn16_program(prefix + ".q16p", prefix + ".q16c"));
             }
+            // Optional mixed split_v9_opt_v2 keypoint programs nirhands_keypoints_s<S>m<M> (S stereo pairs, M mono
+            // slots), Run index 2 onwards; NIRHANDS_NO_MIXED_PROGRAMS=1 leaves them unloaded for A/B runs.
+            struct Mixed { size_t run; int stereo, mono; std::vector<std::vector<size_t>> in, out; };
+            std::vector<Mixed> mixed;
+            for (int st = 0; st <= 2 && !std::getenv("NIRHANDS_NO_MIXED_PROGRAMS"); ++st)
+                for (int mo = 0; st + mo <= 2; ++mo) {
+                    const auto prefix = (std::filesystem::path(qnn16_dir) /
+                        ("nirhands_keypoints_s" + std::to_string(st) + "m" + std::to_string(mo))).string();
+                    if (st + mo == 0 || (st == 2 && mo == 0) || !std::filesystem::exists(prefix + ".q16p")) continue;
+                    programs.push_back(hexecutor::load_qnn16_program(prefix + ".q16p", prefix + ".q16c"));
+                    Mixed x{programs.size() - 1, st, mo, {}, {}};
+                    for (const auto& t : programs.back().inputs) x.in.push_back(t.shape);
+                    for (const auto& t : programs.back().outputs) x.out.push_back(t.shape);
+                    mixed.push_back(std::move(x));
+                }
             const int kp_batch = (!programs[1].inputs.empty() && !programs[1].inputs[0].shape.empty())
                                      ? int(programs[1].inputs[0].shape[0]) : 1;
             artifacts.max_wake_seconds = max_wake_seconds;
@@ -132,7 +153,11 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lock(session_mutex);
                 std::vector<hexecutor::Buffer> request;
                 for (const auto& input : inputs) request.push_back({input.data, input.bytes});
+                const auto t0 = std::chrono::steady_clock::now();
                 auto out = session->run(request, index);
+                if (run_calls.size() <= index) { run_calls.resize(index + 1); run_ms.resize(index + 1); }
+                ++run_calls[index];
+                run_ms[index] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (!cpu) return out;
                 if (index == 0) {
                     // NHWC [2,M,M,10] from the NPU vs NCHW [2,10,M,M] from ORT; the input is [2,1,S,S] either way.
@@ -180,6 +205,12 @@ int main(int argc, char** argv) {
             models = hybrid ? std::make_shared<nirhands::Models>(models_dir, runner, threads, true, 2, fallback_threads)
                             : std::make_shared<nirhands::Models>(models_dir, runner);
             if (kp_batch > 1) models->set_npu_batch(kp_batch);
+            for (const auto& x : mixed) {
+                models->add_npu_keypoint_program(x.run, x.stereo, x.mono, x.in, x.out);
+                std::fprintf(stderr, "keypoint program s%dm%d loaded (Run %zu)\n", x.stereo, x.mono, x.run);
+                run_names.resize(std::max(run_names.size(), x.run + 1));
+                run_names[x.run] = "keypoints_s" + std::to_string(x.stereo) + "m" + std::to_string(x.mono);
+            }
 #else
             throw std::runtime_error("built without NIRHANDS_QNN16");
 #endif
@@ -261,6 +292,10 @@ int main(int argc, char** argv) {
             std::cerr << "npu hand calls: npu " << f.npu << ", ORT after budget " << f.budget << ", ORT while busy "
                       << f.busy << ", ORT predicted rotation " << f.predicted << '\n';
         }
+        for (size_t k = 0; k < run_calls.size(); ++k)
+            if (run_calls[k])
+                std::cerr << "run " << k << ' ' << (k < run_names.size() ? run_names[k] : "?") << ": calls " << run_calls[k]
+                          << " mean ms " << run_ms[k] / run_calls[k] << '\n';
         const char* names[] = {"detector maps", "keypoints", "disparity", "visibility_logit"};
         for (int k = 0; k < 4; ++k)
             if (calls[k])
