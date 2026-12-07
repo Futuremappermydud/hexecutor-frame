@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <functional>
 #include <memory>
 #include <string>
@@ -28,9 +29,10 @@ struct Image {
 };
 
 struct Detection {
-    int side = 0;  // 0 left, 1 right
+    int side = 0;  // 0 left, 1 right, -1 unknown (class-agnostic detector, e.g. RepDet-V4)
     double score = 0, u = 0, v = 0, radius_px = 0, distance_m = 0;
     bool is_right() const { return side == 1; }
+    bool side_known() const { return side >= 0; }
 };
 
 struct Seed {
@@ -40,6 +42,7 @@ struct Seed {
     std::vector<int> views;          // e.g. {0,1} or {1}
     std::vector<Detection> detections;
     double ray_gap_m = NAN;
+    bool side_known = true;  // A class-agnostic seed defers handedness to the keypoint model.
 };
 
 // ---- detector pre/post-processing (nirhands.training.detector) ----
@@ -47,10 +50,24 @@ struct Seed {
 void detector_preprocess(const Image& view, int size, float* out);
 std::vector<Detection> decode_view(const float* maps, int h, int w, int image_w, int image_h, double threshold,
                                    int top_k, double merge_fraction = 0.6, double cross_side_merge_fraction = 0.35);
+// RepDet-V4 (detector.prepare_views / repdet_input): INTER_AREA resize to size x size, glare-safe standardization,
+// 4x4 pixel unshuffle into channels 0..15, the 8 static fisheye geometry channels (detector_geometry) into 16..23,
+// zeros in 24..31. Geometry and output use the same channel order.
+constexpr int kRepDetInChannels = 32, kRepDetGeomChannels = 8;
+void detector_input_repdet(const Image& view, int size, const float* geometry, float* out, bool nhwc = false);
+// detector.geometry_maps: eight channels for a raw image_w x image_h view of camera.
+std::vector<float> detector_geometry(const KbCamera& camera, int image_w, int image_h, int grid, bool nhwc = false);
+// detector._decode_shared: class-agnostic [5,h,w] maps (heat, dx, dy, log radius_n, log distance_m), depth-aware
+// suppression. Detections have side -1, highest score first.
+std::vector<Detection> decode_view_shared(const float* maps, int h, int w, int image_w, int image_h, double threshold,
+                                          int top_k, double merge_fraction = 0.25);
 struct SeedConfig {
     double max_ray_gap_m = 0.04, depth_lo = 0.08, depth_hi = 1.3, max_distance_ratio = 0.6;
     double side_mismatch_cost_m = 0.02, dedupe_m = 0.06, single_view_threshold = 0.3;
     int max_hands = 2;
+    // Class-agnostic detections (side -1): pairing cost gap + agnostic_score_cost_m * (1 - min score), best disjoint
+    // pairing over all combinations, stereo seeds ranked before single-view ones (detector.seed_hands).
+    double agnostic_score_cost_m = 0.02;
 };
 std::vector<Seed> seed_hands(const std::array<std::vector<Detection>, 2>& detections, const Rig& rig,
                              const SeedConfig& cfg);
@@ -80,7 +97,7 @@ struct Sample {
     Geometry geometry;
 };
 Sample build_sample(const std::array<Image, 2>& images, const Rig& rig, const Vec3& center, bool is_right, int size,
-                    double radius = 0.10, double fill = 0.8);
+                    double radius = 0.10, double fill = 0.8, Sample* opposite = nullptr);
 // Raw crop and valid mask of one view (diagnostics/tests): resample through a virtual camera.
 void resample(const VirtualCamera& v, const Image& image, const KbCamera& camera, uint8_t* crop, uint8_t* valid);
 Joints decode_prediction(const Geometry& g, const float* keypoints, const float* disparity);
@@ -113,8 +130,9 @@ public:
     // dir holds detector.onnx, keypoints.onnx and manifest.json; threads per keypoint session.
     Models(const std::string& dir, int threads = 2);
     // Run prepared NPU programs: program 0 detector, program 1 keypoints.
-    // Inputs and outputs use compact float32 NHWC QNN order.
-    Models(const std::string& dir, Run run);
+    // Inputs and outputs use compact float32 NHWC QNN order. A positive detector_threads runs detector.onnx on ORT
+    // and leaves only the batched keypoint work on the DSP.
+    Models(const std::string& dir, Run run, int detector_threads = 0);
     // Hybrid: keypoint slot 0 runs the NPU programs, slot 1 runs ONNX Runtime (cpu_threads per session), so two
     // hands run concurrently on the DSP and the CPU. cpu_detector also moves the detector to ORT (on the Frame
     // the ORT detector is faster than the CDSP one: 9.7 vs 17.6 ms).
@@ -135,8 +153,18 @@ public:
     bool npu_split() const;
     // Keypoint slots that may run at once (2; hybrid: 3, slot 2 on ORT session 2).
     int concurrent_slots() const;
-    // input [2,1,S,S] -> maps [2,10,S/4,S/4]
-    void detect(const float* input, std::vector<float>& maps);
+    // Legacy: input [2,1,S,S] -> maps [2,10,S/4,S/4]. RepDet-V4 (manifest detector "arch": "repdet_v4"):
+    // input [2,32,S/4,S/4] -> class-agnostic maps [2,5,S/4,S/4]. QNN16 can consume
+    // NHWC input directly. Maps are always NCHW.
+    void detect(const float* input, std::vector<float>& maps, bool input_nhwc = false);
+    bool detector_agnostic() const;
+    bool detector_accepts_nhwc() const;
+    // True when an independent CPU detector is paired with DSP keypoints.
+    bool cpu_detector() const;
+    int detector_out_channels() const;  // 10 or 5
+    int detector_grid() const;          // input spatial size: S (legacy) or S/4 (RepDet)
+    // The keypoint program returns correct_side_logit (heads.onnx output; split_v9_opt_v2 batched calls only).
+    bool has_side_logit() const;
     // One hand: input [2,K,K] -> keypoints [21,2], disparity [21], visibility logits [21].
     // slot selects an independent session so two hands can run concurrently.
     // Skeleton models also return their auxiliary heatmap keypoints/disparity when kp_hm/disp_hm are given
@@ -157,11 +185,22 @@ public:
         float* vis_logit = nullptr;
         float* kp_hm = nullptr;
         float* disp_hm = nullptr;
+        float* side_logit = nullptr;  // correct_side_logit when has_side_logit() (else left untouched)
     };
     // The NPU program's hand batch. Call it in every mode; hybrid still runs one hand per call (npu_batch() == 1).
     void set_npu_batch(int batch);
     int npu_batch() const;
     void keypoints_batch(const KeypointCall* items, size_t count);
+    // split_v9_opt_v2: an extra keypoint program at Run index run_index (nirhands_keypoints_s<S>m<M>) with `stereo`
+    // stereo hand pairs and `mono` single-view slots, lowered from the same trunk. Each call then uses the loaded
+    // program with the fewest crops that holds its hands (1 mono: s0m1, 1 stereo: s1m0, mono + stereo: s1m1, ...;
+    // the manifest program is s<npu_hands>m0). Shapes are the program's tensor shapes, checked against the manifest;
+    // outputs may come in any order.
+    void add_npu_keypoint_program(size_t run_index, int stereo, int mono,
+                                  const std::vector<std::vector<size_t>>& input_shapes,
+                                  const std::vector<std::vector<size_t>>& output_shapes);
+    // Run index a call with these hand counts would use (-1: none holds them).
+    int npu_keypoint_program_for(int stereo, int mono) const;
 
     // Hybrid only. The Hexecutor transport ends each firmware wake after rotation_s (Artifacts::max_wake_seconds)
     // and the next NPU call pays the re-wake and VTCM re-staging (50-70 ms). The DSP hand therefore:
@@ -224,6 +263,16 @@ struct TrackerConfig {
     // Detector thresholds (nirhands_take.py defaults).
     double detect_threshold = 0.3, candidate_threshold = 0.15, single_view_threshold = 0.3;
     int top_k = 3;
+    // Class-agnostic detector (nirhands_pipeline.Detector defaults): four peaks per view, 0.25 radius suppression.
+    int agnostic_top_k = 4;
+    double agnostic_merge_fraction = 0.25;
+    // Keypoint-model handedness (nirhands_pipeline TrackerConfig model_side_weight / tentative_model_flip_prob), used
+    // when the keypoint program returns correct_side_logit. Each frame votes weight * (2p - 1) for the crop's side
+    // (doubled once confirmed). A tentative track whose p < tentative_model_flip_prob (0.5 for tracks started by a
+    // class-agnostic seed) reruns with the opposite crop; agnostic tracks keep the flip only if p improves.
+    bool model_side = true;
+    double model_side_weight = 1.5, tentative_model_flip_prob = 0.35;
+    double agnostic_duplicate_m = 0.025;  // an unmatched agnostic stereo seed this close to a track is not a new hand
     // Run the detector on a worker thread and use its seeds on the next frame, off the critical path: one frame of
     // extra latency for new hands and re-association (detections are a frame old, ~3 cm at 30 fps).
     bool async_detect = false;
@@ -282,7 +331,9 @@ public:
     // One synchronized pair at capture time t (seconds, increasing). world_from_head, when given, is the head pose
     // at capture time: shown joints are then One-Euro filtered in that world frame (and returned in the head frame),
     // so head motion is not smoothed as if it were hand motion. Tracking stays in the head frame either way.
-    FrameResult step(const std::array<Image, 2>& images, double t, const Pose* world_from_head = nullptr);
+    // For async detection on a shared DSP, a caller can release detection after publishing this step's result.
+    FrameResult step(const std::array<Image, 2>& images, double t, const Pose* world_from_head = nullptr,
+                     std::shared_future<void> detector_ready = {});
     void reset();
     const Rig& rig() const { return rig_; }
 

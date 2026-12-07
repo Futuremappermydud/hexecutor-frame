@@ -95,7 +95,9 @@ void test_build_sample_off_axis() {
         cams[i]->cy = 512;
         cams[i]->t_cw = {-xs[i], 0, 0};  // identity rotation: centre = -t
     }
-    std::vector<uint8_t> pixels(size_t(1056) * 1024, 128);
+    std::vector<uint8_t> pixels(size_t(1056) * 1024);
+    for (size_t i = 0; i < pixels.size(); ++i)
+        pixels[i] = uint8_t(i + 3 * (i / 1056));
     const nirhands::Image image{pixels.data(), 1056, 1024};
     const nirhands::Vec3 hand{0.05, 0.02, 0.40};
     auto expected = [&](int cam) {
@@ -111,6 +113,24 @@ void test_build_sample_off_axis() {
                     s.geometry.off_axis[1]);
         assert(std::fabs(s.geometry.off_axis[0] - expected(first)) < 1e-9);
         assert(std::fabs(s.geometry.off_axis[1] - expected(1 - first)) < 1e-9);
+    }
+    const nirhands::Vec3 near_baseline{0.28, 0.0, 0.02};
+    assert(!nirhands::build_sample({image, image}, rig, near_baseline, false, K).second_valid);
+    for (const auto& center : {hand, near_baseline}) {
+        for (const bool right : {false, true}) {
+            const auto standalone = nirhands::build_sample({image, image}, rig, center, !right, K);
+            nirhands::Sample opposite;
+            nirhands::build_sample({image, image}, rig, center, right, K, 0.10, 0.8, &opposite);
+            assert(opposite.input == standalone.input);
+            assert(opposite.second_valid == standalone.second_valid);
+            assert(opposite.geometry.primary_view == standalone.geometry.primary_view);
+            assert(opposite.geometry.mirrored == standalone.geometry.mirrored);
+            assert(opposite.geometry.center_depth_m == standalone.geometry.center_depth_m);
+            assert(opposite.geometry.camera.R.m == standalone.geometry.camera.R.m);
+            assert(opposite.geometry.camera.offset == standalone.geometry.camera.offset);
+            for (int view = 0; view < 2; ++view)
+                assert(opposite.geometry.off_axis[view] == standalone.geometry.off_axis[view]);
+        }
     }
 }
 

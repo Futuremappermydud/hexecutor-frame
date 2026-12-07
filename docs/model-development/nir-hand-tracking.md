@@ -7,6 +7,7 @@ The native NIR viewer consumes stereo tracking-camera frames, detects and update
 - `stream_nir_pairs` uses the existing XRService tracking-camera buffers. `FRNIR001` carries raw stereo grayscale pairs and is required by the native viewer. The Python host viewer also accepts compressed `FRNIR002` JPEG pairs, and can record and replay them with timestamps and sequences. Capture and transport latency matter independently of inference. [Capture helper](../../samples/hand-tracking/tools/stream_nir_pairs.cpp), [host viewer](../../samples/hand-tracking/tools/nirhands_live.py)
 - Use the matching rig YAML or measured session calibration. Reject low-confidence or high-reprojection-error labels in profile/evaluation runs and compare configurations on the same recording. Keep Frametop recordings and derived results local under the dataset terms. Python tools support offline replay, peer-pipeline comparison, and per-user bone profiles from two-view labels. [Replay](../../samples/hand-tracking/tools/nirhands_replay.py), [Evaluation](../../samples/hand-tracking/tools/nirhands_take.py), [Profile builder](../../samples/hand-tracking/tools/nirhands_profile.py)
 - A model package contains `detector.onnx`, `keypoints.onnx` and `manifest.json`. A skeleton export supplies heatmaps, visibility, palm, angles and scale to the host decoder. Its manifest carries the 33-value mean profile and may enable tight crops from prior tracked joints. The viewer supports `--output skeleton|heatmap|combined` and `--heatmap-weight`. Tracking continues to use the skeleton when the display uses auxiliary heatmap or mixed angles. [Native pipeline](../../samples/hand-tracking/nirhands/src/pipeline.cpp), [Skeleton fit](../../samples/hand-tracking/nirhands/src/skeleton.cpp)
+- The RepDet and V9 Opt v2 QNN16 package uses detector `arch: repdet_v4` and keypoint `npu_graph: split_v9_opt_v2` in the manifest. The DSP accepts RepDet's pixel-unshuffled crops and calibration maps directly in NHWC order. Keypoints use view-major crop and glare-mask inputs, then the named `heads_onnx` file decodes the outputs on the CPU. The program's first dimension is twice the hand batch. This package uses the pure QNN16 path and runs the CPU heads with four threads by default. Set `NIRHANDS_V9_HEAD_THREADS` to override that count.
 - `nirhands_replay --qnn16-dir ... --check-cpu` compares decoded outputs with ORT on the same crops when built with `NIRHANDS_QNN16`. Compare track identity, metric joint error, jitter and capture-to-result timing separately. [Native replay](../../samples/hand-tracking/nirhands/tools/nirhands_replay.cpp)
 
 ## QNN16 build and validation
@@ -25,6 +26,53 @@ The native NIR viewer consumes stereo tracking-camera frames, detects and update
 - QAIRT 2.50 places some indirect constants and a fused tanh table in pool 2. The program builder can recover the scale head's table from the matching context when capture validation fails. Keep context and function-map versions paired. Some architectures still require a stride-2 convolution where the context would otherwise emit an unsupported MaxPool variant.
 
 ## Recorded evidence and follow-up
+
+### Tracking throughput at 90 Hz replay (2026-12-02)
+
+On Frame, the driver harness paced all 1,198 pairs of `gen-use-0449` at 90 Hz. It used the installed full-v3-split keypoint program (`0c6cde5ecd55`) and engine (`2b5ce2c58d8c`). Timings below are medians of 150-result windows after the startup window. Pair-ready latency runs from the last FIFO byte to publication of a tracker result. The simulated OpenVR host received both hands in the steady portions of the recording.
+
+| Configuration | Results/s | Pair ready → result p50 / p90 / p99 |
+| --- | ---: | ---: |
+| Both networks on CDSP, 1 s wake rotation | 59.9 | 21.0 / 30.3 / 67.6 ms |
+| Optimized crops, CPU detector with 3 threads, CDSP keypoints, 1 s rotation | 84.8 | 10.6 / 17.0 / 56.7 ms |
+| Same CPU/CDSP split, 2 s rotation for the experiment | 87.1 | 10.5 / 12.6 / 28.6 ms |
+
+The paired crop experiment produced identical tensors for 240 pairs. The CPU-detector configuration uses `detector.onnx` (`2a702f76f2e0`) and can consume detections on a later frame when a confirmed hand is already tracking. The harness passed controller handoff, skeleton publication and idle shutdown. DSP control, callback, memory hashes and stock eye tracking recovered after the runs. The driver still defaults to a 1 s wake rotation. The CPU-detector result covers replay through tracker publication on the headset and still misses sustained 90 Hz and an 11 ms p90.
+
+At 94 Hz replay with the experimental bootstrap `d7dda0a4a31a` and 2 s rotation, the six warm windows each produced more than 90 results/s (90.3–92.8). The median of the window medians was 10.9 ms, and window p90 ranged from 13.6 to 20.5 ms. The window medians ranged from 10.6 to 13.5 ms. This stress run demonstrates throughput headroom under replay while wake rotations and queueing still affect latency.
+
+The follow-up build (`3d07eabbfd90`) used ARM64 round-to-nearest-even for crop pixels and `--prefer-fresh-pairs` to clear a stale queued pair after a stall. With the same bootstrap and 2 s rotation, three loops at 96 Hz supplied 3,594 pairs. Across 21 warm windows the build sustained 92.0 results/s, with window medians of 10.2–10.5 ms and window p90 of 10.6–11.2 ms. A repeat with aggregate instrumentation measured **92.0 results/s** and **10.33 / 10.81 / 20.75 ms p50/p90/p99** over 3,242 warm results. Warm throughput excludes the first 150 results. The optimized driver was exercised through the on-device harness and passed the handoff and shutdown checks.
+
+Two further 3,594-pair runs measured the Frame's VPH rail with the headset plugged in and the display off. VPH averaged **7.52–7.69 W** during warm replay versus **3.61–3.62 W** before replay. Peak reported values were **8.58 W** and **8.86 W**. The MAX34417 sysfs values were read every 25 ms and refreshed about every 2 s, so shorter peaks can fall between updates. The VPH figure is a board-rail reading, and the idle comparison includes the cost of replay itself. The on-device harness passed and DSP state was restored. [Linux hwmon interface](https://docs.kernel.org/hwmon/sysfs-interface.html)
+
+At 30 Hz, four 1,198-pair runs in CPU, DSP, DSP, CPU order used the same keypoint program, bootstrap, 2 s wake rotation and replay settings. The CPU detector used three ONNX Runtime threads. The Frame was plugged in with its display off. Power values cover warm replay after the first 150 results.
+
+| Detector backend | Mean VPH by run | Peak reported VPH by run | Warm result rate |
+| --- | ---: | ---: | ---: |
+| CPU | 5.00 / 4.97 W | 5.41 / 5.78 W | 29.4–29.6 results/s |
+| DSP | 4.49 / 4.45 W | 4.62 / 4.74 W | 29.4–29.6 results/s |
+
+The DSP detector reduced average VPH by **0.52 W (10%)**. The summed CPU rails averaged 0.87 W with the CPU detector and 0.36 W with the DSP detector. The summed NSP rails moved from 0.36 W to 0.44 W. All four runs passed the driver harness checks and restored DSP state.
+
+### Host preprocessing on Frame (2026-12-02)
+
+The detector area resize specializes the common four- to six-tap horizontal spans while preserving the accumulation order. The keypoint crop projects camera-space rays directly and uses the same optical cone and zero-border bilinear sampling.
+
+On Frame with GCC `-O3` and CPU 2 affinity, alternating runs over the same 240 pairs of `gen-use-0449` took about 0.85 ms per RepDet view and 2.75 ms per 160-pixel stereo crop before these changes. The candidate took about 0.79 ms and 2.25 ms. The detector tensors, keypoint crop tensors and stereo-valid flags matched byte-for-byte. The crop benchmark varied anchor, radius and handedness across the recorded images.
+
+The Frame V9 replay build ran both W8A16 programs on engine `0a4d93f52452`, with detector `b4a0aa433cae` and keypoints `4f8cd77ae11d`. Across four 240-pair runs, detector seeds and published track outputs matched the baseline. This slice exercised detector recovery more heavily than steady tracking, with only 17 published hand results per run. The preprocessing comparison used the Frame V9 source tree with the shared geometry changes applied to it.
+
+A second alternating comparison lowered the track-start scores for diagnostic coverage and kept them fixed across both builds. All 240 frames matched, including 12 two-hand frames per run. Median step time was about 14 ms in both builds. A thread-count sweep on the candidate measured the CPU keypoint heads at 5.25, 4.45, 3.81 and 3.72–3.74 ms p50 with one through four threads respectively. Three and four threads had overlapping whole-step means in this sweep.
+
+### RepDet and V9 Opt v2 host work on Frame (2026-12-02)
+
+The in-tree adapter reproduced the Frame V9 replay with the same W8A16 artifacts listed above. Over all 1,198 pairs of `gen-use-0449`, detector seeds and tracks matched, including 149 two-hand frames with the same diagnostic track-start scores. In the 240-pair detector benchmark on CPUs 2 and 3, direct NHWC preprocessing reduced two-view host work from 1.38–1.39 ms to 0.96–0.97 ms p50 with a mocked DSP call.
+
+Tentative tracks reuse their projected crops when they retry with the opposite handedness. On 240 recorded pairs and varied anchors, producing both handedness inputs fell from 4.28 to 2.16 ms p50 on CPU 2. Both input tensors matched the independent crop calls. The 1,198-pair diagnostic replay kept its 14.08 ms whole-step median.
+
+### QNN16 cold open on Frame (2026-12-02)
+
+Keeping the chunk-map probe and the inference bootstrap in one transport eliminated an eye-client restart during startup. On a paced loop of a recorded left-hand segment, the Frame V9 driver opened in 1.97–2.02 s versus 3.71–3.82 s across alternating runs with the same W8A16 artifacts above. All four harness runs passed controller handoff, publication and idle close. Four independent 240-pair replays reproduced the same seeds and tracks. DSP control, callback, memory hashes and stock eye-client recovery were checked after each replay and after a malformed bootstrap was rejected following a successful probe.
 
 | Run | Result |
 | --- | --- |
@@ -78,9 +126,17 @@ Replay of the first 600 pairs of `full-v2-20261116-0459` on the Frame (pairs >= 
 | hybrid + async + 60 s wake + no tentatives when full | 24.4 ms (41 fps) | 26.5 | 27.4 | 0% |
 
 Same hand-frames in all runs; hybrid outputs 0.17 mm median (p90 0.62) from the ORT temporal path; raw-joint
-acceleration 1.29 mm vs 1.96 for full_v2. Launch on the Frame: `~/nirhands-skel/run_viewer_temporal_fast.sh`
-(main-branch viewer in `~/nirhands-skel/main-viewer`). Not yet run live in the headset. The 60 s wake relies on
-XRService keeping its controller FeatureNN off the CDSP (see the hexecutor operations notes).
+acceleration 1.29 mm vs 1.96 for full_v2. The 60 s wake relies on XRService keeping its controller FeatureNN off
+the CDSP (see the hexecutor operations notes).
+
+Redeployed after the 2026-11-30 factory reset as `~/nirhands-skel/run/{models,q16,in}-temporal-v4` with the
+deployed engine (de126aa1, shared with the full_v3 and V9 packages) and the full_v3 detector program (same
+`detector.onnx`). The keypoint program's 15 outputs on both real crops are byte-identical to the simulator. It
+takes 14.5 ms on the DSP per hand, against 20.6 ms with the 2026-11-21 engine. A replay of 300 pairs of
+`gen-use-0449` gave step p50 32.1 / p90 43.3 ms with everything on the CDSP. With `--hybrid --threads 3` it gave
+24.0 / 41.4 ms. Both runs had 212 two-hand frames and the same track ids. Launch with
+`MODEL=temporal ~/nirhands-skel/run_viewer.sh` (all on the CDSP) or `MODEL=temporal-hybrid`. It has not yet run
+live in the headset.
 
 ## Capture → inference → display alignment (2026-11-22)
 
