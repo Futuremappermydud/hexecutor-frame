@@ -305,9 +305,12 @@ uint32_t q16_pointwise_plan(const Q16Program *, uint8_t *);
 #define Q16_S2D_RUN 64u
 #define Q16_S2D_RUN_MAX 16u
 #define Q16_CONV_GROUP_RUN 128u
-#define Q16_CONV_GROUP_MAX 4u
+#define Q16_CONV_GROUP_MAX 12u
 uint32_t q16_s2d_plan(const Q16Program *, uint8_t *);
-uint32_t q16_conv_group_plan(const Q16Program *, const void *const *, uint8_t *);
+/* res (optional): pinned weight blocks are never used for dynamic staging, and the
+ * blocks it assigns join res->write_blocks so other graphs' pins are invalidated. */
+uint32_t q16_conv_group_plan(const Q16Program *, void *const *, uint8_t *, uint8_t *vtcm,
+                             uint8_t *scratch, uint32_t scratch_bytes, Q16Residency *res);
 
 uint32_t q16_exec_run(Q16Exec *, uint32_t op, uint32_t *ran);
 /* Portable reference for Q16_CONV1X1 (float accumulation; reference.c, hosts only). */

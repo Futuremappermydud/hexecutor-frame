@@ -114,20 +114,10 @@ static inline void stage_s1_column(uint8_t *const *dst, uint32_t kx, int32_t r, 
     }
 }
 
-static inline void store_s1_triplet(HVX_Vector *d0, HVX_Vector *d1, HVX_Vector *d2, uint32_t i,
-                                    HVX_Vector b, HVX_Vector c, HVX_Vector left, HVX_Vector middle, HVX_Vector right) {
-    d0[i] = left;
-    d0[i + 1u] = middle;
-    d1[i] = b;
-    d1[i + 1u] = c;
-    d2[i] = middle;
-    d2[i + 1u] = right;
-}
-
 /* The fixed row bounds let the compiler specialize the three-tap store loop. */
 static inline __attribute__((always_inline)) void
 stage_s1_right3_rows(const HVX_Vector **source, HVX_Vector **dest, uint32_t first, uint32_t last, uint32_t row,
-                     uint32_t first_ky, uint32_t last_ky) {
+                     uint32_t first_ky, uint32_t last_ky, int skip_center) {
     const HVX_Vector *a = source[0], *b = source[1], *c = source[2];
     const HVX_Vector zero = Q6_V_vzero();
     for (uint32_t r = first; r < last; r++, row++) {
@@ -137,7 +127,15 @@ stage_s1_right3_rows(const HVX_Vector **source, HVX_Vector **dest, uint32_t firs
         const HVX_Vector left = mix(x0, x1), middle = mix(x1, x2), right = mix(x2, x3);
         for (uint32_t ky = first_ky; ky <= last_ky; ky++) {
             HVX_Vector **dst = dest + ky * 3u;
-            store_s1_triplet(dst[0], dst[1], dst[2], 2u * (row - ky), x1, x2, left, middle, right);
+            const uint32_t idx = 2u * (row - ky);
+            dst[0][idx] = left;
+            dst[0][idx + 1u] = middle;
+            if (!(skip_center && ky == 1u)) {
+                dst[1][idx] = x1;
+                dst[1][idx + 1u] = x2;
+            }
+            dst[2][idx] = middle;
+            dst[2][idx + 1u] = right;
         }
     }
 }
@@ -169,15 +167,22 @@ static void stage_tile_s1_right3(const StageJob *j, uint8_t *const *slot, int32_
         const HVX_Vector *source[3];
         for (uint32_t c = 0; c < 3u; c++)
             source[c] = stage_s1_group_base(j, blocks[0][c], kb);
-        stage_s1_right3_rows(source, dest, 7, 8, 0, 0, 0);
+        stage_s1_right3_rows(source, dest, 7, 8, 0, 0, 0, 0);
         for (uint32_t c = 0; c < 3u; c++)
             source[c] = stage_s1_group_base(j, blocks[1][c], kb);
-        stage_s1_right3_rows(source, dest, 0, 1, 1, 0, 1);
-        stage_s1_right3_rows(source, dest, 1, 7, 2, 0, 2);
-        stage_s1_right3_rows(source, dest, 7, 8, 8, 1, 2);
+        const int skip_center = source[1] != NULL && dest[4] == source[1];
+        if (skip_center) {
+            stage_s1_right3_rows(source, dest, 0, 1, 1, 0, 1, 1);
+            stage_s1_right3_rows(source, dest, 1, 7, 2, 0, 2, 1);
+            stage_s1_right3_rows(source, dest, 7, 8, 8, 1, 2, 1);
+        } else {
+            stage_s1_right3_rows(source, dest, 0, 1, 1, 0, 1, 0);
+            stage_s1_right3_rows(source, dest, 1, 7, 2, 0, 2, 0);
+            stage_s1_right3_rows(source, dest, 7, 8, 8, 1, 2, 0);
+        }
         for (uint32_t c = 0; c < 3u; c++)
             source[c] = stage_s1_group_base(j, blocks[2][c], kb);
-        stage_s1_right3_rows(source, dest, 0, 1, 9, 2, 2);
+        stage_s1_right3_rows(source, dest, 0, 1, 9, 2, 2, 0);
     }
 }
 
@@ -279,9 +284,11 @@ static void stage_tile_s2(const StageJob *j, uint32_t i, uint32_t begin, uint32_
         HVX_Vector *dst[9];
         for (uint32_t tap = 0; tap < 9u; tap++)
             dst[tap] = (HVX_Vector *)slot[j->tile_of[tap]];
-        stage_s2_phase(j, y, x, 4u * kb, dst[0], dst[2], dst[6], dst[8]);
+        const HVX_Vector *b0 = block_row(j, y, x, 4u * kb);
+        const HVX_Vector *b2 = block_row(j, y, x, 4u * kb + 2u);
+        stage_s2_phase(j, y, x, 4u * kb, b0 && dst[0] == b0 ? NULL : dst[0], dst[2], dst[6], dst[8]);
         stage_s2_phase(j, y, x, 4u * kb + 1u, NULL, dst[1], NULL, dst[7]);
-        stage_s2_phase(j, y, x, 4u * kb + 2u, dst[3], dst[5], NULL, NULL);
+        stage_s2_phase(j, y, x, 4u * kb + 2u, b2 && dst[3] == b2 ? NULL : dst[3], dst[5], NULL, NULL);
         stage_s2_phase(j, y, x, 4u * kb + 3u, NULL, dst[4], NULL, NULL);
     }
 }
@@ -408,8 +415,52 @@ int q16_conv_tile_plan(const Q16Program *p, const Q16Op *o, uint32_t bw, uint8_t
         }
     }
     *plan = (Q16ConvTilePlan){slots, partial, count};
+    if (k == 3u && bw == 4u)
+        q16_a16_bind_direct_taps(p, o, vtcm, plan);
     *used_slots = (uint32_t)need;
     return 1;
+}
+
+Q16_PW_SECTION void
+q16_a16_bind_direct_taps(const Q16Program *p, const Q16Op *o, uint8_t *vtcm, Q16ConvTilePlan *plan) {
+    if (o->kind != Q16_CONV_U16 || o->p[0] != 3u)
+        return;
+    const Q16Tensor *in = &p->tensors[o->x], *out = &p->tensors[o->out];
+    if (in->direct || out->direct || (in->padding.c & 31u) || (in->full.h & 7u))
+        return;
+    const uint32_t s = o->p[1], groups = o->p[2] / 32u, K = groups * 9u, NB = o->p[3] / 32u, per = K + NB;
+    const uint32_t tw = (out->full.w + 3u) / 4u, th = (out->full.h + 7u) / 8u, tiles = th * tw;
+    const uint32_t inw = (in->full.w + 3u) / 4u, inc = (in->full.c + 31u) / 32u, ipc = in->padding.c / 32u;
+    const uint32_t *xb = p->words + in->block_first;
+    if (s == 1u) {
+        const int32_t dx = (int32_t)in->padding.w - (int32_t)out->padding.w;
+        const int32_t dy = (int32_t)in->padding.h - (int32_t)out->padding.h;
+        if ((dx & 3) != 3 || (dy & 7) != 7)
+            return;
+        for (uint32_t t = 0; t < tiles; t++) {
+            const int32_t by = (int32_t)(t / tw), bx = (int32_t)(t % tw);
+            const int32_t fy1 = 8 * by + dy + 1, fx1 = ((4 * bx + dx) & ~3) + 4;
+            if (fy1 < 0 || fy1 >= (int32_t)in->full.h || fx1 < 0 || fx1 >= (int32_t)in->full.w)
+                continue;
+            const uint32_t *run = xb + (((uint32_t)fy1 / 8u * inw + (uint32_t)fx1 / 4u) * inc + ipc);
+            for (uint32_t kb = 0; kb < groups; kb++)
+                if (run[kb] != Q16P_NONE)
+                    plan->slots[t * per + kb * 9u + 4u] = vtcm + run[kb];
+        }
+    } else if (s == 2u && in->padding.h == out->padding.h && in->padding.w == out->padding.w) {
+        for (uint32_t t = 0; t < tiles; t++) {
+            const uint32_t by = t / tw, bx = t % tw;
+            if (8u * by >= in->full.h || 4u * bx >= in->full.w)
+                continue;
+            const uint32_t *run = xb + ((by * inw + bx) * inc + ipc);
+            for (uint32_t kb = 0; kb < groups; kb++) {
+                if (run[4u * kb] != Q16P_NONE)
+                    plan->slots[t * per + kb * 9u + 1u] = vtcm + run[4u * kb];
+                if (run[4u * kb + 2u] != Q16P_NONE)
+                    plan->slots[t * per + kb * 9u + 7u] = vtcm + run[4u * kb + 2u];
+            }
+        }
+    }
 }
 
 static void copy_planned_output(Q16Exec *e, const Q16Tensor *out, const Q16ConvTilePlan *plan,
@@ -484,14 +535,35 @@ Q16_PW_SECTION static void pair_member(Q16Exec *e, const Q16Op *o, PairMember *m
     }
 }
 
-/* A fully logical 1x1 member uses the same issue loop, with direct input
- * tiles and the pointwise weight order. Only the first member may be 1x1. */
+Q16_PW_SECTION int q16_a16_pointwise_plan_ready(const Q16Program *p, const Q16Op *o) {
+    if (o->kind != Q16_CONV_U16 || o->p[0] != 1u || o->p[1] != 1u || !o->p[6])
+        return 0;
+    const Q16Tensor *x = &p->tensors[o->x], *out = &p->tensors[o->out];
+    const Q16Tensor *w = &p->tensors[o->y], *fi = &p->tensors[o->z];
+    if (x->direct || out->direct || w->direct != 1u || fi->direct != 1u ||
+        (w->offset & 1023u) || (fi->offset & 255u) ||
+        x->full.b != 1u || x->padding.b || (x->padding.c & 31u) || out->padding.b || out->padding.c)
+        return 0;
+    const uint32_t tiles = ((out->full.h + 7u) / 8u) * ((out->full.w + 3u) / 4u);
+    const uint32_t k = o->p[2] / 32u, nb = o->p[3] / 32u;
+    if (!tiles || !k || !nb || o->p[6] / (k + nb) < tiles ||
+        4u * (uint64_t)tiles * (k + 2u * nb) > q16_a16_scratch(p, o))
+        return 0;
+    return 1;
+}
+
+/* A planned 1x1 member uses the same issue loop, with direct input
+ * tiles and the pointwise weight order (partial outputs copy after drain). */
 Q16_PW_SECTION static void pointwise_member(Q16Exec *e, const Q16Op *o, PairMember *member) {
     const Q16Program *p = e->program;
     const Q16Tensor *out = &p->tensors[o->out];
     const Q16ConvTilePlan *plan = e->conv_placement[o - p->ops];
+    const uint32_t tw = (out->full.w + 3u) / 4u;
     const uint32_t K = o->p[2] / 32u, NB = o->p[3] / 32u, per = K + NB;
     const uint32_t tiles = out->block_count / NB;
+    member->out = out;
+    member->plan = plan;
+    member->stage.tw = tw;
     member->stage.per = per;
     member->stage.count = tiles;
     member->tile = (A16ConvTile){plan->slots, q16x_at(e, o->y), q16x_at(e, o->z), plan->slots + tiles * per,
@@ -535,17 +607,20 @@ Q16_PW_SECTION static int same_activations(const Q16Op *a, const PairMember *fir
 }
 
 Q16_PW_SECTION void q16_a16_group_run(Q16Exec *e, const Q16Op *o, uint32_t count) {
-    PairMember members[Q16_CONV_GROUP_MAX];
-    const uint32_t pointwise_first = o->p[0] == 1u;
-    if (pointwise_first)
-        pointwise_member(e, o, members);
-    for (uint32_t i = pointwise_first; i < count; i++)
-        pair_member(e, o + i, members + i);
-    if (!pointwise_first)
+    static PairMember members[Q16_CONV_GROUP_MAX];
+    for (uint32_t i = 0; i < count; i++) {
+        if (o[i].p[0] == 1u)
+            pointwise_member(e, o + i, members + i);
+        else
+            pair_member(e, o + i, members + i);
+    }
+    if (o[0].p[0] == 3u)
         e->parallel(stage_task, &members[0].stage);
     for (uint32_t i = 0; i + 1u < count; i++) {
         PairMember *first = members + i, *second = first + 1;
-        if (same_activations(o + i, first, o + i + 1u, second)) {
+        if (o[i + 1u].p[0] == 1u) {
+            issue_pair_member(first);
+        } else if (o[i].p[0] == 3u && same_activations(o + i, first, o + i + 1u, second)) {
             second->tile.a = first->tile.a;
             second->stage.per = first->stage.per;
             issue_pair_member(first);
@@ -555,9 +630,10 @@ Q16_PW_SECTION void q16_a16_group_run(Q16Exec *e, const Q16Op *o, uint32_t count
     }
     issue_pair_member(&members[count - 1u]);
     e->finish(e->vtcm + Q16P_COMPLETION_OFFSET);
-    for (uint32_t i = pointwise_first; i < count; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         const PairMember *m = members + i;
-        copy_planned_output(e, m->out, m->plan, m->tile.c, m->stage.tw, m->tile.nb);
+        if (m->plan->partial_count)
+            copy_planned_output(e, m->out, m->plan, m->tile.c, m->stage.tw, m->tile.nb);
     }
     e->matrix_ops += count;
 }
