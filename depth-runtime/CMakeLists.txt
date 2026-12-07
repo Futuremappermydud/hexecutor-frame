@@ -223,8 +223,9 @@ set_target_properties(fit_yaw_scan PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_
 set_target_properties(replay_ir_motion_yaw PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 find_program(GLSLC glslc)
+find_program(GLSLANG_VALIDATOR glslangValidator)
 set(HAND_SHADER_OUTPUTS)
-foreach(SHADER_FILE hand_joints.vert hand_joints.frag)
+foreach(SHADER_FILE hand_joints.vert hand_joints.frag hand_mesh.vert hand_mesh.frag)
     set(SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_FILE}")
     set(SHADER_OUTPUT "${SHADER_SOURCE}.spv")
     if(GLSLC)
@@ -234,10 +235,17 @@ foreach(SHADER_FILE hand_joints.vert hand_joints.frag)
             DEPENDS "${SHADER_SOURCE}"
             VERBATIM
         )
+    elseif(GLSLANG_VALIDATOR)
+        add_custom_command(
+            OUTPUT "${SHADER_OUTPUT}"
+            COMMAND "${GLSLANG_VALIDATOR}" -V "${SHADER_SOURCE}" -o "${SHADER_OUTPUT}"
+            DEPENDS "${SHADER_SOURCE}"
+            VERBATIM
+        )
     endif()
     list(APPEND HAND_SHADER_OUTPUTS "${SHADER_OUTPUT}")
 endforeach()
-if(GLSLC)
+if(GLSLC OR GLSLANG_VALIDATOR)
     add_custom_target(hand_viewer_shaders ALL DEPENDS ${HAND_SHADER_OUTPUTS})
     add_dependencies(frame_hand_viewer hand_viewer_shaders)
     add_dependencies(frame_yaw_viewer hand_viewer_shaders)
