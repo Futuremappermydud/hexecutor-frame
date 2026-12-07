@@ -259,33 +259,58 @@ if(NOT NIR_ORT)
         set(NIR_ORT "${CMAKE_CURRENT_SOURCE_DIR}/../samples/hand-tracking/.work/ort/onnxruntime-osx-arm64-1.24.1")
     endif()
 endif()
-if(NIR_ORT AND EXISTS "${NIR_ORT}/include/onnxruntime_cxx_api.h")
-    add_executable(frame_nir_hand_viewer
-        tools/frame_nir_hand_viewer.cpp
-        src/hand_viewer_xr.cpp
+
+# Stereo NIR hand viewer: an OpenXR client that draws XR_EXT_hand_tracking joints. The NIR tracking itself runs in
+# the SteamVR driver below.
+add_executable(frame_nir_hand_viewer tools/frame_nir_hand_viewer.cpp src/hand_viewer_xr.cpp)
+target_include_directories(frame_nir_hand_viewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(frame_nir_hand_viewer PRIVATE openxr_loader pthread vulkan)
+target_compile_options(frame_nir_hand_viewer PRIVATE -O3 -Wall -Wextra)
+set_target_properties(frame_nir_hand_viewer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set_property(TARGET frame_nir_hand_viewer PROPERTY BUILD_RPATH "/opt/steamvr/bin/linuxarm64")
+if(TARGET hand_viewer_shaders)
+    add_dependencies(frame_nir_hand_viewer hand_viewer_shaders)
+endif()
+
+# SteamVR driver frame_nir_hands: NIR capture stream, CDSP/ONNX Runtime inference and tracking inside vrserver,
+# published as hand skeletons (XR_EXT_hand_tracking). Output is a complete driver folder under the build directory.
+set(OPENVR_INCLUDE "$ENV{OPENVR_INCLUDE}" CACHE PATH "Directory containing openvr_driver.h")
+if(NOT OPENVR_INCLUDE)
+    foreach(candidate "${CMAKE_CURRENT_SOURCE_DIR}/../samples/hand-tracking/.work/openvr/headers"
+                      "/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers")
+        if(NOT OPENVR_INCLUDE AND EXISTS "${candidate}/openvr_driver.h")
+            set(OPENVR_INCLUDE "${candidate}")
+        endif()
+    endforeach()
+endif()
+if(NIR_ORT AND EXISTS "${NIR_ORT}/include/onnxruntime_cxx_api.h" AND OPENVR_INCLUDE AND EXISTS "${OPENVR_INCLUDE}/openvr_driver.h")
+    set(NIR_DRIVER_DIR "${CMAKE_BINARY_DIR}/steamvr/frame_nir_hands")
+    set_property(TARGET hexecutor_host PROPERTY POSITION_INDEPENDENT_CODE ON)
+    add_library(driver_frame_nir_hands SHARED
+        src/steamvr_nir_hands_driver.cpp
+        src/nir_hand_engine.cpp
         ../samples/hand-tracking/nirhands/src/pipeline.cpp
         ../samples/hand-tracking/nirhands/src/skeleton.cpp
         ../samples/hand-tracking/nirhands/src/geometry.cpp
         ../samples/hand-tracking/nirhands/src/geometry_ops.cpp
     )
-    target_include_directories(frame_nir_hand_viewer PRIVATE
+    target_include_directories(driver_frame_nir_hands SYSTEM BEFORE PRIVATE ${OPENVR_INCLUDE})
+    target_include_directories(driver_frame_nir_hands PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../samples/hand-tracking/nirhands/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../hexecutor/include
         ${NIR_ORT}/include
     )
-    target_link_directories(frame_nir_hand_viewer PRIVATE ${NIR_ORT}/lib)
-    target_link_libraries(frame_nir_hand_viewer PRIVATE
-        hexecutor_host
-        onnxruntime
-        openxr_loader
-        pthread
-        vulkan
-    )
-    target_compile_options(frame_nir_hand_viewer PRIVATE -O3 -Wall -Wextra)
-    set_target_properties(frame_nir_hand_viewer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-    set_property(TARGET frame_nir_hand_viewer PROPERTY BUILD_RPATH "/opt/steamvr/bin/linuxarm64;${NIR_ORT}/lib")
-    if(TARGET hand_viewer_shaders)
-        add_dependencies(frame_nir_hand_viewer hand_viewer_shaders)
-    endif()
+    target_link_directories(driver_frame_nir_hands PRIVATE ${NIR_ORT}/lib)
+    target_link_libraries(driver_frame_nir_hands PRIVATE hexecutor_host onnxruntime OpenMP::OpenMP_CXX pthread)
+    target_compile_options(driver_frame_nir_hands PRIVATE -O3 -Wall -Wextra -fvisibility=hidden)
+    target_link_options(driver_frame_nir_hands PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+    set_target_properties(driver_frame_nir_hands PROPERTIES
+        PREFIX ""
+        LIBRARY_OUTPUT_DIRECTORY "${NIR_DRIVER_DIR}/bin/linuxarm64"
+        BUILD_RPATH "${NIR_ORT}/lib"
+        INSTALL_RPATH "${NIR_ORT}/lib")
+    add_custom_command(TARGET driver_frame_nir_hands POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/steamvr/frame_nir_hands" "${NIR_DRIVER_DIR}"
+        VERBATIM)
 endif()

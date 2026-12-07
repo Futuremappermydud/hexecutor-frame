@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Replay a raw FRNIR001 pair stream at its recorded pace, restamped with the current CLOCK_MONOTONIC_RAW.
 
-This feeds frame_nir_hand_viewer without the capture helper (no sudo), so the viewer's capture-to-display timing can
-be measured in the headset:
+This feeds the frame_nir_hands SteamVR driver without the capture helper (no sudo), so tracking and display timing can
+be measured in the headset; run the viewer alongside with FRAME_NIR_SOURCE=none scripts/run_nir_hand_viewer.sh:
 
-    zstd -dc REC.raw.zst | pace_nir_pairs.py [--delay-ms 1] | frame_nir_hand_viewer ...
+    zstd -dc REC.raw.zst | pace_nir_pairs.py [--delay-ms 1] > /tmp/frame-nir-hands/pairs.fifo
 
 Each pair is written when its recorded time comes up and stamped as if its readout ended --delay-ms earlier (the
-capture helper's poll and copy). The viewer therefore takes live head poses, not the recording's. The timing of
+capture helper's poll and copy). The driver therefore takes live head poses, not the recording's. The timing of
 everything after the pipe is real; the camera readout and the helper are simulated by the stamp.
 """
 import argparse
+import math
 import struct
 import sys
 import time
@@ -28,7 +29,11 @@ def main() -> None:
     p.add_argument("--delay-ms", type=float, default=1.0, help="stamp this long before the write (default 1)")
     p.add_argument("--skip", type=int, default=0, help="pairs to drop from the start of the recording")
     p.add_argument("--max-pairs", type=int, default=0, help="stop after this many written pairs (0: all)")
+    p.add_argument("--rate-hz", type=float, default=0.0,
+                   help="pace at a fixed pair rate for throughput tests (0: recorded timing)")
     a = p.parse_args()
+    if not math.isfinite(a.rate_hz) or a.rate_hz < 0:
+        p.error("--rate-hz must be finite and nonnegative")
     src, dst = sys.stdin.buffer, sys.stdout.buffer
     pixels = 2 * W * H
     delay = int(a.delay_ms * 1e6)
@@ -50,7 +55,7 @@ def main() -> None:
                 continue
             if t0_rec is None:
                 t0_rec, t0_now = left, now_raw()
-            due = t0_now + (left - t0_rec)
+            due = t0_now + (round(written * 1e9 / a.rate_hz) if a.rate_hz else left - t0_rec)
             while True:
                 remaining = due - now_raw()
                 if remaining <= 0:

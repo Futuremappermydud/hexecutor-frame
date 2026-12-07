@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace hand_prediction {
 
@@ -58,7 +59,11 @@ inline Rotation rotationExp(Vec3 w) {
 class AdaptiveRigidPredictor {
 public:
     using Joints = std::array<Vec3, 21>;
-    static constexpr double kMaxHorizon = 0.075;
+    // Horizons are measured from capture. At 120 Hz a 30 Hz result is shown 55-100 ms after capture, so the cap
+    // and the stale fade sit above that range: a lower cap froze the hand for the last frames of each result,
+    // and a fade starting at 80 ms pulled it backwards.
+    static constexpr double kMaxHorizon = 0.100;
+    static constexpr double kStaleStart = 0.120, kStaleFade = 0.080;
     static constexpr int64_t kResetGapNs = 80000000;
 
     // capture_ns is the OpenXR time used to locate the capture-time head pose.
@@ -110,7 +115,7 @@ public:
 
     Joints predict(double dt, double max_dt = kMaxHorizon) const {
         // Fade the extrapolation back to the filtered pose if updates stop.
-        const double stale = std::clamp((dt - kResetGapNs * 1e-9) / 0.080, 0.0, 1.0);
+        const double stale = std::clamp((dt - kStaleStart) / kStaleFade, 0.0, 1.0);
         const double decay = 1 - stale * stale * (3 - 2 * stale);
         const double horizon = std::clamp(dt, 0.0, max_dt) * decay;
         const Vec3 palm = palm_ + gated(palm_velocity_, 0.035) * (0.90 * horizon);
@@ -173,6 +178,46 @@ private:
     Rotation rotation_{};
     Joints local_{}, local_velocity_{};
     std::array<double, 20> lengths_{};
+};
+
+// Shows one track's predictions at display rate. A new predictor arrives at 30 Hz and predicts a slightly
+// different pose for the same display time. Drawing that jump in one frame was the reprojection jitter.
+// The jump is instead kept as an offset that decays with time constant tau.
+class DisplaySmoother {
+public:
+    using Predictor = std::shared_ptr<const AdaptiveRigidPredictor>;
+    using Joints = AdaptiveRigidPredictor::Joints;
+
+    Joints evaluate(const Predictor& predictor, int64_t display_ns, double max_dt, double tau) {
+        const auto at = [&](const AdaptiveRigidPredictor& p) {
+            return p.predict(double(display_ns - p.captureTime()) * 1e-9, max_dt);
+        };
+        Joints out = at(*predictor);
+        if (!(tau > 0)) {
+            shown_ = predictor;
+            offset_ = {};
+            return out;
+        }
+        if (predictor != shown_) {
+            const double keep = shown_ ? remaining(display_ns, tau) : 0.0;
+            const Joints old = shown_ ? at(*shown_) : out;
+            for (std::size_t i = 0; i < out.size(); ++i) offset_[i] = old[i] + offset_[i] * keep - out[i];
+            shown_ = predictor;
+            switched_ns_ = display_ns;
+        }
+        const double keep = remaining(display_ns, tau);
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = out[i] + offset_[i] * keep;
+        return out;
+    }
+
+private:
+    double remaining(int64_t display_ns, double tau) const {
+        return std::exp(-std::max(double(display_ns - switched_ns_) * 1e-9, 0.0) / tau);
+    }
+
+    Predictor shown_;
+    int64_t switched_ns_ = 0;
+    Joints offset_{};
 };
 
 } // namespace hand_prediction

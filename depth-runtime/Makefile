@@ -109,18 +109,42 @@ bin/test_yaw_scan: tools/test_yaw_scan.cpp $(YAW_SCAN_SRC) include/yaw_scan.hpp 
 -include src/ir_pair_capture.d src/v4l2_capture_clock.d
 
 NIR_ORT ?= ../samples/hand-tracking/.work/ort/onnxruntime-linux-aarch64-1.24.1
-.PHONY: nir-hand-viewer nir-hand-viewer-host
+.PHONY: nir-hand-viewer nir-hand-driver nir-hand-driver-host
+# The viewer is an OpenXR client (XR_EXT_hand_tracking); NIR capture, CDSP/ORT inference and tracking run in the
+# SteamVR driver frame_nir_hands.
 nir-hand-viewer: bin/frame_nir_hand_viewer $(HAND_SPV)
-nir-hand-viewer-host:
-	cmake -S .. -B $(HAND_NATIVE_BUILD) -DCMAKE_BUILD_TYPE=Release
-	cmake --build $(HAND_NATIVE_BUILD) --parallel --target hexecutor_host
 
-bin/frame_nir_hand_viewer: tools/frame_nir_hand_viewer.cpp $(wildcard ../samples/hand-tracking/nirhands/include/nirhands/*.hpp) src/hand_viewer_xr.o ../samples/hand-tracking/nirhands/src/pipeline.cpp ../samples/hand-tracking/nirhands/src/skeleton.cpp ../samples/hand-tracking/nirhands/src/geometry.cpp ../samples/hand-tracking/nirhands/src/geometry_ops.cpp nir-hand-viewer-host | dirs
-	$(CXX) $(CXXFLAGS) -I../samples/hand-tracking/nirhands/include -I../hexecutor/include -I$(NIR_ORT)/include \
-		tools/frame_nir_hand_viewer.cpp src/hand_viewer_xr.o ../samples/hand-tracking/nirhands/src/*.cpp \
-		$(HAND_NATIVE_BUILD)/libhexecutor_host.a \
-		-L$(NIR_ORT)/lib -lonnxruntime -Wl,-rpath,$(abspath $(NIR_ORT))/lib \
+bin/frame_nir_hand_viewer: tools/frame_nir_hand_viewer.cpp include/aux_button.hpp include/hand_viewer_xr.hpp src/hand_viewer_xr.o | dirs
+	$(CXX) $(CXXFLAGS) tools/frame_nir_hand_viewer.cpp src/hand_viewer_xr.o \
 		-L/opt/steamvr/bin/linuxarm64 -lopenxr_loader -Wl,-rpath,/opt/steamvr/bin/linuxarm64 -lvulkan -lpthread -o $@
+
+# SteamVR driver folder: steamvr/frame_nir_hands (manifest, input profile, default settings) plus the library.
+# openvr_driver.h: the copy under samples/hand-tracking/.work/openvr (ValveSoftware/openvr, BSD-3-Clause) or the one
+# SteamVR ships with its tools.
+OPENVR_INCLUDE ?= $(firstword $(patsubst %/openvr_driver.h,%,$(wildcard ../samples/hand-tracking/.work/openvr/headers/openvr_driver.h /opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers/openvr_driver.h)))
+HAND_DRIVER_BUILD ?= ../build-hand-driver
+NIR_DRIVER_DIR = steamvr/frame_nir_hands
+NIR_DRIVER = $(NIR_DRIVER_DIR)/bin/linuxarm64/driver_frame_nir_hands.so
+NIRHANDS_SRC = ../samples/hand-tracking/nirhands/src/pipeline.cpp ../samples/hand-tracking/nirhands/src/skeleton.cpp \
+	../samples/hand-tracking/nirhands/src/geometry.cpp ../samples/hand-tracking/nirhands/src/geometry_ops.cpp
+nir-hand-driver: $(NIR_DRIVER)
+# The executor host library is linked into a shared object, so it is built position-independent in its own tree.
+nir-hand-driver-host:
+	cmake -S .. -B $(HAND_DRIVER_BUILD) -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+	cmake --build $(HAND_DRIVER_BUILD) --parallel --target hexecutor_host
+
+$(NIR_DRIVER): src/steamvr_nir_hands_driver.cpp src/nir_hand_engine.cpp include/nir_hand_engine.hpp include/openxr_hand_joints.hpp include/hand_pose_predictor.hpp $(NIRHANDS_SRC) $(wildcard ../samples/hand-tracking/nirhands/include/nirhands/*.hpp) nir-hand-driver-host
+	@if [ -z "$(OPENVR_INCLUDE)" ]; then echo "openvr_driver.h not found; pass OPENVR_INCLUDE=DIR" >&2; exit 1; fi
+	mkdir -p $(dir $@)
+	$(CXX) -O3 -Wall -Wextra -std=c++17 -fopenmp -fPIC -shared -fvisibility=hidden \
+		-isystem $(OPENVR_INCLUDE) -Iinclude -I../samples/hand-tracking/nirhands/include -I../hexecutor/include -I$(NIR_ORT)/include \
+		src/steamvr_nir_hands_driver.cpp src/nir_hand_engine.cpp $(NIRHANDS_SRC) \
+		$(HAND_DRIVER_BUILD)/libhexecutor_host.a \
+		-L$(NIR_ORT)/lib -lonnxruntime -Wl,-rpath,$(abspath $(NIR_ORT))/lib -Wl,--no-undefined -Wl,--exclude-libs,ALL -lpthread -o $@
+
+# Headless check of the driver library with fake OpenVR host interfaces (tools/nir_hands_driver_harness.cpp).
+bin/nir_hands_driver_harness: tools/nir_hands_driver_harness.cpp include/openxr_hand_joints.hpp | dirs
+	$(CXX) -O2 -Wall -Wextra -std=c++17 -isystem $(OPENVR_INCLUDE) -Iinclude tools/nir_hands_driver_harness.cpp -ldl -lpthread -o $@
 
 GLSLC ?= glslc
 GLSLANG ?= glslangValidator

@@ -1,0 +1,7 @@
+{
+	"driver_frame_nir_hands": {
+		"enable": true,
+		"arguments": "",
+		"argumentsFile": "~/.config/frame-nir-hands/driver.args"
+	}
+}

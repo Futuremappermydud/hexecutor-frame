@@ -1,10 +1,13 @@
 #include "hand_pose_predictor.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 
 using hand_prediction::AdaptiveRigidPredictor;
+using hand_prediction::DisplaySmoother;
 using hand_prediction::Vec3;
 using Joints = AdaptiveRigidPredictor::Joints;
 
@@ -106,11 +109,47 @@ int main() {
 
     const auto anchor = predictor.predict(0);
     samePose(predictor.predict(-.01), anchor, "negative horizon was not clamped");
-    samePose(predictor.predict(.08), predictor.predict(.075), "horizon cap mismatch");
+    samePose(predictor.predict(.11), predictor.predict(.1), "horizon cap mismatch");
     samePose(predictor.predict(.067, .034), predictor.predict(.034), "custom horizon cap mismatch");
     require((predictor.predict(.080)[0] - anchor[0]).norm() > 1e-3, "motion was not extrapolated");
-    samePose(predictor.predict(.120), predictor.predict(.0375), "stale velocity did not decay");
-    samePose(predictor.predict(.160), anchor, "stale velocity did not decay to zero");
+    // Normal display ages (55-100 ms after capture) are not faded.
+    require((predictor.predict(.1)[0] - anchor[0]).norm() > (predictor.predict(.075)[0] - anchor[0]).norm(),
+            "extrapolation stalled inside the normal display age");
+    samePose(predictor.predict(.160), predictor.predict(.05), "stale velocity did not decay");
+    samePose(predictor.predict(.210), anchor, "stale velocity did not decay to zero");
+
+    // A new predictor's jump is shown as an offset that decays from the old prediction.
+    {
+        const auto old_state = std::make_shared<const AdaptiveRigidPredictor>(predictor);
+        auto updated = std::make_shared<AdaptiveRigidPredictor>(predictor);
+        require(updated->update(predictor.captureTime() + 33000000, sample(7)), "next sample rejected");
+        const std::shared_ptr<const AdaptiveRigidPredictor> new_state = updated;
+        const auto at = [](const AdaptiveRigidPredictor& p, int64_t display) {
+            return p.predict(double(display - p.captureTime()) * 1e-9);
+        };
+        constexpr double tau = .02;
+        const int64_t first = predictor.captureTime() + 60000000, frame = 8333333;
+        DisplaySmoother off;
+        samePose(off.evaluate(new_state, first, AdaptiveRigidPredictor::kMaxHorizon, 0), at(*new_state, first),
+                 "smoothing off changed the prediction");
+        DisplaySmoother smoother;
+        samePose(smoother.evaluate(old_state, first, AdaptiveRigidPredictor::kMaxHorizon, tau), at(*old_state, first),
+                 "first prediction was offset");
+        const int64_t swap = first + frame;
+        samePose(smoother.evaluate(new_state, swap, AdaptiveRigidPredictor::kMaxHorizon, tau), at(*old_state, swap),
+                 "new prediction jumped");
+        const auto jump_old = at(*old_state, swap), jump_new = at(*new_state, swap);
+        require((jump_old[8] - jump_new[8]).norm() > 1e-3, "test predictions do not differ");
+        const int64_t later = swap + 2 * frame;
+        const auto shown = smoother.evaluate(new_state, later, AdaptiveRigidPredictor::kMaxHorizon, tau);
+        const auto target = at(*new_state, later);
+        const double keep = std::exp(-2 * frame * 1e-9 / tau);
+        for (std::size_t i = 0; i < shown.size(); ++i)
+            require((shown[i] - (target[i] + (jump_old[i] - jump_new[i]) * keep)).norm() < 1e-11,
+                    "offset did not decay exponentially");
+        samePose(smoother.evaluate(old_state, later, AdaptiveRigidPredictor::kMaxHorizon, tau), shown,
+                 "switch during a decay jumped");
+    }
 
     const auto after_gap = sample(7);
     require(predictor.update(predictor.captureTime() + AdaptiveRigidPredictor::kResetGapNs + 1, after_gap),
