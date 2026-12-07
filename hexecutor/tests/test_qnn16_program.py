@@ -34,6 +34,7 @@ def build(tmp):
     so = Path(tmp) / "libq16host.so"
     native = REPO / "hexecutor/native/qnn16"
     subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", f"-I{native}",
+                    *(["-Dsection(x)="] if sys.platform == "darwin" else []),
                     str(native / "program.c"), str(native / "exec.c"), str(native / "reference.c"),
                     str(native / "qnn16_f32.c"),
                     str(native / "qnn16_hvx.c"),

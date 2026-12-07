@@ -17,9 +17,10 @@ the same way: per output tile, its activation tiles then one temporary per outpu
 With the constant pool, it also marks the Welford partials whose weights are the
 reciprocal counts 1 / (i + 1) (p[0] = 1), which lets the DSP use a closed form.
 
-Usage: qnn16_scratch.py IN.q16p OUT.q16p [CONSTANTS.q16c]
+Usage: qnn16_scratch.py [OPTIONS] IN.q16p OUT.q16p [CONSTANTS.q16c]
 """
-import sys
+import argparse
+
 import numpy as np
 
 BLOCK = 2048
@@ -204,20 +205,112 @@ class Program:
             return kg * ng + ng * fb * ((fh + 7) // 8) * ((fw + 3) // 4), 1
         if kind not in (K["CONV3X3"], K["CONV3X3_S2"]):
             return 0, 0
-        x, out = self.tensors[int(o[1])], self.tensors[int(o[4])]
-        if x[0] or out[0]:
+        x, w, fi, out = (self.tensors[int(o[j])] for j in (1, 2, 3, 4))
+        if x[0] or out[0] or w[0] != 1 or int(w[2]) % BLOCK or fi[0] != 1 or int(o[5]) not in (1, 2):
             return 0, 0
         ob, oh, ow, oc = (int(v) for v in out[6:10])
         fb, fh, fw, fc = (int(v) for v in out[10:14])
-        # The output may be a view of fewer rows/columns than its blocks hold, within the same tile grid.
-        if (fb, fc) != (ob, oc) or -(-fh // 8) != -(-oh // 8) or -(-fw // 4) != -(-ow // 4) or \
-                any(out[14:18]) or oc % 32:
+        # The output may be a view of fewer rows, columns or channels than its blocks hold, within the same tile grid.
+        if (fb != ob or -(-fh // 8) != -(-oh // 8) or -(-fw // 4) != -(-ow // 4) or
+                fc % 32 or fc // 32 != (oc + 31) // 32 or any(out[14:18]) or not (ob and oh and ow and oc)):
             return 0, 0
-        tiles = ob * -(-oh // 8) * -(-ow // 4)  # partial last tiles are staged whole
+        out_blocks = self.words[int(out[4]):int(out[4]) + int(out[5])]
+        if np.any(out_blocks == NONE):
+            return 0, 0
         groups = (int(o[6]) + 31) // 32 if kind == K["CONV3X3"] else int(x[9]) // 128
-        return tiles * groups * 9, groups * 9
+        if not groups or int(x[6]) != ob or int(x[14]) or int(x[17]):
+            return 0, 0
+        if kind == K["CONV3X3_S2"]:
+            if int(x[9]) != groups * 128 or int(x[7]) < oh + 1 or int(x[8]) < ow + 1:
+                return 0, 0
+        elif int(x[9]) > groups * 32 or int(x[9]) + 31 < groups * 32 or int(x[7]) != oh + 2 or int(x[8]) != ow + 2:
+            return 0, 0
+        k_tiles = groups * 9
+        ng = fc // 32
+        tiles = ob * -(-oh // 8) * -(-ow // 4)  # partial last tiles are staged whole
+        full_spatial = ob * (oh // 8) * (ow // 4)
+        temp_total = (tiles - full_spatial) * ng + (full_spatial if oc % 32 else 0)
+        per_tile = k_tiles + (ng if (oh % 8 or ow % 4) else (1 if oc % 32 else 0))
+        return tiles * k_tiles + temp_total, per_tile
 
-    def assign(self):
+    def direct_pointwise(self, i):
+        o = self.ops[i]
+        if o[0] != K["CONV_U16"] or o[5] != 1 or o[6] != 1:
+            return False
+        x, w, fi, out = (self.tensors[t] for t in o[1:5])
+        if x[0] or out[0] or w[0] != 1 or fi[0] != 1 or w[2] % 1024 or fi[2] % 256:
+            return False
+        if x[10] != 1 or out[10] != 1 or any(x[14:18]) or any(out[14:18]):
+            return False
+        if (tuple(x[11:13]) != tuple(out[11:13]) or x[13] != o[7] or
+                tuple(out[6:10]) != tuple(out[10:14]) or out[9] != o[8] or out[7] % 8 or out[8] % 4):
+            return False
+        return all(np.all(self.words[int(t[4]):int(t[4]) + int(t[5])] != NONE) for t in (x, out))
+
+    def convolution_order(self, lead_pointwise=False):
+        """Bring independent W8A16 convolutions together before assigning scratch."""
+        lookahead = 15 if lead_pointwise else 12
+        simple = {K[name] for name in ("COPY", "FORMAT", "INPUT_PAD_U16", "OUTPUT_U16",
+                                      "RESIZE_NEAREST", "LINCLIP_U16", "S2D", "CONV_U16")}
+
+        def footprint(o):
+            kind, x, y, z, out = map(int, o[:5])
+            if kind == K["FILL"]:
+                start, count = map(int, o[5:7])
+                return set(), set(map(int, self.words[start:start + count] // BLOCK))
+            if kind not in simple:
+                return None
+            if any(tid != NONE and self.tensors[tid][0] not in (0, 1) for tid in (x, y, z, out)):
+                return None
+            reads = {int(block) for tid in (x, y, z) if tid != NONE for block in self.blocks(tid)[0]}
+            writes = set() if out == NONE else set(map(int, self.blocks(out)[0]))
+            return reads, writes
+
+        # These footprints describe persistent data. Staging addresses are
+        # assigned after reordering, with liveness recomputed for the new order.
+        regions = [footprint(o) for o in self.ops]
+
+        def independent(a, b):
+            if regions[a] is None or regions[b] is None:
+                return False
+            ar, aw = regions[a]
+            br, bw = regions[b]
+            return not (aw & (br | bw) or bw & ar)
+
+        def conv(index):
+            o = self.ops[index]
+            return o[0] == K["CONV_U16"] and o[5] == 3
+
+        order = list(range(self.nops))
+        i = 0
+        while i + 1 < self.nops:
+            if not (conv(order[i]) or (lead_pointwise and self.direct_pointwise(order[i]))):
+                i += 1
+                continue
+            count = 1
+            while count < 4 and i + count < self.nops:
+                at = i + count
+                for candidate in range(at, min(at + lookahead, self.nops)):
+                    member = order[candidate]
+                    if conv(member) and all(independent(member, k) for k in order[i:candidate]):
+                        break
+                else:
+                    break
+                order.insert(at, order.pop(candidate))
+                count += 1
+            i += count
+        return order
+
+    def clear_staging(self):
+        """Drop earlier staging assignments before computing liveness."""
+        for i in range(self.nops):
+            kind = int(self.ops[i][0])
+            if kind in STAGE:
+                at = 5 + STAGE[kind][0]
+                self.ops[i][at] = self.ops[i][at + 1] = 0
+
+    def assign(self, overlap_convolutions=False, lead_pointwise=False):
+        self.clear_staging()
         free = self.free_before()
         words = list(self.words)
         report = []
@@ -232,14 +325,66 @@ class Program:
                 start = np.flatnonzero(run == n)
                 idx = np.arange(start[0], start[0] + n) if len(start) else np.zeros(0, np.int64)
             # Fewer blocks than the whole operation needs: the DSP stages a few output tiles at a time.
-            n = min(n, len(idx) // per_tile * per_tile)
+            n = n if len(idx) >= n else len(idx) // per_tile * per_tile
             report.append((i, n, per_tile, len(idx)))
             at = 5 + STAGE[int(self.ops[i][0])][0]
             self.ops[i][at] = len(words) if n else 0
             self.ops[i][at + 1] = n
             words.extend(int(b) * BLOCK for b in idx[:n])
         self.words = np.array(words, np.uint32)
+        if overlap_convolutions:
+            self.place_convolution_groups(free, lead_pointwise)
         return report
+
+    def place_convolution_groups(self, free, lead_pointwise=False):
+        """Keep the staging ranges of adjacent independent W8A16 convolutions disjoint."""
+        def region(i, first=False):
+            o = self.ops[i]
+            pointwise = first and lead_pointwise and self.direct_pointwise(i)
+            if o[0] != K["CONV_U16"] or (o[5] != 3 and not pointwise):
+                return None
+            needed, _ = self.need(i)
+            start, count = map(int, o[10:12])
+            if not needed or count < needed:
+                return None
+            reads = {int(block) for tensor in o[1:4] for block in self.blocks(tensor)[0]}
+            writes = set(map(int, self.blocks(o[4])[0]))
+            if pointwise and reads & writes:
+                return None
+            return reads, writes, start, 0 if pointwise else count
+
+        i = 0
+        while i + 1 < self.nops:
+            first = region(i, first=True)
+            if first is None:
+                i += 1
+                continue
+            reads, writes, start, count = first
+            ranges = [(start, count)]
+            available = free[i]
+            needed = count
+            for j in range(i + 1, min(i + 4, self.nops)):
+                member = region(j)
+                if member is None:
+                    break
+                r, w, start, count = member
+                if writes & (r | w) or w & reads:
+                    break
+                common = available & free[j]
+                if np.count_nonzero(common) < needed + count:
+                    break
+                available = common
+                reads |= r
+                writes |= w
+                ranges.append((start, count))
+                needed += count
+            if len(ranges) > 1:
+                offsets = np.flatnonzero(available)[:needed] * BLOCK
+                cursor = 0
+                for start, count in ranges:
+                    self.words[start:start + count] = offsets[cursor:cursor + count]
+                    cursor += count
+            i += len(ranges)
 
     def mark_welford(self, constants):
         """Set p[0] = 1 on WELFORD_PARTIAL operations whose weights are exactly 1 / (i + 1)."""
@@ -285,20 +430,31 @@ class Program:
 
 
 def main():
-    src, dst = sys.argv[1:3]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src")
+    parser.add_argument("dst")
+    parser.add_argument("constants", nargs="?")
+    parser.add_argument("--overlap-convolutions", action="store_true",
+                        help="reserve disjoint staging for independent W8A16 3x3 convolutions")
+    parser.add_argument("--schedule-convolutions", action="store_true",
+                        help="group nearby independent W8A16 3x3 convolutions and reserve disjoint staging")
+    parser.add_argument("--lead-pointwise", action="store_true",
+                        help="lead a convolution overlap group with an independent direct W8A16 1x1")
+    args = parser.parse_args()
+    src, dst = args.src, args.dst
     p = Program(open(src, "rb").read())
-    for i in range(p.nops):  # drop earlier assignments
-        if int(p.ops[i][0]) in STAGE:
-            at = 5 + STAGE[int(p.ops[i][0])][0]
-            p.ops[i][at] = p.ops[i][at + 1] = 0
-    report = p.assign()
+    p.clear_staging()
+    if args.schedule_convolutions or args.lead_pointwise:
+        p.ops = p.ops[p.convolution_order(args.lead_pointwise)].copy()
+    report = p.assign(overlap_convolutions=args.overlap_convolutions or args.schedule_convolutions or args.lead_pointwise,
+                      lead_pointwise=args.lead_pointwise)
     none = [r for r in report if not r[1]]
     print(f"{len(report)} staged convolutions, {len(none)} without staging blocks; "
           f"fewest output tiles per pass {min((r[1] // r[2] for r in report), default=0)}")
     for r in none[:20]:
         print(f"  op {r[0]}: needs {r[2]} per output tile, free {r[3]}")
-    if len(sys.argv) > 3:
-        marked, total = p.mark_welford(open(sys.argv[3], "rb").read())
+    if args.constants:
+        marked, total = p.mark_welford(open(args.constants, "rb").read())
         print(f"{marked} of {total} Welford partials use reciprocal counts")
     open(dst, "wb").write(p.serialize())
 
