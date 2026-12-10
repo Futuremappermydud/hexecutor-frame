@@ -85,7 +85,8 @@ int q16_a8_op_ok(const Q16Program *p, const Q16Op *o) {
         return tile.c == full.c && o->p[3] <= full.b && tile.b <= full.b - o->p[3];
     }
     case Q16_OUTPUT_U8: {
-        if (o->p[0] >= h->outputs || !is_u8(p, o->x) || o->p[5] > 255u || !positive_f32_bits(o->p[4]))
+        if (o->p[0] >= h->outputs || !is_u8(p, o->x) || o->p[5] > 255u || !positive_f32_bits(o->p[4]) ||
+            p->io[h->inputs + o->p[0]].reserved[0])
             return 0;
         return io_fits(p->tensors[o->x].dims, p->io[h->inputs + o->p[0]].dims, o->p[3], o->p[1], o->p[2]);
     }

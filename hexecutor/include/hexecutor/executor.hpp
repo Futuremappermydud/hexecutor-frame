@@ -15,6 +15,9 @@ struct TensorSpec {
     std::string name;
     ScalarType type;
     std::vector<size_t> shape;
+    // u16 QNN16 outputs (Q16_IO_RAW_U16): value = (code - zero_point) * scale, as the DSP would compute it.
+    float scale = 0.f;
+    int32_t zero_point = 0;
     size_t bytes() const;
 };
 struct Buffer {
@@ -103,6 +106,12 @@ class Session {
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
     std::vector<Bytes> run(const std::vector<Buffer> &inputs, size_t program_index = 0);
+    // As run(), without copying the outputs: consume() gets read-only views of the outputs in the DSP exchange
+    // memory, valid only during the call (the session stays locked). That memory is mapped write-combine, so
+    // CPU reads are uncached: read each byte once, with wide loads, rather than copying it first. QNN16
+    // sessions only; other backends pass views of copies.
+    void run_view(const std::vector<Buffer> &inputs, size_t program_index,
+                  const std::function<void(const std::vector<Buffer> &outputs)> &consume);
     const ExecutionProfile &profile() const;
     void reset_state();
     size_t state_bytes() const;

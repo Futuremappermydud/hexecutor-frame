@@ -134,8 +134,9 @@ void Program::validate() const {
                 "invalid tensor backend I/O count");
         for (const auto *group : {&inputs, &outputs})
             for (const auto &spec : *group)
-                require(spec.type == ScalarType::f32 || spec.type == ScalarType::i32,
-                        "tensor backend requires float32 or int32 I/O");
+                require(spec.type == ScalarType::f32 || spec.type == ScalarType::i32 ||
+                            (backend == Backend::qnn16_f16 && group == &outputs && spec.type == ScalarType::u16),
+                        "tensor backend requires float32 or int32 I/O (QNN16 outputs may be raw u16)");
     }
     for (const auto *group : {&inputs, &outputs}) {
         std::vector<std::string> names;
@@ -305,10 +306,29 @@ Program load_qnn16_program(const std::filesystem::path &image,
         const auto &d = q.io[i].dims;
         bool input = i < q.header->inputs;
         auto &group = input ? p.inputs : p.outputs;
+        const bool raw = !input && q.io[i].reserved[0] == Q16_IO_RAW_U16;
         group.push_back({std::string(input ? "input" : "output") + std::to_string(group.size()),
-                         ScalarType::f32,
+                         raw ? ScalarType::u16 : ScalarType::f32,
                          {d.b, d.h, d.w, d.c}});
     }
+    // Raw U16 outputs: one encoding per output, taken from its Q16_OUTPUT_U16 ops (all must agree).
+    std::vector<bool> seen(p.outputs.size(), false);
+    for (uint32_t i = 0; i < q.header->ops; i++) {
+        const Q16Op &o = q.ops[i];
+        if (o.kind != Q16_OUTPUT_U16 || o.p[0] >= p.outputs.size() || p.outputs[o.p[0]].type != ScalarType::u16)
+            continue;
+        auto &t = p.outputs[o.p[0]];
+        float scale;
+        std::memcpy(&scale, &o.p[4], sizeof scale);
+        require(!seen[o.p[0]] || (t.scale == scale && t.zero_point == int32_t(o.p[5])),
+                "raw U16 output " + std::to_string(o.p[0]) + " has more than one encoding");
+        t.scale = scale;
+        t.zero_point = int32_t(o.p[5]);
+        seen[o.p[0]] = true;
+    }
+    for (size_t i = 0; i < p.outputs.size(); i++)
+        require(p.outputs[i].type != ScalarType::u16 || seen[i], "raw U16 output " + std::to_string(i) +
+                " has no OUTPUT_U16 op");
     p.validate();
     return p;
 }
@@ -881,6 +901,31 @@ struct Session::Impl {
         return out;
     }
     std::vector<Bytes> run_qnn16(const std::vector<Buffer> &values, size_t index) {
+        std::vector<Bytes> out;
+        submit_qnn16(values, index, [&](const std::vector<Buffer> &views) {
+            for (const auto &v : views) {
+                const auto *b = static_cast<const uint8_t *>(v.data);
+                out.emplace_back(b, b + v.bytes);
+            }
+        });
+        return out;
+    }
+    void run_view(const std::vector<Buffer> &values, size_t program_index,
+                  const std::function<void(const std::vector<Buffer> &)> &consume) {
+        require(!closed && transport && memory, "session is closed");
+        require(program_index < programs.size(), "program index out of range");
+        if (program.backend != Backend::qnn16_f16) {
+            const auto out = run(values, program_index);
+            std::vector<Buffer> views;
+            for (const auto &o : out) views.push_back({o.data(), o.size()});
+            consume(views);
+            return;
+        }
+        auto guard = transport->lock();
+        submit_qnn16(values, program_index, consume);
+    }
+    void submit_qnn16(const std::vector<Buffer> &values, size_t index,
+                      const std::function<void(const std::vector<Buffer> &)> &consume) {
         const auto &q = q16[index];
         const auto &p = programs[index];
         const auto *h = q.header;
@@ -918,13 +963,13 @@ struct Session::Impl {
         profile.op_cycles.resize(std::min(h->ops, profile_limit));
         std::memcpy(profile.op_cycles.data(), arena + Q16P_PROFILE_OFFSET,
                     profile.op_cycles.size() * sizeof(uint64_t));
-        std::vector<Bytes> out;
+        std::vector<Buffer> views;
         for (size_t i = 0; i < p.outputs.size(); i++) {
             const auto &io = q.io[h->inputs + i];
-            out.emplace_back(exchange + io.offset, exchange + io.offset + io.bytes);
+            views.push_back({exchange + io.offset, io.bytes});
         }
+        consume(views);
         check_guards();
-        return out;
     }
     /* After every worker exit, not only the last: each wake leases VTCM again
      * and overwrites the snapshot, so a missed check could not be redone later. */
@@ -1081,6 +1126,10 @@ Session::Session(std::vector<Program> ps, Artifacts a)
 Session::~Session() = default;
 std::vector<Bytes> Session::run(const std::vector<Buffer> &values, size_t index) {
     return impl_->run(values, index);
+}
+void Session::run_view(const std::vector<Buffer> &values, size_t index,
+                       const std::function<void(const std::vector<Buffer> &)> &consume) {
+    impl_->run_view(values, index, consume);
 }
 const ExecutionProfile &Session::profile() const { return impl_->profile; }
 void Session::reset_state() { impl_->reset_state(); }

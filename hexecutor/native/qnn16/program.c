@@ -496,7 +496,8 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
         return is_f32(p, o->out) && o->p[0] < h->inputs && o->p[3] <= p->io[o->p[0]].dims.b &&
                TO.dims.b <= p->io[o->p[0]].dims.b - o->p[3] && p->io[o->p[0]].dims.c == TO.dims.c;
     case Q16_OUTPUT: {
-        if (o->p[0] >= h->outputs || !(is_f32(p, o->x) || is_f16(p, o->x)))
+        if (o->p[0] >= h->outputs || !(is_f32(p, o->x) || is_f16(p, o->x)) ||
+            p->io[h->inputs + o->p[0]].reserved[0] == Q16_IO_RAW_U16)
             return 0;
         return io_tile_fits(TX.dims, p->io[h->inputs + o->p[0]].dims, o);
     }
@@ -766,8 +767,9 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
     p->io = (const Q16Io *)(b + h->io_offset);
     for (uint32_t i = 0; i < h->inputs + h->outputs; i++) {
         const Q16Io *io = &p->io[i];
-        if (!elements64(io->dims) || io->bytes != elements64(io->dims) * 4u || (io->offset & 127u) ||
-            !span(io->offset, io->bytes, h->exchange_bytes) || io->reserved[0] || io->reserved[1])
+        const int raw = i >= h->inputs && io->reserved[0] == Q16_IO_RAW_U16;
+        if (!elements64(io->dims) || io->bytes != elements64(io->dims) * (raw ? 2u : 4u) || (io->offset & 127u) ||
+            !span(io->offset, io->bytes, h->exchange_bytes) || (io->reserved[0] && !raw) || io->reserved[1])
             return Q16_RANGE;
     }
     for (uint32_t i = 0; i < h->tensors; i++) {

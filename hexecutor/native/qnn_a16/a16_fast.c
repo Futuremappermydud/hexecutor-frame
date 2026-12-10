@@ -719,6 +719,7 @@ typedef struct {
     const Q16Tensor *X;
     const uint32_t *xb;
     float *dst; /* batch and origin applied: pixel (y, x) at dst + (y * W + x) * C */
+    uint16_t *rdst; /* Q16_IO_RAW_U16 outputs: the same, in U16 codes */
     uint32_t W, C, xnw, xnc, items;
     HVX_Vector vmh, vml, vadj, vzp;
 } OutJob;
@@ -914,6 +915,62 @@ Q16_PW_SECTION static void out_row_stream(void *ctx, uint32_t part, uint32_t par
     }
 }
 
+/* Q16_IO_RAW_U16: a Crouton vector holds two pixels' 32 channels interleaved (pixel 0 in even halfwords);
+ * vdeal puts pixel 0's codes in bytes 0..63 and pixel 1's in bytes 64..127. */
+static inline HVX_Vector raw_pixel(HVX_Vector v, uint32_t k) {
+    const HVX_Vector d = Q6_Vh_vdeal_Vh(v);
+    return k ? Q6_V_vror_VR(d, 64) : d;
+}
+
+/* Any padding: one masked store per pixel and channel group. */
+static void raw_task(void *ctx, uint32_t part, uint32_t parts) {
+    const OutJob *j = ctx;
+    const Q16Tensor *X = j->X;
+    const uint32_t groups = (X->dims.c + 31u) / 32u, pairs = (X->dims.w + 1u + (X->padding.w & 1u)) / 2u;
+    for (uint32_t it = part; it < j->items; it += parts) {
+        const uint32_t g = it % groups, rp = it / groups, y = rp / pairs, pr = rp % pairs;
+        const uint32_t fy = y + X->padding.h, fxp = X->padding.w / 2u + pr;
+        const uint32_t n = X->dims.c - 32u * g < 32u ? X->dims.c - 32u * g : 32u;
+        const uint32_t off = j->xb[((fy / 8u) * j->xnw + (2u * fxp) / 4u) * j->xnc + g + X->padding.c / 32u];
+        const HVX_Vector v = off == Q16P_NONE ? Q6_V_vzero()
+                                              : *(const HVX_Vector *)(j->e->vtcm + off + (fy & 7u) * 256u + (fxp & 1u) * 128u);
+        for (uint32_t k = 0; k < 2u; k++) {
+            const int32_t x = (int32_t)(2u * fxp + k) - (int32_t)X->padding.w;
+            if (x < 0 || x >= (int32_t)X->dims.w)
+                continue;
+            put_bytes((uint8_t *)(j->rdst + ((size_t)y * j->W + (uint32_t)x) * j->C + 32u * g), raw_pixel(v, k), 2u * n);
+        }
+    }
+}
+
+/* Even padding.w: each row streamed with aligned stores (masked at the row ends). */
+Q16_PW_SECTION static void raw_row_stream(void *ctx, uint32_t part, uint32_t parts) {
+    const OutJob *j = ctx;
+    const Q16Tensor *X = j->X;
+    const uint32_t groups = (X->dims.c + 31u) / 32u;
+    const uint32_t last_bytes = (X->dims.c - 32u * (groups - 1u)) * 2u;
+    for (uint32_t y = part; y < X->dims.h; y += parts) {
+        const uint32_t fy = y + X->padding.h;
+        const uint32_t *blocks = j->xb + (fy / 8u) * j->xnw * j->xnc + X->padding.c / 32u;
+        const uint8_t *vtcm = j->e->vtcm + (fy & 7u) * 256u;
+        OutStream s;
+        out_stream_init(&s, (uint8_t *)(j->rdst + (size_t)y * j->W * j->C));
+        for (uint32_t x = 0; x < X->dims.w; x += 2u) {
+            const uint32_t fx = x + X->padding.w;
+            const uint32_t *blk = blocks + (fx / 4u) * j->xnc;
+            const uint32_t px_off = (fx & 2u) * 64u;
+            const uint32_t npx = x + 1u < X->dims.w ? 2u : 1u;
+            for (uint32_t k = 0; k < npx; k++)
+                for (uint32_t g = 0; g < groups; g++) {
+                    const uint32_t off = blk[g];
+                    const HVX_Vector v = off == Q16P_NONE ? Q6_V_vzero() : *(const HVX_Vector *)(vtcm + off + px_off);
+                    out_stream_push(&s, raw_pixel(v, k), g + 1u == groups ? last_bytes : 64u);
+                }
+        }
+        out_stream_flush(&s);
+    }
+}
+
 static int output_fast(Q16Exec *e, const Q16Op *o) {
     const Q16Program *p = e->program;
     const Q16Tensor *X = &p->tensors[o->x];
@@ -934,8 +991,9 @@ static int output_fast(Q16Exec *e, const Q16Op *o) {
     j.xb = p->words + X->block_first;
     j.W = io->dims.w;
     j.C = io->dims.c;
-    j.dst = (float *)(e->exchange + io->offset) +
-            (((size_t)o->p[3] * io->dims.h + o->p[1]) * io->dims.w + o->p[2]) * io->dims.c;
+    const size_t origin = (((size_t)o->p[3] * io->dims.h + o->p[1]) * io->dims.w + o->p[2]) * io->dims.c;
+    j.dst = (float *)(e->exchange + io->offset) + origin;
+    j.rdst = (uint16_t *)(e->exchange + io->offset) + origin;
     j.xnw = (X->full.w + 3u) / 4u;
     j.xnc = (X->full.c + 31u) / 32u;
     const uint32_t m = (o->p[4] & 0x7fffffu) | 0x800000u;
@@ -945,6 +1003,10 @@ static int output_fast(Q16Exec *e, const Q16Op *o) {
     j.vzp = splat_w(o->p[5]);
     const uint32_t pairs = (X->dims.w + 1u + (X->padding.w & 1u)) / 2u;
     j.items = X->dims.h * pairs * ((X->dims.c + 31u) / 32u);
+    if (io->reserved[0] == Q16_IO_RAW_U16) {
+        run(e, (X->padding.w & 1u) ? raw_task : raw_row_stream, &j);
+        return 1;
+    }
     Q16Task task = out_task;
     if (!(X->padding.w & 1u)) {
         if (j.C <= 16u)

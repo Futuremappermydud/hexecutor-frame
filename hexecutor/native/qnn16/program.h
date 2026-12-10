@@ -173,11 +173,14 @@ typedef struct {
     uint32_t reserved[2];
 } Q16Tensor; /* 80 bytes */
 
-/* External float32 tensor: compact NHWC at `offset` in the exchange area. */
+/* External float32 tensor: compact NHWC at `offset` in the exchange area. reserved[0] of an output may be
+ * Q16_IO_RAW_U16: the output is then written only by Q16_OUTPUT_U16 ops, as the raw U16 codes (2 bytes per
+ * element, `bytes` = elements * 2); the host dequantizes ((code - zero point) * scale, the ops' p5/p4). */
 typedef struct {
     Qnn16Shape dims;
     uint32_t offset, bytes, reserved[2];
 } Q16Io; /* 32 bytes */
+#define Q16_IO_RAW_U16 1u
 
 typedef struct {
     uint32_t kind, x, y, z, out, p[11];

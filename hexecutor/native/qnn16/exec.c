@@ -1727,6 +1727,17 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
         memcpy(&scale, &o->p[4], sizeof scale);
         if (gather(e, src, o->x))
             return Q16_SHAPE;
+        if (io->reserved[0] == Q16_IO_RAW_U16) {
+            uint16_t *raw = (uint16_t *)(e->exchange + io->offset);
+            for (uint32_t b = 0; b < tile.b; b++)
+                for (uint32_t y = 0; y < tile.h; y++) {
+                    size_t offset = (((size_t)(b + o->p[3]) * io->dims.h + y + o->p[1]) *
+                                     io->dims.w + o->p[2]) * io->dims.c;
+                    memcpy(raw + offset, src, (size_t)tile.w * tile.c * sizeof(uint16_t));
+                    src += (size_t)tile.w * tile.c;
+                }
+            break;
+        }
         for (uint32_t b = 0; b < tile.b; b++)
             for (uint32_t y = 0; y < tile.h; y++) {
                 size_t offset = (((size_t)(b + o->p[3]) * io->dims.h + y + o->p[1]) *
