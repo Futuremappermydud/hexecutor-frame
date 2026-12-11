@@ -1824,6 +1824,56 @@ void V12Heads::Impl::hand(Work& w, int n, const V12HeadsInputs& in, const V12Hea
         }
         if (out.disparity_hm) out.disparity_hm[size_t(n) * J + j] = disp_hm[j];
     }
+    if (out.joint_tokens) {
+        std::memcpy(out.joint_tokens + size_t(n) * J * D, tok_cur, sizeof(float) * J * D);
+    }
+    if (out.profile) {
+        std::memcpy(out.profile + size_t(n) * 33, profile, sizeof(float) * 33);
+    }
+    if (out.vis_max || out.rel_feats) {
+        // vis0/vis1 match T1 visibility_logit / visibility_logit_1 when vis_decode is active;
+        // otherwise fall back to sigmoid(out.visibility_logit).
+        const float sv_f = stereo ? 1.f : 0.f;
+        for (int j = 0; j < J; ++j) {
+            const float v0 = c.vis_decode ? vis0[j] : sigmoid(out.visibility_logit[size_t(n) * J + j]);
+            const float v1 = c.vis_decode ? vis1[j] : (v0 * sv_f);
+            if (out.vis_max) out.vis_max[size_t(n) * J + j] = stereo ? std::max(v0, v1) : v0;
+            if (out.rel_feats) {
+                float* rf = out.rel_feats + (size_t(n) * J + j) * 8;
+                rf[0] = v0;
+                rf[1] = v1;
+                rf[2] = conf0[j];
+                rf[3] = conf1[j];
+                rf[4] = clampf(sat0[j], 0.f, 1.f);
+                rf[5] = clampf(sat1[j], 0.f, 1.f);
+                rf[6] = 0.5f;
+                rf[7] = 0.5f + 0.5f * sv_f;
+            }
+        }
+    }
+    if (out.cand_3d && need_c3d) {
+        std::memcpy(out.cand_3d + size_t(n) * J * KK * 3, &cand3d[0][0][0], sizeof(float) * J * KK * 3);
+    }
+    if (out.cand_probs) {
+        for (int j = 0; j < J; ++j) {
+            float mx = NEG_INF;
+            for (int q = 0; q < KK; ++q) mx = std::max(mx, cd.score[j][q]);
+            float sum = 0.f;
+            float* dst = out.cand_probs + (size_t(n) * J + j) * KK;
+            for (int q = 0; q < KK; ++q) {
+                const float e = cd.valid[j][q] ? std::exp(cd.score[j][q] - mx) : 0.f;
+                dst[q] = e;
+                sum += e;
+            }
+            const float inv = sum > 1e-12f ? (1.f / sum) : 0.f;
+            for (int q = 0; q < KK; ++q) dst[q] *= inv;
+        }
+    }
+    if (out.cand_valid) {
+        uint8_t* dst = out.cand_valid + size_t(n) * J * KK;
+        for (int j = 0; j < J; ++j)
+            for (int q = 0; q < KK; ++q) dst[j * KK + q] = cd.valid[j][q] ? 1 : 0;
+    }
 }
 
 // ------------------------------------------------------------------------------------------ threading

@@ -18,6 +18,7 @@
 // the caller's thread is worker 0).
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -43,6 +44,14 @@ struct V12HeadsOutputs {
     float* disparity_hm = nullptr;          // [N,21]     (optional)
     float* hand_existence_logit = nullptr;  // [N]        (optional)
     float* correct_side_logit = nullptr;    // [N]        (optional)
+    // Optional V12 temporal (Causal Pillar 2) & Peak-Union Crop outputs:
+    float* joint_tokens = nullptr;          // [N,21,D]   (D=96, optional)
+    float* profile = nullptr;               // [N,33]     (optional)
+    float* vis_max = nullptr;               // [N,21]     max(vis0, vis1) when stereo else vis0 (optional)
+    float* rel_feats = nullptr;             // [N,21,8]   (vis0,vis1,conf0,conf1,sat0,sat1,0.5,0.5+0.5*sv) (optional)
+    float* cand_3d = nullptr;               // [N,21,9,3] model-frame candidate 3D coords (optional)
+    float* cand_probs = nullptr;            // [N,21,9]   softmax candidate probabilities (optional)
+    uint8_t* cand_valid = nullptr;          // [N,21,9]   1 if valid stereo pair else 0 (optional)
 };
 
 struct V12HeadsInputs {

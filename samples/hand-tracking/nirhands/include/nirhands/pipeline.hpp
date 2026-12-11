@@ -54,13 +54,18 @@ std::vector<Detection> decode_view(const float* maps, int h, int w, int image_w,
 // 4x4 pixel unshuffle into channels 0..15, the 8 static fisheye geometry channels (detector_geometry) into 16..23,
 // zeros in 24..31. Geometry and output use the same channel order.
 constexpr int kRepDetInChannels = 32, kRepDetGeomChannels = 8;
-void detector_input_repdet(const Image& view, int size, const float* geometry, float* out, bool nhwc = false);
+void detector_input_repdet(const Image& view, int size, const float* geometry, float* out,
+                           bool nhwc = false, bool include_sat = false);
 // detector.geometry_maps: eight channels for a raw image_w x image_h view of camera.
 std::vector<float> detector_geometry(const KbCamera& camera, int image_w, int image_h, int grid, bool nhwc = false);
 // detector._decode_shared: class-agnostic [5,h,w] maps (heat, dx, dy, log radius_n, log distance_m), depth-aware
 // suppression. Detections have side -1, highest score first.
 std::vector<Detection> decode_view_shared(const float* maps, int h, int w, int image_w, int image_h, double threshold,
                                           int top_k, double merge_fraction = 0.25);
+// detector.decode_view (15-ch RepDet-V6 hybrid: L+R depth-aware cross-side NMS + Shared fallback).
+std::vector<Detection> decode_view_hybrid(const float* maps, int h, int w, int image_w, int image_h, double threshold,
+                                          int top_k = 4, double merge_fraction = 0.6,
+                                          double cross_side_merge_fraction = 0.35);
 struct SeedConfig {
     double max_ray_gap_m = 0.04, depth_lo = 0.08, depth_hi = 1.3, max_distance_ratio = 0.6;
     double side_mismatch_cost_m = 0.02, dedupe_m = 0.06, single_view_threshold = 0.3;
@@ -92,7 +97,9 @@ struct Geometry {
     double off_axis[2] = {0.0, 0.0};
 };
 struct Sample {
-    std::vector<float> input;  // [2,S,S] robust-normalized network input, slot 1 zero when mono
+    std::vector<float> input;     // [2,S,S] robust-normalized network input, slot 1 zero when mono
+    std::vector<uint8_t> raw_crop;  // [2,S,S] mirrored pre-norm uint8 crop (slot 1 zero when mono)
+    std::vector<uint8_t> valid;     // [2,S,S] mirrored valid mask 0/1 (slot 1 zero when mono)
     bool second_valid = false;
     Geometry geometry;
 };
@@ -101,6 +108,8 @@ Sample build_sample(const std::array<Image, 2>& images, const Rig& rig, const Ve
 // Raw crop and valid mask of one view (diagnostics/tests): resample through a virtual camera.
 void resample(const VirtualCamera& v, const Image& image, const KbCamera& camera, uint8_t* crop, uint8_t* valid);
 Joints decode_prediction(const Geometry& g, const float* keypoints, const float* disparity);
+// Transform a canonical model-frame 3D point (as produced inside V12Heads, e.g. cand_3d) into world/head frame.
+Vec3 model_point_to_world(const Geometry& g, const float* p_model);
 
 // ---- temporal skeleton models (TemporalSkeletonHandNet, export_nirhands_onnx.py arch "temporal_skeleton") ----
 // Recurrent state of one track. A default-constructed state is a new track: zero memory, no prior, no running
@@ -158,13 +167,32 @@ public:
     // NHWC input directly. Maps are always NCHW.
     void detect(const float* input, std::vector<float>& maps, bool input_nhwc = false);
     bool detector_agnostic() const;
+    bool detector_hybrid() const;
+    bool detector_use_sat() const;
     bool detector_accepts_nhwc() const;
     // True when an independent CPU detector is paired with DSP keypoints.
     bool cpu_detector() const;
-    int detector_out_channels() const;  // 10 or 5
+    int detector_out_channels() const;  // 10, 5, or 15
     int detector_grid() const;          // input spatial size: S (legacy) or S/4 (RepDet)
-    // The keypoint program returns correct_side_logit (heads.onnx output; split_v9_opt_v2 batched calls only).
+    double detector_threshold() const;            // manifest override or -1
+    double detector_candidate_threshold() const;  // manifest override or -1
+    double detector_single_view_threshold() const;  // manifest override or -1
+    // The keypoint program returns correct_side_logit (split_v9_opt_v2 / split_v10_opt batched calls).
     bool has_side_logit() const;
+    // The keypoint program returns trained hand_existence_logit (split_v10_opt batched calls).
+    bool has_exist_logit() const;
+    // V12 Peak-Union crop, Causal Pillar 2, and Soft 1-Euro angle filter support.
+    bool peak_union_crop() const;
+    bool has_causal_p2() const;
+    bool soft_angle_filter() const;
+    double soft_vis_floor() const;
+    double soft_vis_ceil() const;
+    // Causal Pillar 2 single-hand step (when has_causal_p2() is true).
+    Joints step_causal_p2(const Joints& joints_world, const std::array<float, 33>& profile, bool is_right,
+                          double time_s, const float* rel_feats_21x8, const Joints* hm_world,
+                          const float* joint_tokens_21xD, void* state_ptr) const;
+    std::shared_ptr<void> make_causal_p2_state() const;
+    void reset_causal_p2_state(void* state_ptr) const;
     // One hand: input [2,K,K] -> keypoints [21,2], disparity [21], visibility logits [21].
     // slot selects an independent session so two hands can run concurrently.
     // Skeleton models also return their auxiliary heatmap keypoints/disparity when kp_hm/disp_hm are given
@@ -185,7 +213,18 @@ public:
         float* vis_logit = nullptr;
         float* kp_hm = nullptr;
         float* disp_hm = nullptr;
-        float* side_logit = nullptr;  // correct_side_logit when has_side_logit() (else left untouched)
+        float* side_logit = nullptr;   // correct_side_logit when has_side_logit() (else left untouched)
+        const uint8_t* raw_crop = nullptr;  // [2,K,K] mirrored pre-norm uint8 crop (split_v10_opt)
+        const uint8_t* valid = nullptr;     // [2,K,K] mirrored valid mask 0/1 (split_v10_opt)
+        float* exist_logit = nullptr;  // hand_existence_logit when has_exist_logit() (else left untouched)
+        // Optional V12 native-heads extra outputs (Causal Pillar 2 + Peak-Union Crop + Soft 1-Euro):
+        float* joint_tokens = nullptr; // [21*96]
+        float* profile = nullptr;      // [33]
+        float* vis_max = nullptr;      // [21]
+        float* rel_feats = nullptr;    // [21*8]
+        float* cand_3d = nullptr;      // [21*9*3] model frame
+        float* cand_probs = nullptr;   // [21*9]
+        uint8_t* cand_valid = nullptr; // [21*9]
     };
     // The NPU program's hand batch. Call it in every mode; hybrid still runs one hand per call (npu_batch() == 1).
     void set_npu_batch(int batch);
@@ -223,7 +262,7 @@ private:
 
 // ---- tracking ----
 struct TrackerConfig {
-    int max_hands = 2, max_tentative = 2, detect_every = 3;
+    int max_hands = 2, max_tentative = 2, detect_every = 15, search_every = 12;
     double associate_m = 0.10, associate_radius = 0.8;
     int confirm_hits = 2, max_missed = 3;
     double max_unseen_s = 0.3, max_unseen_visible_s = 1.0, visible_mean = 0.6;
@@ -253,14 +292,17 @@ struct TrackerConfig {
     int max_unmatched_detections = 3;
     // Re-anchor: a matched stereo seed farther than reanchor_m from the track snaps the track back to the seed
     // (velocity, memory and joints reset), so a track drifting off its hand is pulled back by the detector. 0 = off.
-    double reanchor_m = 0.05;
+    double reanchor_m = 0.10;
     // Handedness stability
     double side_vote_decay = 0.9;
     double side_vote_clamp = 4.0;
     double side_flip_hysteresis = 1.5;
     double side_mismatch_cost = 0.35;
     bool enforce_unique_sides = true;
-    // Detector thresholds (nirhands_take.py defaults).
+    // Keypoint-model hand-existence gate (used when has_exist_logit() is true, e.g. split_v10_opt).
+    bool exist_gate = true;
+    double confirm_existence = 0.45, min_existence = 0.25;
+    // Detector thresholds (nirhands_take.py defaults; overridden by manifest when present).
     double detect_threshold = 0.3, candidate_threshold = 0.15, single_view_threshold = 0.3;
     int top_k = 3;
     // Class-agnostic detector (nirhands_pipeline.Detector defaults): four peaks per view, 0.25 radius suppression.

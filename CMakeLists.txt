@@ -78,13 +78,14 @@ if(FRAME_BUILD_TESTS)
         add_executable(test_npu_layout samples/hand-tracking/nirhands/tests/test_npu_layout.cpp
             samples/hand-tracking/nirhands/src/pipeline.cpp
             samples/hand-tracking/nirhands/src/skeleton.cpp
+            samples/hand-tracking/nirhands/src/v12_temporal.cpp
             samples/hand-tracking/nirhands/src/geometry.cpp
             samples/hand-tracking/nirhands/src/geometry_ops.cpp)
         target_include_directories(test_npu_layout PRIVATE
             samples/hand-tracking/nirhands/include
             ${ORT_ROOT}/include)
         target_link_directories(test_npu_layout PRIVATE ${ORT_ROOT}/lib)
-        target_link_libraries(test_npu_layout PRIVATE onnxruntime Threads::Threads)
+        target_link_libraries(test_npu_layout PRIVATE nirhands_v12_heads onnxruntime Threads::Threads)
         set_property(TARGET test_npu_layout PROPERTY BUILD_RPATH "${ORT_ROOT}/lib")
         set(NPU_LAYOUT_SKELETON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/samples/hand-tracking/.work/nirhands-skeleton-models")
         # Split NPU graph package: export_nirhands_onnx.py --npu-split-hands 2 --output .work/nirhands-models-full-v3-split
@@ -103,11 +104,12 @@ if(FRAME_BUILD_TESTS)
         add_executable(test_crop_angle samples/hand-tracking/nirhands/tests/test_crop_angle.cpp
             samples/hand-tracking/nirhands/src/pipeline.cpp
             samples/hand-tracking/nirhands/src/skeleton.cpp
+            samples/hand-tracking/nirhands/src/v12_temporal.cpp
             samples/hand-tracking/nirhands/src/geometry.cpp
             samples/hand-tracking/nirhands/src/geometry_ops.cpp)
         target_include_directories(test_crop_angle PRIVATE samples/hand-tracking/nirhands/include ${ORT_ROOT}/include)
         target_link_directories(test_crop_angle PRIVATE ${ORT_ROOT}/lib)
-        target_link_libraries(test_crop_angle PRIVATE onnxruntime Threads::Threads)
+        target_link_libraries(test_crop_angle PRIVATE nirhands_v12_heads onnxruntime Threads::Threads)
         set_property(TARGET test_crop_angle PROPERTY BUILD_RPATH "${ORT_ROOT}/lib")
         add_test(NAME crop_angle COMMAND test_crop_angle "${CROP_ANGLE_PACKAGES}/frame" "${CROP_ANGLE_PACKAGES}/temporal")
     endif()
@@ -115,6 +117,7 @@ endif()
 # Native V12 student heads (replaces heads.onnx of split_v10_opt packages; no ONNX Runtime).
 add_library(nirhands_v12_heads samples/hand-tracking/nirhands/src/v12_heads.cpp
     samples/hand-tracking/nirhands/src/v12_kernels.cpp)
+set_property(TARGET nirhands_v12_heads PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nirhands_v12_heads PUBLIC samples/hand-tracking/nirhands/include)
 target_link_libraries(nirhands_v12_heads PUBLIC Threads::Threads)
 # No implicit FMA contraction in the scalar decode: GCC's default (fast) moved one degenerate palm fit past the

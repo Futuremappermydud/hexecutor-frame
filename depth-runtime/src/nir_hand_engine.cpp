@@ -91,7 +91,7 @@ std::string usage() {
            "  [--head-frame-smoothing] [--output skeleton|heatmap|combined] [--heatmap-weight W (0.5)]\n"
            "  [--xrservice PATH] [--device-config PATH] [--fifo PATH (/tmp/frame-nir-hands/pairs.fifo)]\n"
            "  [--exposure-offset-ms MS (12)] [--predict-reproj (default) | --no-predict-reproj]\n"
-           "  [--idle-close-seconds S (3)] [--timing-every N (300, 0 = off)] [--prefer-fresh-pairs]\n";
+           "  [--idle-close-seconds S (3)] [--timing-every N (300, 0 = off)] [--prefer-fresh-pairs] [--detect-every N (15)] [--search-every N (12)]\n";
 }
 
 Options parse_options(const std::vector<std::string>& args,
@@ -151,6 +151,8 @@ Options parse_options(const std::vector<std::string>& args,
         else if (a == "--exposure-offset-ms") o.exposure_offset_ms = number();
         else if (a == "--no-defer-detector") o.defer_detector = false;
         else if (a == "--prefer-fresh-pairs") o.prefer_fresh_pairs = true;
+        else if (a == "--detect-every") o.tracker.detect_every = std::max(0, std::stoi(value()));
+        else if (a == "--search-every") o.tracker.search_every = std::max(1, std::stoi(value()));
         else if (a == "--idle-close-seconds") o.idle_close_seconds = number();
         else if (a == "--timing-every") o.timing_every = int(number());
         else if (!(extra && extra(a, value))) throw std::runtime_error("unknown option " + a);
@@ -331,7 +333,8 @@ struct Engine::Impl {
                 inf->nets = std::make_shared<nirhands::Models>(o.models, runner, o.threads, true, 2, o.fallback_threads);
                 if (o.npu_budget_ms > 0) inf->nets->set_npu_fallback(o.npu_budget_ms, o.max_wake_seconds);
             } else {
-                if (o.cpu_detector_threads) pin_to_inference_cpus();
+                // Always pin to fast CPUs 2-7: crop warp, packing, native V12Heads and Causal Pillar 2 run on CPU.
+                pin_to_inference_cpus();
                 inf->nets = std::make_shared<nirhands::Models>(o.models, runner, o.cpu_detector_threads);
             }
             if (kp_batch > 1) inf->nets->set_npu_batch(kp_batch);
@@ -454,19 +457,24 @@ struct Engine::Impl {
                     out.track = hand.id;
                     out.right = hand.is_right;
                     out.world_locked = locked;
-                    for (size_t j = 0; j < out.joints.size(); ++j)
+                    out.stereo = hand.stereo;
+                    out.age = hand.age;
+                    for (size_t j = 0; j < out.joints.size(); ++j) {
                         out.joints[j] = to_vec(locked ? world_from_head * hand.joints[j] : hand.joints[j]);
+                        out.raw_joints[j] = to_vec(locked ? world_from_head * hand.raw[j] : hand.raw[j]);
+                    }
                     if (predict) {
                         auto& track = tracks[hand.id];
                         track.last_seen = captured;
                         // The pipeline can return a held track after rejecting a measurement. Its age advances only
                         // when it accepts fresh joints.
                         if (track.age != hand.age) {
-                            AdaptiveRigidPredictor::Joints raw;
-                            for (size_t j = 0; j < raw.size(); ++j) raw[j] = to_vec(world_from_head * hand.raw[j]);
+                            AdaptiveRigidPredictor::Joints filt;
+                            // Feed Soft 1-Euro world-filtered joints (not raw single-frame jitter) into predictor.
+                            for (size_t j = 0; j < filt.size(); ++j) filt[j] = to_vec(world_from_head * hand.joints[j]);
                             auto next = track.predictor ? std::make_shared<AdaptiveRigidPredictor>(*track.predictor)
                                                         : std::make_shared<AdaptiveRigidPredictor>();
-                            if (next->update(captured, raw)) track.predictor = std::move(next);
+                            if (next->update(captured, filt)) track.predictor = std::move(next);
                         }
                         track.age = hand.age;
                         out.predictor = track.predictor;
