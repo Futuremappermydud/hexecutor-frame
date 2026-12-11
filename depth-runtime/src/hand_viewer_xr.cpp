@@ -140,6 +140,9 @@ struct HandViewerXr::Impl {
     PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
     // XR_EXT_hand_tracking (enabled only when requested).
     bool wantHands = false;
+    bool wantButton = false;
+    XrActionSet actionSet = XR_NULL_HANDLE;
+    XrAction button = XR_NULL_HANDLE;
     bool handTracking = false;
     PFN_xrCreateHandTrackerEXT createHandTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT destroyHandTracker = nullptr;
@@ -321,6 +324,40 @@ struct HandViewerXr::Impl {
         check(proc<PFN_xrCreateVulkanDeviceKHR>(instance,"xrCreateVulkanDeviceKHR")(instance,&xd,&device,&result),"xrCreateVulkanDeviceKHR");
         check(result,"vkCreateDevice"); vkGetDeviceQueue(device,family,0,&queue);
     }
+    void createButton() {
+        XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
+        std::strcpy(set.actionSetName,"viewer"); std::strcpy(set.localizedActionSetName,"Viewer");
+        check(xrCreateActionSet(instance,&set,&actionSet),"xrCreateActionSet");
+        XrActionCreateInfo action{XR_TYPE_ACTION_CREATE_INFO};
+        action.actionType=XR_ACTION_TYPE_BOOLEAN_INPUT;
+        std::strcpy(action.actionName,"continue"); std::strcpy(action.localizedActionName,"Continue");
+        check(xrCreateAction(actionSet,&action,&button),"xrCreateAction");
+        const std::array<std::array<const char*,2>,3> profiles{{
+            {"/interaction_profiles/oculus/touch_controller","/user/hand/right/input/a/click"},
+            {"/interaction_profiles/valve/index_controller","/user/hand/right/input/a/click"},
+            {"/interaction_profiles/khr/simple_controller","/user/hand/right/input/select/click"}}};
+        for (const auto& profile : profiles) {
+            XrPath name=XR_NULL_PATH; XrActionSuggestedBinding binding{button,XR_NULL_PATH};
+            check(xrStringToPath(instance,profile[0],&name),"xrStringToPath");
+            check(xrStringToPath(instance,profile[1],&binding.binding),"xrStringToPath");
+            XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            suggested.interactionProfile=name; suggested.countSuggestedBindings=1; suggested.suggestedBindings=&binding;
+            check(xrSuggestInteractionProfileBindings(instance,&suggested),"xrSuggestInteractionProfileBindings");
+        }
+        XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        attach.countActionSets=1; attach.actionSets=&actionSet;
+        check(xrAttachSessionActionSets(session,&attach),"xrAttachSessionActionSets");
+    }
+    bool buttonPressed() {
+        if (!button || !running || state!=XR_SESSION_STATE_FOCUSED) return false;
+        XrActiveActionSet active{actionSet,XR_NULL_PATH};
+        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO}; sync.countActiveActionSets=1; sync.activeActionSets=&active;
+        if (xrSyncActions(session,&sync)!=XR_SUCCESS) return false;
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO}; get.action=button;
+        XrActionStateBoolean value{XR_TYPE_ACTION_STATE_BOOLEAN};
+        check(xrGetActionStateBoolean(session,&get,&value),"xrGetActionStateBoolean");
+        return value.isActive && value.changedSinceLastSync && value.currentState;
+    }
     void createSession() {
         XrGraphicsBindingVulkan2KHR binding{XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR};
         binding.instance=vk_instance; binding.physicalDevice=physical; binding.device=device; binding.queueFamilyIndex=family;
@@ -331,6 +368,7 @@ struct HandViewerXr::Impl {
         check(xrCreateReferenceSpace(session,&sp,&local),"xrCreateReferenceSpace(LOCAL)");
         sp.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
         check(xrCreateReferenceSpace(session,&sp,&view),"xrCreateReferenceSpace(VIEW)");
+        if (wantButton) createButton();
         if (handTracking) {
             for (int h=0;h<2;++h) {
                 XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
@@ -1071,6 +1109,8 @@ struct HandViewerXr::Impl {
 HandViewerXr::HandViewerXr() : impl_(std::make_unique<Impl>()) {}
 HandViewerXr::~HandViewerXr()=default;
 void HandViewerXr::loadManoMeshes(const std::string& dir) { impl_->loadManoMeshes(dir); }
+void HandViewerXr::enableRightButton() { impl_->wantButton=true; }
+bool HandViewerXr::rightButtonPressed() { return impl_->buttonPressed(); }
 void HandViewerXr::initialize(const char* appName) { impl_->initialize(appName); }
 bool HandViewerXr::pollEvents() { return impl_->poll(); }
 bool HandViewerXr::active() const { return impl_->running && (impl_->state==XR_SESSION_STATE_VISIBLE || impl_->state==XR_SESSION_STATE_FOCUSED); }

@@ -89,3 +89,7 @@ Not yet tested:
 - absolute accuracy against a metric reference (tracking scale and yaw);
 - RGB yaw from motion stereo, which needs the rolling-shutter readout time;
 - removing the fixed 0.4° roll and 0.25° pitch rectification constants.
+
+With `--rgb-rig 1`, the yaw viewer also captures exposure-matched RGB pairs. It uses the tracked IR points to fit RGB stereo yaw and the IR-to-RGB alignment. The HUD reports **Rig calibration ready** after the fit meets its gates. The capture then contains `rig-calibration.json`, which can be supplied to the depth runtime with `FRAME_STEREO_CALIBRATION`. The same file records the fit and its provenance. A fit that fails the gates is saved as `rig-calibration-not-ready.json` for inspection.
+
+With `--button 1` the viewer waits after the scan for the right controller's A button. It exits 0 when the rig calibration is ready and 3 when another scan is wanted, so a launcher can chain into the mesh viewer.

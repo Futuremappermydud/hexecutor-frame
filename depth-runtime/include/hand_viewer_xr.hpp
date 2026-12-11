@@ -80,6 +80,10 @@ public:
     // Optional: load converted MANO runtime meshes (mano_left.hmesh, mano_right.hmesh) from `dir`
     // before initialize(). Without this, built-in procedural Catmull-Clark smooth hand meshes are used.
     void loadManoMeshes(const std::string& dir);
+    // Bind the right controller's A button. Call before initialize().
+    void enableRightButton();
+    // True once for each new press while the session has input focus. Render thread only.
+    bool rightButtonPressed();
     void initialize(const char* app_name = "Frame Hand Joints");
     bool pollEvents();
     bool active() const;

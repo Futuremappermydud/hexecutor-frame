@@ -1,7 +1,12 @@
+#include "calibration.hpp"
+#include "depth_pipeline.hpp"
+#include "dma_capture.hpp"
 #include "ir_pair_capture.hpp"
+#include "rig_calibration.hpp"
 #include "yaw_scan.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -12,6 +17,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -47,11 +53,20 @@ struct Options {
     int seconds = 60;
     // Best match quality in the 0-20 ms pose-offset sweep of yaw-1795224642542 (about 12.5 ms).
     double exposureOffsetMs = 12.0;
+    // Also capture exposure-matched rectified RGB pairs and fit the RGB stereo and IR-to-RGB
+    // rotations from the motion-stereo points (rig_calibration.hpp).
+    bool rgbRig = false;
+    bool button = false;
+    // RGB mid-exposure before the left end of readout (the historical room-dataset value).
+    double rgbExposureOffsetMs = 8.0;
 };
 
 const char* usage =
     "usage: frame_yaw_viewer [--output NEW_DIRECTORY] [--seconds 60]\n"
-    "                        [--exposure-offset-ms 12] [--xrservice FILE] [--device-config FILE]\n";
+    "                        [--exposure-offset-ms 12] [--xrservice FILE] [--device-config FILE]\n"
+    "                        [--rgb-rig 1] [--rgb-exposure-offset-ms 8] [--button 1]\n"
+    "--button 1: after the scan, wait for the right controller's A button. Exit status 0 means\n"
+    "the rig calibration is ready, 3 means it is not and another scan is wanted.\n";
 
 Options options(int argc, char** argv) {
     Options out;
@@ -66,7 +81,9 @@ Options options(int argc, char** argv) {
         if (name == "--output") out.output = value;
         else if (name == "--xrservice") out.xrservice = value;
         else if (name == "--device-config") out.device = value;
-        else if (name == "--seconds") {
+        else if (name == "--button") {
+            out.button = value == "1";
+        } else if (name == "--seconds") {
             out.seconds = std::stoi(value, &end);
             if (end != value.size() || out.seconds < 1 || out.seconds > 300)
                 throw std::invalid_argument("--seconds must be in [1, 300]");
@@ -74,6 +91,12 @@ Options options(int argc, char** argv) {
             out.exposureOffsetMs = std::stod(value, &end);
             if (end != value.size() || !(out.exposureOffsetMs >= 0 && out.exposureOffsetMs <= 100))
                 throw std::invalid_argument("--exposure-offset-ms must be in [0, 100]");
+        } else if (name == "--rgb-rig") {
+            out.rgbRig = value == "1";
+        } else if (name == "--rgb-exposure-offset-ms") {
+            out.rgbExposureOffsetMs = std::stod(value, &end);
+            if (end != value.size() || !(out.rgbExposureOffsetMs >= 0 && out.rgbExposureOffsetMs <= 40))
+                throw std::invalid_argument("--rgb-exposure-offset-ms must be in [0, 40]");
         } else throw std::invalid_argument("unknown argument " + name);
     }
     if (out.output.empty()) throw std::invalid_argument("output path is empty");
@@ -273,6 +296,38 @@ std::string json(const PoseRequery::Stage& stage, size_t recorded) {
 
 enum class Stop { None, Finish, TrackingChanged, Exit };
 
+RigCal::RigidPose rigidPose(const HeadPose& head) {
+    RigCal::RigidPose out;
+    out.R = RigCal::quaternionToMatrix({head.orientation[0], head.orientation[1], head.orientation[2],
+                                        head.orientation[3]});
+    out.t = {head.position[0], head.position[1], head.position[2]};
+    return out;
+}
+
+// One exposure-matched RGB pair saved beside an IR pair.
+struct RgbRecord {
+    size_t pair = 0;  // IR pair index
+    int64_t exposureNs = 0, leftEndOfReadoutNs = 0;
+    uint32_t sequence = 0;
+    HeadPose head;
+    double angularSpeedDegPerS = 0;
+};
+
+std::string upper(std::string text) {
+    for (char& c : text) c = char(std::toupper(static_cast<unsigned char>(c)));
+    return text;
+}
+
+std::string rgbImageName(size_t pair, bool right) {
+    return "rgb-" + std::to_string(pair) + (right ? "-right.u8" : "-left.u8");
+}
+
+std::string json(const RigCal::Vec3d& v) {
+    std::ostringstream out;
+    out << std::setprecision(9) << '[' << v[0] << ", " << v[1] << ", " << v[2] << ']';
+    return out.str();
+}
+
 class Scan {
 public:
     Scan(const Options& options, const YawScanCalibration& calibration, const HandViewerXr& viewer)
@@ -301,6 +356,8 @@ public:
     }
 
     bool failed() const { return failed_.load(); }
+    bool done() const { return done_.load(); }
+    bool rigReady() const { return rigReady_.load(); }
 
 private:
     void hud(std::string title, std::string detail, std::string hint,
@@ -464,6 +521,20 @@ private:
         IrPairCapture camera;
         hud("IR YAW SCAN", "CONNECTING TO IR CAMERAS", "");
         if (!camera.initialize()) throw std::runtime_error(camera.lastError());
+        std::unique_ptr<DMACapture> rgb;
+        std::unique_ptr<DepthPipeline> rectifier;
+        std::vector<RgbRecord> rgbRecords;
+        if (options_.rgbRig) {
+            hud("RIG CALIBRATION", "CONNECTING TO RGB CAMERAS", "");
+            // Exposure-identified pairs: each RGB pair carries its V4L2 end of readout.
+            setenv("FRAME_CAPTURE_TIMING", "v4l2", 1);
+            rgb = std::make_unique<DMACapture>();
+            const auto pid = DMACapture::findCompositorPid();
+            if (pid <= 0 || !rgb->initialize(pid) || !rgb->timedMode())
+                throw std::runtime_error("RGB cameras unavailable for rig calibration (needs ptrace_scope=0 and vrcompositor)");
+            rectifier = std::make_unique<DepthPipeline>();
+            rectifier->initialize();
+        }
 
         const auto& root = options_.output;
         fs::create_directories(root.parent_path());
@@ -593,6 +664,7 @@ private:
             poses.times.push_back(when);
             poses.lookupDelayMs.push_back(lookupDelay / 1e6);
             requeryDue.emplace_back(count, Clock::now() + kPoseRequeryDelay);
+            if (rgb) captureRgb(*rgb, *rectifier, count, when, rgbRecords);
         }
         timing.close();
         if (!timing) throw std::runtime_error("could not close pair metadata");
@@ -638,6 +710,152 @@ private:
                 {255, 196, 102});
             std::cout << "[Yaw] " << status << ". Capture saved to " << root << std::endl;
         }
+        if (rgb && stop_.load() != Stop::TrackingChanged && last.full &&
+            last.problem.references.size() == problem.references.size() && !fitFailed) {
+            rgb.reset();  // release the compositor's camera buffers before the solve
+            solveRig(last, rgbRecords, *rectifier);
+        }
+    }
+
+    void captureRgb(DMACapture& rgb, DepthPipeline& rectifier, size_t pair, int64_t irWhen,
+                    std::vector<RgbRecord>& records) const {
+        const int64_t offset = std::llround(options_.rgbExposureOffsetMs * 1e6);
+        if (!rgb.captureNearest(irWhen + offset, 30000000, 120, false)) return;
+        const auto* timed = rgb.timedPair();
+        if (!timed) return;
+        RgbRecord record;
+        record.pair = pair;
+        record.leftEndOfReadoutNs = timed->leftEndOfReadoutNs;
+        record.exposureNs = timed->leftEndOfReadoutNs - offset;
+        record.sequence = timed->sequence;
+        HeadPose before, after;
+        if (!viewer_.headPoseAt(uint64_t(record.exposureNs), record.head, true) ||
+            !viewer_.headPoseAt(uint64_t(record.exposureNs - 30000000), before, true) ||
+            !viewer_.headPoseAt(uint64_t(record.exposureNs + 10000000), after, true))
+            return;
+        record.angularSpeedDegPerS = rotationDegrees(before, after) / 0.04;
+        rectifier.rectify(rgb.getLeftBuffer(), rgb.getRightBuffer());
+        writeRaw(options_.output / "pairs" / rgbImageName(pair, false), rectifier.getRectifiedLeft());
+        writeRaw(options_.output / "pairs" / rgbImageName(pair, true), rectifier.getRectifiedRight());
+        records.push_back(record);
+    }
+
+    void solveRig(const Attempt& attempt, const std::vector<RgbRecord>& records, const DepthPipeline& rectifier) {
+        const auto& root = options_.output;
+        hud("FITTING RGB AND IR RIG", std::to_string(records.size()) + " RGB PAIRS", "KEEP THE HEADSET ON");
+        const auto& problem = attempt.problem;
+        const IrKBSplineProjector lens(problem.leftIntr);
+        const auto map = MotionYaw::detail::buildLensMap(lens, problem.leftIntr, problem.rect0RL, problem.kHi);
+        std::vector<int> used;
+        for (const auto& sample : attempt.samples) used.push_back(sample.i);
+        std::sort(used.begin(), used.end());
+        used.erase(std::unique(used.begin(), used.end()), used.end());
+        std::vector<RigCal::IrKeyframe> keyframes;
+        constexpr size_t irBytes = size_t(IrPairCapture::Width) * IrPairCapture::Height;
+        for (int i : used) {
+            std::ifstream in(root / "pairs" / yawScanImageName(size_t(i), false), std::ios::binary);
+            std::vector<uint8_t> raw(irBytes);
+            if (!in.read(reinterpret_cast<char*>(raw.data()), std::streamsize(irBytes))) continue;
+            RigCal::IrKeyframe key;
+            key.index = i;
+            key.exposureNs = problem.references[size_t(i)].when;
+            key.reference = problem.references[size_t(i)];
+            key.image = MotionYaw::detail::remapRaw(raw, map).image;
+            keyframes.push_back(std::move(key));
+        }
+        const size_t rectBytes = size_t(RECT_WIDTH) * RECT_HEIGHT;
+        std::vector<std::vector<uint8_t>> images;
+        images.reserve(records.size() * 2);
+        std::vector<RigCal::RgbFrame> frames;
+        for (const auto& record : records) {
+            std::vector<uint8_t> left(rectBytes), right(rectBytes);
+            std::ifstream l(root / "pairs" / rgbImageName(record.pair, false), std::ios::binary);
+            std::ifstream r(root / "pairs" / rgbImageName(record.pair, true), std::ios::binary);
+            if (!l.read(reinterpret_cast<char*>(left.data()), std::streamsize(rectBytes)) ||
+                !r.read(reinterpret_cast<char*>(right.data()), std::streamsize(rectBytes)))
+                continue;
+            images.push_back(std::move(left));
+            images.push_back(std::move(right));
+            RigCal::RgbFrame frame;
+            frame.exposureNs = record.exposureNs;
+            frame.worldFromHead = rigidPose(record.head);
+            frame.angularSpeedDegPerS = record.angularSpeedDegPerS;
+            frames.push_back(frame);
+        }
+        for (size_t i = 0; i < frames.size(); ++i) {
+            frames[i].left = images[2 * i].data();
+            frames[i].right = images[2 * i + 1].data();
+        }
+        RigCal::RgbRectGeometry geometry;
+        geometry.baseline = rectifier.rectifiedBaseline();
+        RigCal::Mat3d headFromFront{};
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                geometry.headFromLeft.R[size_t(row * 3 + col)] = rectifier.headFromRectified()[row][col];
+                headFromFront[size_t(row * 3 + col)] = rectifier.headFromFront()[row][col];
+            }
+            geometry.headFromLeft.t[size_t(row)] = rectifier.leftOriginInHead()[row];
+        }
+        const auto result = RigCal::calibrate(attempt.samples, keyframes, frames, geometry, problem.kHi);
+
+        RigCal::Extrinsics nominal;
+        const auto& q = rectifier.stereoQuaternion();
+        const auto& t = rectifier.stereoTranslation();
+        nominal.rightFromLeft = {t[0], t[1], t[2], q[0], q[1], q[2], q[3]};
+        const auto& fq = rectifier.frontFromRightQuaternion();
+        const auto& ft = rectifier.frontFromRightTranslation();
+        nominal.frontFromRight = {ft[0], ft[1], ft[2], fq[0], fq[1], fq[2], fq[3]};
+        const bool ready = result.state == RigCal::Result::State::Ready;
+        const char* state = ready ? "ready" : result.state == RigCal::Result::State::Unstable ? "unstable" : "more_support";
+        std::ostringstream provenance;
+        provenance << std::setprecision(9) << "{\"state\": \"" << state << "\", \"message\": \"" << result.message
+                   << "\", \"scan\": \"" << root.string() << "\", \"ir_yaw_correction_degrees\": "
+                   << json(attempt.fit.yawDegrees) << ", \"ir_roll_correction_degrees\": " << json(attempt.fit.rollDegrees)
+                   << ", \"ir_fit_ready\": " << (attempt.fit.state == YawScanFit::State::Ready ? "true" : "false")
+                   << ", \"rgb_pairs\": " << frames.size() << ", \"candidates\": " << result.candidates
+                   << ", \"cross_matches\": " << result.crossMatches << ", \"stereo_matches\": " << result.stereoMatches
+                   << ", \"rgb_exposure_offset_ms\": " << options_.rgbExposureOffsetMs
+                   << ", \"nominal_stereo_policy\": \"" << rectifier.calibrationPolicy()
+                   << "\", \"nominal_stereo_entry\": " << rectifier.calibrationEntry();
+        if (result.left && result.right && result.stereoDeg) {
+            provenance << ", \"rgb_stereo_correction_degrees\": " << json(*result.stereoDeg)
+                       << ", \"ir_to_rgb_left_degrees\": " << json(result.left->omegaDeg)
+                       << ", \"ir_to_rgb_right_degrees\": " << json(result.right->omegaDeg)
+                       << ", \"left_residual_px\": " << json(result.left->residualPx)
+                       << ", \"right_residual_px\": " << json(result.right->residualPx);
+            for (bool right : {false, true}) {
+                const auto& fit = right ? *result.right : *result.left;
+                if (fit.firstHalfDeg && fit.secondHalfDeg)
+                    provenance << ", \"" << (right ? "right" : "left") << "_halves_degrees\": [" << json(*fit.firstHalfDeg)
+                               << ", " << json(*fit.secondHalfDeg) << ']';
+            }
+        }
+        provenance << '}';
+        {
+            std::ofstream csv(root / "rig-observations.csv");
+            csv << std::setprecision(9) << "keyframe,rgb_pair,t_s,distance,world_x,world_y,world_z,left_u,left_v,right_u,right_v,"
+                   "cross_score,stereo_score\n";
+            for (const auto& o : result.observations)
+                csv << o.keyframe << ',' << records[size_t(o.frame)].pair << ',' << o.tS << ',' << o.distance << ','
+                    << o.world[0] << ',' << o.world[1] << ',' << o.world[2] << ',' << o.left[0] << ',' << o.left[1] << ','
+                    << (o.hasRight ? o.right[0] : NAN) << ',' << (o.hasRight ? o.right[1] : NAN) << ','
+                    << o.crossScore << ',' << o.stereoScore << '\n';
+        }
+        const auto corrected = RigCal::correctedExtrinsics(nominal, headFromFront, result);
+        // Only a Ready fit is written where the depth runtime looks for it; any other state is kept for review.
+        std::ofstream file(root / (ready ? "rig-calibration.json" : "rig-calibration-not-ready.json"));
+        file << RigCal::extrinsicsJson(corrected, provenance.str());
+        file.close();
+        if (!file) throw std::runtime_error("could not write the rig calibration");
+        std::cout << "[Rig] " << state << ' ' << provenance.str() << std::endl;
+        rigReady_.store(ready && attempt.fit.state == YawScanFit::State::Ready);
+        if (ready)
+            hud("RIG CALIBRATION READY",
+                "RGB STEREO YAW " + degrees((*result.stereoDeg)[1]) + " / IR " + degrees(attempt.fit.yawDegrees),
+                "SAVED / EXIT TO START RECORDING", {125, 240, 172});
+        else
+            hud("RIG CALIBRATION NOT READY", result.message.empty() ? std::string("NOT ENOUGH MATCHES") : upper(result.message),
+                "RELAUNCH AND SCAN AGAIN SLOWLY", {255, 196, 102});
     }
 
     void run() {
@@ -648,13 +866,18 @@ private:
             std::cerr << "[Yaw] " << error.what() << std::endl;
             hud("YAW SCAN ERROR", "SEE VIEWER LOG FOR DETAILS", "", {255, 152, 128});
         }
+        if (options_.button) {
+            const std::lock_guard<std::mutex> lock(hudMutex_);
+            hud_.hud[2] = rigReady_ ? "PRESS A TO START THE MESH VIEWER" : "PRESS A TO SCAN AGAIN";
+        }
+        done_.store(true);
     }
 
     const Options& options_;
     const YawScanCalibration& calibration_;
     const HandViewerXr& viewer_;
     std::atomic<Stop> stop_{Stop::None};
-    std::atomic<bool> visible_{false}, failed_{false};
+    std::atomic<bool> visible_{false}, failed_{false}, done_{false}, rigReady_{false};
     mutable std::mutex hudMutex_;
     HandScene hud_;
     std::thread worker_;
@@ -674,11 +897,12 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, quit);
         std::signal(SIGUSR1, finish);
         HandViewerXr viewer;
+        if (config.button) viewer.enableRightButton();
         viewer.initialize("Frame IR Yaw Viewer");
         if (!viewer.capturePoseSupported())
             throw std::runtime_error("OpenXR cannot locate poses at IR capture times");
         Scan scan(config, calibration, viewer);
-        bool started = false;
+        bool started = false, pressed = false;
         uint64_t space = 0;
         while (!quitting && viewer.pollEvents()) {
             const bool visible = viewer.active();
@@ -691,8 +915,14 @@ int main(int argc, char** argv) {
             if (started && space != viewer.referenceSpaceChanges()) scan.stop(Stop::TrackingChanged);
             if (finishEarly) scan.stop(Stop::Finish);
             viewer.render(scan.hud());
+            // Sync every frame so a button held during the scan does not count as a new press.
+            if (config.button && viewer.rightButtonPressed() && scan.done()) {
+                pressed = true;
+                break;
+            }
         }
         scan.join();
+        if (config.button) return !pressed ? 1 : scan.rigReady() ? 0 : 3;
         return scan.failed() ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "[Yaw] " << error.what() << '\n' << usage;
