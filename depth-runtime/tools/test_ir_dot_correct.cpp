@@ -1,7 +1,9 @@
 // A fronto-parallel dot pattern with a biased model estimate: the correction
 // must recover the surface and leave an unlit (featureless) pair untouched.
+#include "ir_dot_background.hpp"
 #include "ir_dot_correct.hpp"
 #include "ir_dot_memory.hpp"
+#include "ir_row_alignment.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -93,6 +95,76 @@ int main() {
     std::printf("from memory: coverage %.2f, median error %.3f px\n", double(recalled.replaced) / wrong.size(),
                 after.empty() ? 99.f : after[after.size() / 2]);
 
+    // A head that pitched between the exposures: the room moves down the image, and
+    // subtracting the reprojected unlit view must still leave only the dots.
+    auto room = [](float x, float y) { return 90.f + 50.f * std::sin(x * .11f) * std::sin(y * .07f); };
+    const float shift = 6.5f, pitch = shift * config.stepRadians * .5f;
+    const float c = std::cos(pitch), sn = std::sin(pitch);
+    const float tilted[9] = {1, 0, 0, 0, c, -sn, 0, sn, c};
+    std::vector<uint8_t> unlit(left.size()), lit(left.size()), clean;
+    for (int y = 0; y < HH; ++y)
+        for (int x = 0; x < HW; ++x) {
+            const size_t i = size_t(y) * HW + x;
+            unlit[i] = uint8_t(std::lround(room(float(x), float(y))));
+            lit[i] = uint8_t(std::lround(std::min(255.f, room(float(x), y - shift) + (left[i] - 60.f))));
+        }
+    float moved = 0, still = 0;
+    for (const bool useMotion : {true, false}) {
+        FrameSpatial::irDotSubtractBackground(lit, unlit, truth, config.stepRadians, 0.105718f, false,
+                                              useMotion ? tilted : identity, origin, identity, origin, clean);
+        float sum = 0;
+        int count = 0;
+        for (int y = 20; y < HH - 20; ++y)
+            for (int x = 20; x < HW - 20; ++x, ++count) {
+                const size_t i = size_t(y) * HW + x;
+                sum += std::abs(float(clean[i]) - 64.f - (left[i] - 60.f));
+            }
+        (useMotion ? moved : still) = sum / count;
+    }
+    const bool subtractionWorks = moved < 1.5f && still > 5.f * moved;
+    std::printf("room left after subtraction: %.2f grey with the head motion, %.2f without\n", moved, still);
+
+    // A right camera turned slightly from where it was rectified: the row fit must say how much.
+    using FrameSpatial::IrRowAlignment;
+    auto blotches = [](double theta, double phi) {
+        const double u = theta / .0025307 / 5., v = phi / .0025307 / 5.;
+        const int x = int(std::floor(u)), y = int(std::floor(v));
+        auto cell = [](int a, int b) {
+            uint32_t h = uint32_t(a) * 374761393u + uint32_t(b) * 668265263u;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            return double((h ^ (h >> 16)) & 255u);
+        };
+        const double fx = u - x, fy = v - y;
+        return float((1 - fy) * ((1 - fx) * cell(x, y) + fx * cell(x + 1, y)) +
+                     fy * ((1 - fx) * cell(x, y + 1) + fx * cell(x + 1, y + 1)));
+    };
+    const double highStep = .0025307, turn[3] = {.05, -.08, .12}, shiftColumns = 30;
+    const FrameSpatial::IrRightAngles applied{.4, 0, 0};
+    FrameSpatial::MotionYaw::detail::Remapped flatLeft, flatRight;
+    flatLeft.image.resize(size_t(HW) * HH);
+    flatLeft.ok.assign(size_t(HW) * HH, 1);
+    flatRight = flatLeft;
+    for (int y = 0; y < HH; ++y)
+        for (int x = 0; x < HW; ++x) {
+            const double theta = (x - 255.5) * highStep, phi = (y - 319.5) * highStep;
+            flatLeft.image[size_t(y) * HW + x] = blotches(theta, phi);
+            std::array<double, 3> ray{std::tan(theta), std::sin(phi), std::cos(phi)};
+            for (int axis = 0; axis < 3; ++axis)
+                ray = IrRowAlignment::turned(ray, axis, applied.roll, turn[axis] * 3.14159265358979 / 180.);
+            flatRight.image[size_t(y) * HW + x] = blotches(
+                std::atan2(ray[0], std::hypot(ray[1], ray[2])) + shiftColumns * highStep, std::atan2(ray[1], ray[2]));
+        }
+    IrRowAlignment rows;
+    rows.add(flatLeft, flatRight, std::vector<float>(truth.size(), float(shiftColumns / 2)), applied, highStep);
+    const auto solved = rows.solve(60);
+    const bool rowsWork = solved && std::abs(solved->roll - applied.roll - turn[0]) < .01 &&
+        std::abs(solved->pitch - turn[1]) < .01 &&
+        std::abs(solved->yaw - FrameSpatial::kYawScanRowYawOffsetDegrees - turn[2]) < .03;
+    if (solved)
+        std::printf("row fit from %zu matches: roll %+.3f pitch %+.3f yaw %+.3f deg (turned %+.3f %+.3f %+.3f)\n",
+                    rows.matches(), solved->roll - applied.roll, solved->pitch,
+                    solved->yaw - FrameSpatial::kYawScanRowYawOffsetDegrees, turn[0], turn[1], turn[2]);
+
     std::printf("coverage %.2f, median error %.3f px, replaced without dots %zu\n", coverage, median, none.replaced);
-    return memoryWorks && coverage > .6 && median < .15f && !none.replaced && untouched == truth ? 0 : 1;
+    return rowsWork && subtractionWorks && memoryWorks && coverage > .6 && median < .15f && !none.replaced && untouched == truth ? 0 : 1;
 }

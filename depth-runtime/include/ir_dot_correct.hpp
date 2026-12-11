@@ -32,8 +32,11 @@ struct IrDotCorrectResult {
 // highLeft/highRight are 512 x 640 rectified IR images (0 = outside the lens);
 // disparity is the 256 x 320 model output and is edited in place.
 // known: expected disparity on the model grid, 0 where unknown; may be null.
+// textureLeft: where highLeft has had the room subtracted from it, the lit left image,
+// which says where the surface has real structure; null means highLeft says that.
 void irDotCorrect(const std::vector<uint8_t>& highLeft, const std::vector<uint8_t>& highRight,
                   std::vector<float>& disparity, const IrDotCorrectConfig& config, IrDotCorrectResult& result,
-                  const std::vector<float>* known = nullptr);
+                  const std::vector<float>* known = nullptr,
+                  const std::vector<uint8_t>* textureLeft = nullptr);
 
 }  // namespace FrameSpatial
