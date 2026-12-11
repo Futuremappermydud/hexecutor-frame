@@ -11,6 +11,7 @@
 #include <openvr_driver.h>
 
 #include "hand_pose_predictor.hpp"
+#include "powered_one_euro.hpp"
 #include "nir_hand_engine.hpp"
 #include "openxr_hand_joints.hpp"
 
@@ -44,7 +45,11 @@ void log(const std::string& line) {
 const char* driver_usage() {
     return "  driver: [--update-hz HZ (250)] [--predict-ahead-ms MS (-1 = 3 display periods)] [--predict-max-ms 0..100 (100)]\n"
            "          [--predict-smooth-ms 0..100 (20)] [--result-timeout-ms MS (500)] [--hand-priority N (100)]\n"
-           "          [--controller-handoff-m M (0.15; 0 = never yield to a controller)] [--hand-lost-ms MS (1000; 0 = keep the role)]\n";
+           "          [--controller-handoff-m M (0.15; 0 = never yield to a controller)] [--hand-lost-ms MS (1000; 0 = keep the role)]\n"
+           "          [--motion-mode powered|interp|predict (powered)] [--filter-preset vr|mr|fmm (vr)]\n"
+           "          [--finger-cutoff-scale 1..3 (1)]\n"
+           "          [--interp-delay-ms 0..150 (0 = auto)] [--interp-extrapolate-ms 0..80 (20)]\n"
+           "          [--interp-brake 0..6 (2.0)] [--view-ease-ms 0..1000 (250)]\n";
 }
 
 struct DriverOptions {
@@ -59,6 +64,15 @@ struct DriverOptions {
     double controller_handoff_m = 0.15;
     // A hand not seen for this long gives its role back (a hand holding a controller is often not detected).
     double hand_lost_seconds = 1.0;
+    // UmeFrame-style post-processing: PoweredOneEuroFilterV3 (rotation space + FK) + view-change easing
+    // + buffered time-domain interpolation with deceleration braking. "predict" selects the legacy path.
+    std::string motion_mode = "powered";
+    std::string filter_preset = "vr";
+    double finger_cutoff_scale = 1.0;
+    double interp_delay_ms = 0.0;
+    double interp_extrapolate_ms = 20.0;
+    double interp_brake = 2.0;
+    double view_ease_ms = 250.0;
 };
 
 std::string read_setting(const char* key) {
@@ -242,7 +256,12 @@ public:
     }
 
     hand_prediction::DisplaySmoother smoother;
+    ume_processing::ViewChangeEaser view_easer;
+    ume_processing::PoweredHandFilter powered_filter;
+    ume_processing::HandInterpolator interpolator;
+    ume_processing::BrakedRigidPredictor powered_predictor;
     int shown_track = -1;
+    int last_age = -1;
     // Role handoff (publisher thread only).
     bool active = false, held = false;
     uint64_t seen_ns = 0, free_since_ns = 0;
@@ -320,6 +339,19 @@ public:
                 else if (flag == "--hand-priority") driver_.hand_priority = int(number(-100000, 100000));
                 else if (flag == "--controller-handoff-m") driver_.controller_handoff_m = number(0, 1);
                 else if (flag == "--hand-lost-ms") driver_.hand_lost_seconds = number(0, 60000) / 1000;
+                else if (flag == "--motion-mode") {
+                    const std::string m = value();
+                    if (m != "powered" && m != "interp" && m != "predict") throw std::runtime_error("--motion-mode must be powered, interp or predict");
+                    driver_.motion_mode = m;
+                } else if (flag == "--filter-preset") {
+                    const std::string fp = value();
+                    if (fp != "vr" && fp != "mr" && fp != "fmm") throw std::runtime_error("--filter-preset must be vr, mr or fmm");
+                    driver_.filter_preset = fp;
+                } else if (flag == "--finger-cutoff-scale") driver_.finger_cutoff_scale = number(1, 3);
+                else if (flag == "--interp-delay-ms") driver_.interp_delay_ms = number(0, 150);
+                else if (flag == "--interp-extrapolate-ms") driver_.interp_extrapolate_ms = number(0, 80);
+                else if (flag == "--interp-brake") driver_.interp_brake = number(0, 6);
+                else if (flag == "--view-ease-ms") driver_.view_ease_ms = number(0, 1000);
                 else return false;
                 return true;
             });
@@ -462,10 +494,52 @@ private:
                 bool have_skeleton = false;
                 openxr_hand_joints::SteamVrSkeleton skeleton;
                 if (hand) {
-                    if (hand->track != dev.shown_track) { dev.smoother = {}; dev.shown_track = hand->track; }
+                    if (hand->track != dev.shown_track) {
+                        dev.smoother = {};
+                        dev.view_easer.setEaseMs(driver_.view_ease_ms);
+                        dev.view_easer.reset();
+                        auto preset = ume_processing::filterPreset(driver_.filter_preset);
+                        preset.joint_rot.min_cutoff_hz *= driver_.finger_cutoff_scale;
+                        preset.joint_rot.beta *= driver_.finger_cutoff_scale;
+                        dev.powered_filter.setPreset(preset);
+                        dev.powered_filter.reset();
+                        dev.interpolator.setConfig({driver_.interp_delay_ms, driver_.interp_extrapolate_ms, driver_.interp_brake});
+                        dev.interpolator.reset();
+                        dev.powered_predictor.setConfig({driver_.predict_max_seconds, driver_.predict_smooth_seconds, driver_.interp_brake, 3.5, 8.0});
+                        dev.powered_predictor.reset();
+                        dev.shown_track = hand->track;
+                        dev.last_age = -1;
+                    }
                     openxr_hand_joints::Joints21 joints{};
                     bool have = false;
-                    if (hand->predictor) {
+                    if (driver_.motion_mode == "powered" && hand->world_locked && snap->exposure_ns > 0) {
+                        const int64_t display_ns = int64_t(now + uint64_t(ahead * 1e9));
+                        if (hand->age != dev.last_age) {
+                            const int64_t ts_ns = int64_t(snap->exposure_ns);
+                            const auto eased = dev.view_easer.apply(hand->raw_joints, hand->stereo, ts_ns);
+                            const auto smoothed = dev.powered_filter.filter(eased, ts_ns);
+                            dev.powered_predictor.addFrame(smoothed, ts_ns, display_ns);
+                            dev.last_age = hand->age;
+                        }
+                        ume_processing::Joints eval_j{};
+                        if (dev.powered_predictor.evaluate(display_ns, eval_j)) {
+                            for (size_t j = 0; j < joints.size(); ++j) joints[j] = {eval_j[j].x, eval_j[j].y, eval_j[j].z};
+                            have = true;
+                        }
+                    } else if (driver_.motion_mode == "interp" && hand->world_locked && snap->exposure_ns > 0) {
+                        if (hand->age != dev.last_age) {
+                            const int64_t ts_ns = int64_t(snap->exposure_ns);
+                            const auto eased = dev.view_easer.apply(hand->raw_joints, hand->stereo, ts_ns);
+                            const auto smoothed = dev.powered_filter.filter(eased, ts_ns);
+                            dev.interpolator.addFrame(smoothed, ts_ns, int64_t(snap->publish_ns));
+                            dev.last_age = hand->age;
+                        }
+                        ume_processing::Joints eval_j{};
+                        if (dev.interpolator.evaluate(int64_t(now), eval_j)) {
+                            for (size_t j = 0; j < joints.size(); ++j) joints[j] = {eval_j[j].x, eval_j[j].y, eval_j[j].z};
+                            have = true;
+                        }
+                    } else if (hand->predictor) {
                         const auto predicted = dev.smoother.evaluate(hand->predictor, int64_t(now + uint64_t(ahead * 1e9)),
                                                                      driver_.predict_max_seconds, driver_.predict_smooth_seconds);
                         for (size_t j = 0; j < joints.size(); ++j) joints[j] = {predicted[j].x, predicted[j].y, predicted[j].z};
@@ -492,6 +566,41 @@ private:
                         dev.palm = xr[openxr_hand_joints::Palm].position;
                         dev.seen_ns = now;
                         have_skeleton = true;
+                        // Live diagnostic logger (on new snap seq, active while /tmp/v12_live_diag.enable exists)
+                        static uint64_t last_diag_seq[2] = {0, 0};
+                        static int pub_diag_chk = 0;
+                        static FILE* pub_diag_f = nullptr;
+                        if ((++pub_diag_chk & 127) == 1) {
+                            FILE* flag = std::fopen("/tmp/v12_live_diag.enable", "r");
+                            if (flag) {
+                                std::fclose(flag);
+                                if (!pub_diag_f) pub_diag_f = std::fopen("/tmp/v12_live_diag.jsonl", "a");
+                            } else if (pub_diag_f) {
+                                std::fclose(pub_diag_f);
+                                pub_diag_f = nullptr;
+                            }
+                        }
+                        const int sidx = dev.right() ? 1 : 0;
+                        if (pub_diag_f && snap && snap->seq != last_diag_seq[sidx]) {
+                            last_diag_seq[sidx] = snap->seq;
+                            const double h_ms = hand->predictor ? double(int64_t(now + uint64_t(ahead * 1e9)) - hand->predictor->captureTime()) * 1e-6 : 0.0;
+                            const auto dq = openxr_hand_joints::quatFromMat(skeleton.device.rotation);
+                            const auto wq = openxr_hand_joints::quatFromMat(skeleton.bones[1].rotation);
+                            std::fprintf(pub_diag_f,
+                                         "{\"src\":\"pub\",\"seq\":%llu,\"r\":%d,\"tr\":%d,\"pred\":%d,\"wl\":%d,\"hms\":%.1f,"
+                                         "\"pw\":[%.4f,%.4f,%.4f],\"pm\":[%.4f,%.4f,%.4f],\"hj0\":[%.4f,%.4f,%.4f],"
+                                         "\"dp\":[%.4f,%.4f,%.4f],\"dq\":[%.3f,%.3f,%.3f,%.3f],"
+                                         "\"wbp\":[%.4f,%.4f,%.4f],\"wbq\":[%.3f,%.3f,%.3f,%.3f]}\n",
+                                         (unsigned long long)snap->seq, sidx, hand->track, int(hand->predictor != nullptr), int(hand->world_locked), h_ms,
+                                         joints[0][0], joints[0][1], joints[0][2],
+                                         joints[9][0], joints[9][1], joints[9][2],
+                                         hand->joints[0].x, hand->joints[0].y, hand->joints[0].z,
+                                         skeleton.device.position[0], skeleton.device.position[1], skeleton.device.position[2],
+                                         dq.w, dq.x, dq.y, dq.z,
+                                         skeleton.bones[1].position[0], skeleton.bones[1].position[1], skeleton.bones[1].position[2],
+                                         wq.w, wq.x, wq.y, wq.z);
+                            std::fflush(pub_diag_f);
+                        }
                     }
                 }
                 if (!hand) dev.shown_track = -1;

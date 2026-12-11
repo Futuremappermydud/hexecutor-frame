@@ -68,7 +68,16 @@ if [[ "${FRAME_NIR_SOURCE:-capture}" != none ]]; then
     capture_args=(--raw)
     # FRAME_NIR_CAPTURE_EXTRA: more helper arguments, e.g. frame_capture's --out DIR to record while viewing.
     if [[ -n "${FRAME_NIR_CAPTURE_EXTRA:-}" ]]; then read -ra extra_capture <<< "$FRAME_NIR_CAPTURE_EXTRA"; capture_args+=("${extra_capture[@]}"); fi
-    if [[ ${FRAME_NIR_CONTINUOUS:-0} == 1 ]]; then capture_args+=(--continuous); fi
+    # Auto-detect XRService continuous (45/60/90 Hz) mode when FRAME_NIR_CONTINUOUS is unset.
+    continuous="${FRAME_NIR_CONTINUOUS:-}"
+    if [[ -z "$continuous" ]]; then
+        if python3 -c 'import json,os,sys; p=os.path.expanduser("~/.config/openvr/config/cv/xrservice/XRServiceSettings.json"); sys.exit(0 if os.path.exists(p) and json.load(open(p)).get("captureSessionSettings",{}).get("trackingCameras",{}).get("streamingMode")==0 else 1)' 2>/dev/null; then
+            continuous=1
+        else
+            continuous=0
+        fi
+    fi
+    if [[ "$continuous" == 1 ]]; then capture_args+=(--continuous); fi
     sudo "$capture" "${capture_args[@]}" | cat > "$fifo" &
     relay_pid=$!
     trap stop_capture EXIT

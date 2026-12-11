@@ -256,6 +256,10 @@ Joints forward_kinematics_profile(const SkeletonProfile& profile, const Skeleton
     return out;
 }
 
+Mat3 fit_palm_procrustes(const Joints& local, const std::array<Vec3, 6>& target, Vec3& translation) {
+    return fit_palm(local, target, translation);
+}
+
 bool combine_skeleton(const Joints& skeleton, const Joints& heatmap, bool is_right, const SkeletonProfile& profile,
                       double heatmap_weight, Joints& out) {
     if (!finite(skeleton) || !finite(heatmap)) return false;

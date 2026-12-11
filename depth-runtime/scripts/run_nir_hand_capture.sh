@@ -21,7 +21,16 @@ fi
 
 sudo -v
 capture_args=(--raw)
-if [[ ${FRAME_NIR_CONTINUOUS:-0} == 1 ]]; then capture_args+=(--continuous); fi
+# Auto-detect XRService continuous (45/60/90 Hz) mode when FRAME_NIR_CONTINUOUS is unset.
+continuous="${FRAME_NIR_CONTINUOUS:-}"
+if [[ -z "$continuous" ]]; then
+    if python3 -c 'import json,os,sys; p=os.path.expanduser("~/.config/openvr/config/cv/xrservice/XRServiceSettings.json"); sys.exit(0 if os.path.exists(p) and json.load(open(p)).get("captureSessionSettings",{}).get("trackingCameras",{}).get("streamingMode")==0 else 1)' 2>/dev/null; then
+        continuous=1
+    else
+        continuous=0
+    fi
+fi
+if [[ "$continuous" == 1 ]]; then capture_args+=(--continuous); fi
 # The redirect runs as this user, who owns the FIFO; a closed reader ends the helper with SIGPIPE (status 141).
 set +e
 sudo "$capture" "${capture_args[@]}" > "$fifo"

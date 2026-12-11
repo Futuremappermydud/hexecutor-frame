@@ -89,16 +89,27 @@ public:
             local_velocity_ = {};
         } else {
             const double dt = std::max(double(gap) * 1e-9, 1e-4);
-            correct(palm_, palm_velocity_, palm, dt, 9.0, 1.5, 18.0);
+            // Guard short alternating-exposure intervals (<25 ms) from amplifying depth jitter into huge velocities.
+            const double dt_v = std::max(dt, 0.025);
+            correct(palm_, palm_velocity_, palm, dt, dt_v, 9.0, 1.5, 18.0, 2.5);
 
-            const Vec3 w = rotationLog(rotation * rotation_.transpose()) * (1 / dt);
+            const Vec3 dlog = rotationLog(rotation * rotation_.transpose());
+            Vec3 w = dlog * (1 / dt_v);
+            const double wn = w.norm();
+            if (dlog.norm() > 1.2) {
+                w = {};  // ignore single-frame >69 deg palm flip in angular velocity
+            } else if (wn > 8.0) {
+                w = w * (8.0 / wn);
+            }
             angular_velocity_ = mix(angular_velocity_, w, alpha(7.0, dt));
+            const double awn = angular_velocity_.norm();
+            if (awn > 8.0) angular_velocity_ = angular_velocity_ * (8.0 / awn);
             const Rotation predicted = rotationExp(angular_velocity_ * dt) * rotation_;
             const Vec3 error = rotationLog(rotation * predicted.transpose());
             rotation_ = rotationExp(error * alpha(1.5 + 3.0 * angular_velocity_.norm(), dt)) * predicted;
 
             for (std::size_t i = 0; i < local.size(); ++i)
-                correct(local_[i], local_velocity_[i], local[i], dt, 7.0, 2.0, 14.0);
+                correct(local_[i], local_velocity_[i], local[i], dt, dt_v, 7.0, 2.0, 14.0, 1.5);
         }
 
         for (std::size_t child = 1; child < raw.size(); ++child) {
@@ -118,12 +129,21 @@ public:
         const double stale = std::clamp((dt - kStaleStart) / kStaleFade, 0.0, 1.0);
         const double decay = 1 - stale * stale * (3 - 2 * stale);
         const double horizon = std::clamp(dt, 0.0, max_dt) * decay;
-        const Vec3 palm = palm_ + gated(palm_velocity_, 0.035) * (0.90 * horizon);
-        const Rotation rotation = rotationExp(gated(angular_velocity_, 0.35) * (0.75 * horizon)) * rotation_;
+        Vec3 dpalm = gated(palm_velocity_, 0.035) * (0.90 * horizon);
+        const double dpn = dpalm.norm();
+        if (dpn > 0.055) dpalm = dpalm * (0.055 / dpn);
+        const Vec3 palm = palm_ + dpalm;
+        Vec3 drot = gated(angular_velocity_, 0.35) * (0.75 * horizon);
+        const double drn = drot.norm();
+        if (drn > 0.45) drot = drot * (0.45 / drn);
+        const Rotation rotation = rotationExp(drot) * rotation_;
 
         Joints out;
         for (std::size_t i = 0; i < out.size(); ++i) {
-            const Vec3 local = local_[i] + gated(local_velocity_[i], 0.05) * (0.60 * horizon);
+            Vec3 dloc = gated(local_velocity_[i], 0.05) * (0.60 * horizon);
+            const double dln = dloc.norm();
+            if (dln > 0.025) dloc = dloc * (0.025 / dln);
+            const Vec3 local = local_[i] + dloc;
             out[i] = palm + rotation.apply(local);
         }
         for (std::size_t child = 1; child < out.size(); ++child) {
@@ -159,10 +179,15 @@ private:
         return from * (1 - amount) + to * amount;
     }
 
-    static void correct(Vec3& position, Vec3& velocity, Vec3 measured, double dt,
-                        double velocity_cutoff, double min_cutoff, double beta) {
+    static void correct(Vec3& position, Vec3& velocity, Vec3 measured, double dt, double dt_vel,
+                        double velocity_cutoff, double min_cutoff, double beta, double max_speed) {
         // Use the innovation against the last filtered position, as in the benchmark.
-        velocity = mix(velocity, (measured - position) * (1 / dt), alpha(velocity_cutoff, dt));
+        Vec3 meas_v = (measured - position) * (1 / dt_vel);
+        const double mvn = meas_v.norm();
+        if (mvn > max_speed * 1.2) meas_v = meas_v * ((max_speed * 1.2) / mvn);
+        velocity = mix(velocity, meas_v, alpha(velocity_cutoff, dt));
+        const double vn = velocity.norm();
+        if (vn > max_speed) velocity = velocity * (max_speed / vn);
         position = mix(position + velocity * dt, measured, alpha(min_cutoff + beta * velocity.norm(), dt));
     }
 

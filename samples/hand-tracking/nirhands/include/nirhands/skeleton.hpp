@@ -28,6 +28,8 @@ SkeletonProfile measure_profile(const Joints& joints);
 SkeletonAngles inverse_kinematics(const Joints& joints, const SkeletonProfile& profile);
 // Joints in palm coordinates (wrist at the origin). Left-hand convention.
 Joints forward_kinematics_profile(const SkeletonProfile& profile, const SkeletonAngles& angles);
+// Horn Procrustes rigid fit from `local` palm joints {0,1,5,9,13,17} onto `target`: target ~= R * local + translation.
+Mat3 fit_palm_procrustes(const Joints& local, const std::array<Vec3, 6>& target, Vec3& translation);
 
 // The combined hand: `profile`'s bones, angles blended (1 - w) skeleton + w heatmap, palm placed onto the heatmap
 // palm. `skeleton` and `heatmap` are the two decoded outputs in the same (world) frame. Returns false (and leaves

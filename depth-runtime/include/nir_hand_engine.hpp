@@ -52,7 +52,10 @@ struct Hand {
     int track = -1;
     bool right = false;
     bool world_locked = false;  // joints are in the head-pose world frame at capture time (false: head frame)
-    std::array<hand_prediction::Vec3, 21> joints{};  // pipeline's smoothed joints, metres
+    bool stereo = false;        // true when both stereo cameras observed the hand
+    int age = 0;                // advances only when pipeline accepts fresh joints
+    std::array<hand_prediction::Vec3, 21> joints{};      // pipeline's smoothed joints, metres
+    std::array<hand_prediction::Vec3, 21> raw_joints{};  // pre-OneEuro joints (world or head frame), metres
     // Fitted on raw world joints; time base CLOCK_MONOTONIC ns. Null when prediction is off or not world-locked.
     std::shared_ptr<const hand_prediction::AdaptiveRigidPredictor> predictor;
 };

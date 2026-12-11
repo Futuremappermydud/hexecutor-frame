@@ -1,6 +1,9 @@
 // Native model execution and the tracker: a port of HandPipeline in samples/hand-tracking/tools/nirhands_pipeline.py.
 #include "nirhands/pipeline.hpp"
+#include "nirhands/task_pool.hpp"
 #include "nirhands/skeleton.hpp"
+#include "nirhands/v12_heads.hpp"
+#include "nirhands/v12_temporal.hpp"
 
 #include <onnxruntime_cxx_api.h>
 
@@ -86,10 +89,32 @@ std::string manifest_detector_arch(const std::string& text) {
     return std::regex_search(text, m, re) ? m[1].str() : std::string();
 }
 
-bool manifest_tight_crop(const std::string& text) {
-    const std::regex re("\"keypoints\"\\s*:\\s*\\{[^}]*\"tight_crop\"\\s*:\\s*(true|false)");
+bool manifest_detector_bool(const std::string& text, const std::string& key) {
+    const std::regex re("\"detector\"\\s*:\\s*\\{[^}]*\"" + key + "\"\\s*:\\s*(true|false)");
     std::smatch m;
     return std::regex_search(text, m, re) && m[1] == "true";
+}
+
+double manifest_detector_double(const std::string& text, const std::string& key, double fallback) {
+    const std::regex re("\"detector\"\\s*:\\s*\\{[^}]*\"" + key + "\"\\s*:\\s*([+-]?[0-9]+(?:\\.[0-9]+)?)");
+    std::smatch m;
+    return std::regex_search(text, m, re) ? std::stod(m[1].str()) : fallback;
+}
+
+bool manifest_kp_bool(const std::string& text, const std::string& key) {
+    const std::regex re("\"keypoints\"\\s*:\\s*\\{[^}]*\"" + key + "\"\\s*:\\s*(true|false)");
+    std::smatch m;
+    return std::regex_search(text, m, re) && m[1] == "true";
+}
+
+double manifest_kp_double(const std::string& text, const std::string& key, double fallback) {
+    const std::regex re("\"keypoints\"\\s*:\\s*\\{[^}]*\"" + key + "\"\\s*:\\s*([+-]?[0-9]+(?:\\.[0-9]+)?)");
+    std::smatch m;
+    return std::regex_search(text, m, re) ? std::stod(m[1].str()) : fallback;
+}
+
+bool manifest_tight_crop(const std::string& text) {
+    return manifest_kp_bool(text, "tight_crop");
 }
 }  // namespace
 
@@ -99,23 +124,48 @@ struct Models::Impl {
     std::vector<std::unique_ptr<Ort::Session>> keypoints;  // one per concurrent hand
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     int det_size = 0, kp_size = 0;
-    // RepDet-V4 (manifest detector arch "repdet_v4"): class-agnostic, input [2,32,S/4,S/4], maps [2,5,S/4,S/4].
+    // RepDet-V4/V5 ("repdet_v4"): 5-ch shared; RepDet-V6 ("repdet_v6_hybrid"): 15-ch L+R+Shared hybrid.
     bool det_agnostic = false;
+    bool det_hybrid = false;
+    bool det_use_sat = false;
     int det_in_c = 1, det_out_c = 10;
+    double det_threshold = -1.0, det_cand_threshold = -1.0, det_single_view_threshold = -1.0;
     void read_detector(const std::string& manifest) {
+        det_threshold = manifest_detector_double(manifest, "threshold", -1.0);
+        det_cand_threshold = manifest_detector_double(manifest, "candidate_threshold", -1.0);
+        det_single_view_threshold = manifest_detector_double(manifest, "single_view_threshold", -1.0);
         const std::string arch = manifest_detector_arch(manifest);
         if (arch.empty()) return;
-        if (arch != "repdet_v4") throw std::runtime_error("manifest.json has unknown detector architecture " + arch);
-        if (det_size <= 0 || det_size % 32)
-            throw std::runtime_error("RepDet detector size must be a positive multiple of 32");
-        det_agnostic = true;
-        det_in_c = kRepDetInChannels;
-        det_out_c = 5;
+        if (arch == "repdet_v4") {
+            if (det_size <= 0 || det_size % 32)
+                throw std::runtime_error("RepDet detector size must be a positive multiple of 32");
+            det_agnostic = true;
+            det_use_sat = manifest_detector_bool(manifest, "use_sat_channel");
+            det_in_c = kRepDetInChannels;
+            det_out_c = 5;
+            return;
+        }
+        if (arch == "repdet_v6_hybrid") {
+            if (det_size <= 0 || det_size % 32)
+                throw std::runtime_error("RepDet detector size must be a positive multiple of 32");
+            det_hybrid = true;
+            det_use_sat = manifest_detector_bool(manifest, "use_sat_channel");
+            det_in_c = kRepDetInChannels;
+            det_out_c = 15;
+            return;
+        }
+        throw std::runtime_error("manifest.json has unknown detector architecture " + arch);
     }
-    int det_grid() const { return det_agnostic ? det_size / 4 : det_size; }
-    bool vo_side = false;  // split_v9_opt heads.onnx has correct_side_logit
+    int det_grid() const { return (det_agnostic || det_hybrid) ? det_size / 4 : det_size; }
+    bool vo_side = false;   // split_v9_opt_v2 / split_v10_opt has correct_side_logit
+    bool vo_exist = false;  // split_v10_opt has trained hand_existence_logit
     bool skeleton = false;
     bool tight_crop = false;
+    bool peak_union = false;
+    bool soft_angle = false;
+    double soft_vfloor = 0.20, soft_vceil = 0.40;
+    std::unique_ptr<V12Heads> v12_heads;
+    std::unique_ptr<V12CausalTemporal> causal_p2;
     SkeletonProfile mean_profile{};
     Run run;
     bool hybrid = false, cpu_detector = false;  // see the hybrid constructor
@@ -145,17 +195,91 @@ struct Models::Impl {
     bool npu_split = false;
     int split_hm_grid = 0, split_mono_grid = 0, split_pose_grid = 0, split_vis_ch = 0, split_pose_ch = 0;
     std::unique_ptr<Ort::Session> heads;
-    // V9 Opt v2 contract from cowfish stereo_nir_hands/scripts/frame_dsp/export_v9_opt_v2_split.py.
-    // The DSP trunk accepts view-major pixel-unshuffled crops and stereo glare masks.
-    // The host unpacks the heatmaps and features and runs heads.onnx.
+    // V9 Opt v2 & V10 Opt (V12) split NPU contracts.
     bool split_v9_opt_v2 = false;
+    bool split_v10_opt = false;
     int v9_hands = 0, v9_rows = 0, v9_cols = 0;
     // split_v9_opt_v2 keypoint programs: Run index, stereo pairs, mono slots (see split_keypoints_v9_opt_v2).
-    struct V9Program { size_t run; int stereo, mono, out_hm, out_s, out_f; };  // out_*: output index of each tensor
+    struct V9Program { size_t run; int stereo, mono, out_hm, out_s, out_f, out_pose = -1; };  // out_*: output index of each tensor
     std::vector<V9Program> v9_programs;
     const V9Program* pick_v9_program(int stereo, int mono) const;
     int vo_in_c = 0, vo_mask_c = 0, vo_hm_h = 0, vo_hm_w = 0, vo_hm_c = 0, vo_s_h = 0, vo_s_w = 0, vo_s_c = 0;
+    int vo_pose_h = 0, vo_pose_w = 0, vo_pose_c = 0, vo_out_pose = 0;
     int vo_f_h = 0, vo_f_w = 0, vo_f_c = 0, vo_out_hm = 0, vo_out_s = 0, vo_out_f = 0;
+    void read_split_v10_opt(const std::string& manifest, const std::string& dir) {
+        auto num = [&](const char* key) { return std::stoi(manifest_value(manifest, key)); };
+        v9_hands = num("npu_hands"); v9_rows = num("npu_crop_rows"); v9_cols = num("npu_crop_cols");
+        vo_in_c = num("npu_in_channels");
+        vo_mask_c = num("npu_mask_channels");
+        vo_hm_h = num("npu_hm_rows"); vo_hm_w = num("npu_hm_cols"); vo_hm_c = num("npu_hm_channels");
+        vo_s_h = num("npu_s_rows"); vo_s_w = num("npu_s_cols"); vo_s_c = num("npu_s_channels");
+        vo_pose_h = num("npu_pose_rows"); vo_pose_w = num("npu_pose_cols"); vo_pose_c = num("npu_pose_channels");
+        vo_f_h = num("npu_f16_rows"); vo_f_w = num("npu_f16_cols"); vo_f_c = num("npu_f16_channels");
+        vo_out_hm = num("npu_out_hm"); vo_out_s = num("npu_out_s"); vo_out_pose = num("npu_out_pose"); vo_out_f = num("npu_out_f16");
+        if (v9_hands < 1 || v9_hands > 2 || v9_cols != kp_size || v9_rows < 32 ||
+            v9_rows > kp_size || v9_rows % 32 || v9_cols % 32 ||
+            vo_in_c < 20 || vo_mask_c < 1 || vo_hm_c != 2 * kJoints || vo_s_c < 1 || vo_pose_c < 1 ||
+            vo_hm_h * 4 != v9_rows || vo_hm_w * 4 != v9_cols || vo_s_h != vo_hm_h || vo_s_w != vo_hm_w ||
+            vo_pose_h * 8 != v9_rows || vo_pose_w * 8 != v9_cols ||
+            vo_f_h * 16 != v9_rows || vo_f_w * 16 != v9_cols)
+            throw std::runtime_error("bad npu_graph split_v10_opt manifest entries");
+        const int idx[4] = {vo_out_hm, vo_out_s, vo_out_pose, vo_out_f};
+        unsigned seen = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (idx[i] < 0 || idx[i] > 3 || (seen & (1u << idx[i])))
+                throw std::runtime_error("bad split_v10_opt npu_out_* output indices");
+            seen |= 1u << idx[i];
+        }
+        static const char* env_threads = std::getenv("NIRHANDS_V9_HEAD_THREADS");
+        const int threads = env_threads ? std::max(1, std::atoi(env_threads)) : 2;
+        std::string v12w = manifest_optional(manifest, "heads_v12w");
+        v12w.erase(std::remove(v12w.begin(), v12w.end(), '"'), v12w.end());
+        static const bool force_ort = std::getenv("NIRHANDS_FORCE_ORT_HEADS") != nullptr;
+        bool has_exist_out = false;
+        if (!v12w.empty() && !force_ort) {
+            V12Heads::Gemm gemm = V12Heads::Gemm::F32;
+#if defined(__aarch64__) && !defined(__APPLE__)
+            gemm = V12Heads::Gemm::F16;
+#endif
+            if (const char* ge = std::getenv("NIRHANDS_V12_GEMM")) {
+                if (std::string(ge) == "f32") gemm = V12Heads::Gemm::F32;
+                else if (std::string(ge) == "f16") gemm = V12Heads::Gemm::F16;
+            }
+            v12_heads = std::make_unique<V12Heads>(dir + "/" + v12w, threads, gemm);
+            vo_side = v12_heads->config().handedness_head;
+            has_exist_out = v12_heads->config().existence_head;
+        } else {
+            std::string file = manifest_value(manifest, "heads_onnx");
+            file.erase(std::remove(file.begin(), file.end(), '"'), file.end());
+            Ort::SessionOptions options;
+            options.SetIntraOpNumThreads(threads);
+            options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            heads = std::make_unique<Ort::Session>(env, (dir + "/" + file).c_str(), options);
+            Ort::AllocatorWithDefaultOptions alloc;
+            for (size_t i = 0; i < heads->GetOutputCount(); ++i) {
+                const std::string name(heads->GetOutputNameAllocated(i, alloc).get());
+                vo_side = vo_side || name == "correct_side_logit";
+                has_exist_out = has_exist_out || name == "hand_existence_logit";
+            }
+        }
+        static const bool no_side = std::getenv("NIRHANDS_NO_SIDE_LOGIT") != nullptr;
+        static const bool no_exist = std::getenv("NIRHANDS_NO_EXIST_LOGIT") != nullptr;
+        if (no_side) vo_side = false;
+        vo_exist = has_exist_out && !no_exist;
+        std::string p2w = manifest_optional(manifest, "temporal_p2w");
+        p2w.erase(std::remove(p2w.begin(), p2w.end(), '"'), p2w.end());
+        static const bool no_p2 = std::getenv("NIRHANDS_NO_P2") != nullptr;
+        if (!p2w.empty() && !no_p2) {
+            causal_p2 = std::make_unique<V12CausalTemporal>(dir + "/" + p2w);
+        }
+        peak_union = manifest_kp_bool(manifest, "peak_union_crop") && std::getenv("NIRHANDS_NO_PEAK_UNION") == nullptr;
+        soft_angle = manifest_kp_bool(manifest, "soft_angle_filter") && std::getenv("NIRHANDS_NO_SOFT_ANGLE") == nullptr;
+        soft_vfloor = manifest_kp_double(manifest, "soft_vis_floor", 0.20);
+        soft_vceil = manifest_kp_double(manifest, "soft_vis_ceil", 0.40);
+        npu_program_batch = npu_batch = v9_hands;
+        v9_programs = {{1, v9_hands, 0, vo_out_hm, vo_out_s, vo_out_f, vo_out_pose}};
+    }
+    void split_keypoints_v10_opt(const Models::KeypointCall* items, size_t count, int batch);
     void read_split_v9_opt_v2(const std::string& manifest, const std::string& dir) {
         auto num = [&](const char* key) { return std::stoi(manifest_value(manifest, key)); };
         v9_hands = num("npu_hands"); v9_rows = num("npu_crop_rows"); v9_cols = num("npu_crop_cols");
@@ -200,10 +324,12 @@ struct Models::Impl {
     void split_keypoints_v9_opt_v2(const Models::KeypointCall* items, size_t count, int batch);
     void read_npu_split(const std::string& manifest, const std::string& dir) {
         const std::string graph = manifest_optional(manifest, "npu_graph");
+        split_v10_opt = graph == "\"split_v10_opt\"";
         split_v9_opt_v2 = graph == "\"split_v9_opt_v2\"";
-        npu_split = graph == "\"split_v1\"" || split_v9_opt_v2;
+        npu_split = graph == "\"split_v1\"" || split_v9_opt_v2 || split_v10_opt;
         if (!npu_split) return;
         if (temporal || !skeleton) throw std::runtime_error("npu_graph needs a non-temporal skeleton model");
+        if (split_v10_opt) { read_split_v10_opt(manifest, dir); return; }
         if (split_v9_opt_v2) { read_split_v9_opt_v2(manifest, dir); return; }
         split_hm_grid = std::stoi(manifest_value(manifest, "npu_heatmap_grid"));
         split_pose_grid = std::stoi(manifest_value(manifest, "npu_pose_grid"));
@@ -297,6 +423,7 @@ struct Models::Impl::NpuJob {
 // crops), then heads.onnx and the usual host FK. Packing and unpacking follow export_nirhands_onnx.py
 // npu_split_pack / npu_split_unpack.
 void Models::Impl::split_keypoints(const Models::KeypointCall* items, size_t count, int batch) {
+    if (split_v10_opt) { split_keypoints_v10_opt(items, count, batch); return; }
     if (split_v9_opt_v2) { split_keypoints_v9_opt_v2(items, count, batch); return; }
     if (!count) return;
     if (count > size_t(batch)) throw std::runtime_error("NIR NPU split call has more hands than the program batch");
@@ -541,6 +668,353 @@ void Models::Impl::split_keypoints_v9_opt_v2(const Models::KeypointCall* items, 
     }
 }
 
+// npu_graph split_v10_opt (V12 student): 4-output zero-concat CDSP trunk -> native C++ V12Heads (or heads.onnx fallback).
+void Models::Impl::split_keypoints_v10_opt(const Models::KeypointCall* items, size_t count, int batch) {
+    if (!count) return;
+    if (count > size_t(batch) || batch != v9_hands)
+        throw std::runtime_error("NIR NPU split_v10_opt call has more hands than the program batch");
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    const int N = int(count);
+    int n_stereo = 0;
+    for (int h = 0; h < N; ++h) n_stereo += items[h].second_valid ? 1 : 0;
+    const V9Program* prog = pick_v9_program(n_stereo, N - n_stereo);
+    if (!prog) throw std::runtime_error("no split_v10_opt program holds this hand combination");
+    const int S = prog->stereo, M = prog->mono, SL = 2 * S + M;
+    std::vector<std::array<int, 2>> slot_of(size_t(N), {-1, -1});
+    int next_pair = 0, next_mono = 0;
+    for (int h = 0; h < N; ++h)
+        if (items[h].second_valid) { slot_of[h] = {next_pair, S + next_pair}; ++next_pair; }
+    std::vector<int> free_sides;
+    for (int p_idx = next_pair; p_idx < S; ++p_idx) { free_sides.push_back(p_idx); free_sides.push_back(S + p_idx); }
+    size_t next_side = 0;
+    for (int h = 0; h < N; ++h)
+        if (!items[h].second_valid) slot_of[h][0] = next_mono < M ? 2 * S + next_mono++ : free_sides.at(next_side++);
+    const int K = kp_size, R = v9_rows, W = v9_cols, IC = vo_in_c, MC = vo_mask_c;
+    const int HH = vo_hm_h, HW = vo_hm_w, HC = vo_hm_c;
+    const int SC = vo_s_c;
+    const int PH = vo_pose_h, PW = vo_pose_w, PC = vo_pose_c;
+    const int FH = vo_f_h, FW = vo_f_w, FC = vo_f_c;
+    const size_t KK = size_t(K) * K, RW = size_t(R) * W;
+    const bool square = R == K;
+
+    std::vector<float> geo(static_cast<size_t>(N) * 8), sv(static_cast<size_t>(N));
+    for (int h = 0; h < N; ++h) {
+        const Geometry& g = *items[h].geometry;
+        const float row[8] = {float(g.camera.f), float(g.camera.offset[0]), float(g.camera.offset[1]),
+                              float(g.baseline_m), float(g.center_depth_m), g.mirrored ? 1.0f : 0.0f,
+                              float(g.off_axis[0]), float(g.off_axis[1])};
+        std::copy(row, row + 8, geo.begin() + h * 8);
+        sv[h] = items[h].second_valid ? 1.0f : 0.0f;
+    }
+
+    std::vector<float> crops, raw_sat_r, raw_luma_r, valid_r;
+    constexpr float kInv255 = 1.0f / 255.0f;
+    if (!square) {
+        crops.assign(size_t(N) * 2 * RW, 0.0f);
+        raw_sat_r.assign(size_t(N) * 2 * RW, 0.0f);
+        raw_luma_r.assign(size_t(N) * 2 * RW, 0.0f);
+        valid_r.assign(size_t(N) * 2 * RW, 0.0f);
+        const double scale = double(K) / R;
+        for (int y = 0; y < R; ++y) {
+            const double src = std::max(0.0, (y + 0.5) * scale - 0.5);
+            const int y0 = std::min(int(src), K - 1), y1 = std::min(y0 + 1, K - 1);
+            const float w1 = float(src - y0), w0 = 1.0f - w1;
+            for (int h = 0; h < N; ++h) {
+                const uint8_t* rc_base = items[h].raw_crop;
+                const uint8_t* vm_base = items[h].valid;
+                for (int v = 0; v < 2; ++v) {
+                    const size_t k = size_t(h) * 2 + v;
+                    const float* a = items[h].input + v * KK + size_t(y0) * K;
+                    const float* b = items[h].input + v * KK + size_t(y1) * K;
+                    float* dc = crops.data() + k * RW + size_t(y) * W;
+                    for (int x = 0; x < W; ++x) dc[x] = w0 * a[x] + w1 * b[x];
+
+                    const float v_scale = (v == 0) ? 1.0f : sv[h];
+                    float* ds = raw_sat_r.data() + k * RW + size_t(y) * W;
+                    float* dl = raw_luma_r.data() + k * RW + size_t(y) * W;
+                    float* dv = valid_r.data() + k * RW + size_t(y) * W;
+                    if (v_scale == 0.0f) continue;
+                    if (rc_base) {
+                        const uint8_t* r0 = rc_base + v * KK + size_t(y0) * K;
+                        const uint8_t* r1 = rc_base + v * KK + size_t(y1) * K;
+                        const uint8_t* m0 = vm_base ? (vm_base + v * KK + size_t(y0) * K) : nullptr;
+                        const uint8_t* m1 = vm_base ? (vm_base + v * KK + size_t(y1) * K) : nullptr;
+                        for (int x = 0; x < W; ++x) {
+                            const float s0 = (r0[x] >= 249) ? 1.0f : 0.0f;
+                            const float s1 = (r1[x] >= 249) ? 1.0f : 0.0f;
+                            ds[x] = (w0 * s0 + w1 * s1) * v_scale;
+                            dl[x] = (w0 * (float(r0[x]) * kInv255) + w1 * (float(r1[x]) * kInv255)) * v_scale;
+                            const float m0f = m0 ? (m0[x] ? 1.0f : 0.0f) : 1.0f;
+                            const float m1f = m1 ? (m1[x] ? 1.0f : 0.0f) : 1.0f;
+                            dv[x] = (w0 * m0f + w1 * m1f) * v_scale;
+                        }
+                    } else {
+                        std::fill(dl, dl + W, 0.5f * v_scale);
+                        std::fill(dv, dv + W, v_scale);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<float> s2d(size_t(SL) * HH * HW * IC, 0.0f);
+    std::vector<float> sat4(size_t(N) * 2 * HH * HW, 0.0f);
+    constexpr float kInv16 = 1.0f / 16.0f;
+    for (int h = 0; h < N; ++h) {
+        const Geometry& g = *items[h].geometry;
+        for (int v = 0; v < 2; ++v) {
+            const int slot = slot_of[h][v];
+            if (slot < 0) continue;
+            const int k = 2 * h + v;
+            const float oa = float(g.off_axis[v]);
+            const float v_scale = (v == 0) ? 1.0f : sv[h];
+            const float* cin = square ? items[h].input + v * KK : crops.data() + size_t(k) * RW;
+            const uint8_t* rc = (square && v_scale != 0.0f && items[h].raw_crop) ? items[h].raw_crop + v * KK : nullptr;
+            const uint8_t* vm = (rc && items[h].valid) ? items[h].valid + v * KK : nullptr;
+            for (int y = 0; y < HH; ++y) {
+                float* dst_row = s2d.data() + (size_t(slot) * HH + y) * HW * IC;
+                float* sat4_row = sat4.data() + (size_t(k) * HH + y) * HW;
+                for (int x = 0; x < HW; ++x) {
+                    float* dst = dst_row + size_t(x) * IC;
+                    float s_sum = 0.0f, l_sum = 0.0f, v_sum = 0.0f;
+                    for (int dy = 0; dy < 4; ++dy) {
+                        const size_t off = size_t(4 * y + dy) * W + 4 * x;
+                        const float* cr = cin + off;
+                        for (int dx = 0; dx < 4; ++dx) dst[dy * 4 + dx] = cr[dx];
+                        if (!square) {
+                            const size_t koff = size_t(k) * RW + off;
+                            const float* sr = raw_sat_r.data() + koff;
+                            const float* lr = raw_luma_r.data() + koff;
+                            const float* vr = valid_r.data() + koff;
+                            for (int dx = 0; dx < 4; ++dx) {
+                                s_sum += sr[dx];
+                                l_sum += lr[dx];
+                                v_sum += vr[dx];
+                            }
+                        } else if (rc) {
+                            const uint8_t* r = rc + off;
+                            for (int dx = 0; dx < 4; ++dx) {
+                                s_sum += (r[dx] >= 249) ? 1.0f : 0.0f;
+                                l_sum += float(r[dx]);
+                                v_sum += vm ? (vm[off + dx] ? 1.0f : 0.0f) : 1.0f;
+                            }
+                        }
+                    }
+                    float s4, l4, v4;
+                    if (!square) {
+                        s4 = s_sum * kInv16; l4 = l_sum * kInv16; v4 = v_sum * kInv16;
+                    } else if (rc) {
+                        s4 = s_sum * kInv16 * v_scale; l4 = l_sum * (kInv255 * kInv16) * v_scale; v4 = v_sum * kInv16 * v_scale;
+                    } else {
+                        s4 = 0.0f; l4 = 0.5f * v_scale; v4 = v_scale;
+                    }
+                    sat4_row[x] = s4;
+                    dst[16] = s4;
+                    dst[17] = l4;
+                    dst[18] = v4;
+                    dst[19] = oa;
+                }
+            }
+        }
+    }
+
+    std::vector<float> masks;
+    std::vector<Models::Buffer> in = {{s2d.data(), s2d.size() * sizeof(float)}};
+    if (S > 0) {
+        masks.assign(size_t(2) * S * PH * PW * MC, 0.0f);
+        for (int h = 0; h < N; ++h) {
+            if (!items[h].second_valid) continue;
+            const int pair_idx = slot_of[h][0];
+            for (int v = 0; v < 2; ++v) {
+                const int dst_slot = (v == 1) ? pair_idx : (S + pair_idx);
+                for (int y = 0; y < PH; ++y)
+                    for (int x = 0; x < PW; ++x) {
+                        float* dst = masks.data() + ((size_t(dst_slot) * PH + y) * PW + x) * MC;
+                        std::fill(dst, dst + MC, 1.0f);
+                    }
+            }
+        }
+        in.push_back({masks.data(), masks.size() * sizeof(float)});
+    }
+    const auto t1 = Clock::now();
+    const auto out = run(prog->run, in, items[0].geometry);
+    const auto t2 = Clock::now();
+    if (out.size() != 4) throw std::runtime_error("NIR NPU split_v10_opt output count mismatch (expected 4)");
+    if (out[prog->out_hm].size() != size_t(HH) * SL * HW * HC * sizeof(float) ||
+        out[prog->out_s].size() != size_t(HH) * SL * HW * SC * sizeof(float) ||
+        out[prog->out_pose].size() != size_t(PH) * SL * PW * PC * sizeof(float) ||
+        out[prog->out_f].size() != size_t(FH) * SL * FW * FC * sizeof(float))
+        throw std::runtime_error("NIR NPU split_v10_opt output size mismatch");
+
+    auto unpack_w = [&](const std::vector<uint8_t>& bytes, int H, int Wd, int C, std::vector<float>& dst_all) {
+        const float* src_all = reinterpret_cast<const float*>(bytes.data());
+        dst_all.assign(size_t(N) * 2 * C * H * Wd, 0.0f);
+        for (int h = 0; h < N; ++h)
+            for (int v = 0; v < 2; ++v) {
+                const int slot = slot_of[h][v];
+                if (slot < 0) continue;
+                const int k = 2 * h + v;
+                float* dst = dst_all.data() + size_t(k) * C * H * Wd;
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < Wd; ++x) {
+                        const float* src = src_all + ((size_t(y) * SL + slot) * Wd + x) * C;
+                        for (int c = 0; c < C; ++c) dst[(size_t(c) * H + y) * Wd + x] = src[c];
+                    }
+            }
+    };
+    std::vector<float> hm, sfeat, pose;
+    unpack_w(out[prog->out_hm], HH, HW, HC, hm);
+    unpack_w(out[prog->out_s], HH, HW, SC, sfeat);
+    unpack_w(out[prog->out_pose], PH, PW, PC, pose);
+    std::vector<float> hp(size_t(N) * 2 * FC, 0.0f);
+    {
+        const float* of = reinterpret_cast<const float*>(out[prog->out_f].data());
+        const double inv_f = 1.0 / double(FH * FW);
+        std::vector<double> acc_f(FC);
+        for (int h = 0; h < N; ++h)
+            for (int v = 0; v < 2; ++v) {
+                const int slot = slot_of[h][v];
+                if (slot < 0) continue;
+                const int k = 2 * h + v;
+                std::fill(acc_f.begin(), acc_f.end(), 0.0);
+                for (int y = 0; y < FH; ++y)
+                    for (int x = 0; x < FW; ++x) {
+                        const float* src = of + ((size_t(y) * SL + slot) * FW + x) * FC;
+                        for (int c = 0; c < FC; ++c) acc_f[c] += double(src[c]);
+                    }
+                float* pool = hp.data() + size_t(k) * FC;
+                for (int c = 0; c < FC; ++c) pool[c] = float(acc_f[c] * inv_f);
+            }
+    }
+
+    const auto t3 = Clock::now();
+    std::vector<float> kp_buf(size_t(N) * 2 * kJoints), disp_buf(size_t(N) * kJoints), vis_buf(size_t(N) * kJoints);
+    std::vector<float> kphm_buf(size_t(N) * 2 * kJoints), disphm_buf(size_t(N) * kJoints);
+    std::vector<float> exist_buf(size_t(N), 0.f), side_buf(size_t(N), 0.f);
+    bool have_exist = false, have_side = false;
+    if (v12_heads) {
+        const bool want_tok = std::any_of(items, items + N, [](const auto& it) { return it.joint_tokens != nullptr; });
+        const bool want_prof = std::any_of(items, items + N, [](const auto& it) { return it.profile != nullptr; });
+        const bool want_vmax = std::any_of(items, items + N, [](const auto& it) { return it.vis_max != nullptr; });
+        const bool want_rf = std::any_of(items, items + N, [](const auto& it) { return it.rel_feats != nullptr; });
+        const bool want_c3d = std::any_of(items, items + N, [](const auto& it) { return it.cand_3d != nullptr; });
+        const bool want_cp = std::any_of(items, items + N, [](const auto& it) { return it.cand_probs != nullptr; });
+        const bool want_cv = std::any_of(items, items + N, [](const auto& it) { return it.cand_valid != nullptr; });
+        const int dm = v12_heads->config().d_model;
+        std::vector<float> tok_buf(want_tok ? size_t(N) * kJoints * dm : 0);
+        std::vector<float> prof_buf(want_prof ? size_t(N) * 33 : 0);
+        std::vector<float> vmax_buf(want_vmax ? size_t(N) * kJoints : 0);
+        std::vector<float> rf_buf(want_rf ? size_t(N) * kJoints * 8 : 0);
+        std::vector<float> c3d_buf(want_c3d ? size_t(N) * kJoints * 9 * 3 : 0);
+        std::vector<float> cp_buf(want_cp ? size_t(N) * kJoints * 9 : 0);
+        std::vector<uint8_t> cv_buf(want_cv ? size_t(N) * kJoints * 9 : 0);
+        V12HeadsInputs hin{hm.data(), sfeat.data(), pose.data(), hp.data(), sat4.data(), geo.data(), sv.data()};
+        V12HeadsOutputs hout;
+        hout.keypoints = kp_buf.data();
+        hout.disparity = disp_buf.data();
+        hout.visibility_logit = vis_buf.data();
+        hout.keypoints_hm = kphm_buf.data();
+        hout.disparity_hm = disphm_buf.data();
+        hout.hand_existence_logit = vo_exist ? exist_buf.data() : nullptr;
+        hout.correct_side_logit = vo_side ? side_buf.data() : nullptr;
+        hout.joint_tokens = want_tok ? tok_buf.data() : nullptr;
+        hout.profile = want_prof ? prof_buf.data() : nullptr;
+        hout.vis_max = want_vmax ? vmax_buf.data() : nullptr;
+        hout.rel_feats = want_rf ? rf_buf.data() : nullptr;
+        hout.cand_3d = want_c3d ? c3d_buf.data() : nullptr;
+        hout.cand_probs = want_cp ? cp_buf.data() : nullptr;
+        hout.cand_valid = want_cv ? cv_buf.data() : nullptr;
+        v12_heads->run(N, hin, hout);
+        have_exist = vo_exist;
+        have_side = vo_side;
+        for (int h = 0; h < N; ++h) {
+            const auto& it = items[h];
+            if (it.joint_tokens) std::memcpy(it.joint_tokens, tok_buf.data() + size_t(h) * kJoints * dm, sizeof(float) * kJoints * dm);
+            if (it.profile) std::memcpy(it.profile, prof_buf.data() + size_t(h) * 33, sizeof(float) * 33);
+            if (it.vis_max) std::memcpy(it.vis_max, vmax_buf.data() + size_t(h) * kJoints, sizeof(float) * kJoints);
+            if (it.rel_feats) std::memcpy(it.rel_feats, rf_buf.data() + size_t(h) * kJoints * 8, sizeof(float) * kJoints * 8);
+            if (it.cand_3d) std::memcpy(it.cand_3d, c3d_buf.data() + size_t(h) * kJoints * 9 * 3, sizeof(float) * kJoints * 9 * 3);
+            if (it.cand_probs) std::memcpy(it.cand_probs, cp_buf.data() + size_t(h) * kJoints * 9, sizeof(float) * kJoints * 9);
+            if (it.cand_valid) std::memcpy(it.cand_valid, cv_buf.data() + size_t(h) * kJoints * 9, size_t(kJoints * 9));
+        }
+    } else {
+        const int64_t hshape[5] = {N, 2, HC, HH, HW}, sfshape[5] = {N, 2, SC, HH, HW}, poseshape[5] = {N, 2, PC, PH, PW};
+        const int64_t pshape[3] = {N, 2, FC}, satshape[4] = {N, 2, HH, HW}, gshape[2] = {N, 8}, sshape[1] = {N};
+        Ort::Value hin[7] = {Ort::Value::CreateTensor<float>(mem, hm.data(), hm.size(), hshape, 5),
+                             Ort::Value::CreateTensor<float>(mem, sfeat.data(), sfeat.size(), sfshape, 5),
+                             Ort::Value::CreateTensor<float>(mem, pose.data(), pose.size(), poseshape, 5),
+                             Ort::Value::CreateTensor<float>(mem, hp.data(), hp.size(), pshape, 3),
+                             Ort::Value::CreateTensor<float>(mem, sat4.data(), sat4.size(), satshape, 4),
+                             Ort::Value::CreateTensor<float>(mem, geo.data(), geo.size(), gshape, 2),
+                             Ort::Value::CreateTensor<float>(mem, sv.data(), sv.size(), sshape, 1)};
+        const char* hin_names[] = {"hm_disp", "s_feat", "pose8", "f16_pool", "sat4", "geometry", "second_valid"};
+        std::vector<const char*> hout_names = {"keypoints", "disparity", "visibility_logit", "keypoints_hm", "disparity_hm"};
+        int exist_idx = -1, side_idx = -1;
+        if (vo_exist) { exist_idx = int(hout_names.size()); hout_names.push_back("hand_existence_logit"); }
+        if (vo_side) { side_idx = int(hout_names.size()); hout_names.push_back("correct_side_logit"); }
+        auto r = heads->Run(Ort::RunOptions{nullptr}, hin_names, hin, 7, hout_names.data(), hout_names.size());
+        std::memcpy(kp_buf.data(), r[0].GetTensorData<float>(), kp_buf.size() * sizeof(float));
+        std::memcpy(disp_buf.data(), r[1].GetTensorData<float>(), disp_buf.size() * sizeof(float));
+        std::memcpy(vis_buf.data(), r[2].GetTensorData<float>(), vis_buf.size() * sizeof(float));
+        std::memcpy(kphm_buf.data(), r[3].GetTensorData<float>(), kphm_buf.size() * sizeof(float));
+        std::memcpy(disphm_buf.data(), r[4].GetTensorData<float>(), disphm_buf.size() * sizeof(float));
+        if (exist_idx >= 0) { std::memcpy(exist_buf.data(), r[exist_idx].GetTensorData<float>(), size_t(N) * sizeof(float)); have_exist = true; }
+        if (side_idx >= 0) { std::memcpy(side_buf.data(), r[side_idx].GetTensorData<float>(), size_t(N) * sizeof(float)); have_side = true; }
+    }
+    const auto t4 = Clock::now();
+    for (int h = 0; h < N; ++h) {
+        const auto& it = items[h];
+        std::memcpy(it.kp, kp_buf.data() + size_t(h) * 2 * kJoints, 2 * kJoints * sizeof(float));
+        std::memcpy(it.disp, disp_buf.data() + size_t(h) * kJoints, kJoints * sizeof(float));
+        std::memcpy(it.vis_logit, vis_buf.data() + size_t(h) * kJoints, kJoints * sizeof(float));
+        if (it.kp_hm) std::memcpy(it.kp_hm, kphm_buf.data() + size_t(h) * 2 * kJoints, 2 * kJoints * sizeof(float));
+        if (it.disp_hm) std::memcpy(it.disp_hm, disphm_buf.data() + size_t(h) * kJoints, kJoints * sizeof(float));
+        if (it.exist_logit && have_exist) *it.exist_logit = exist_buf[h];
+        if (it.side_logit && have_side) *it.side_logit = side_buf[h];
+    }
+    const auto t5 = Clock::now();
+
+    static const bool timing = std::getenv("NIRHANDS_V9_TIMING") != nullptr;
+    if (timing) {
+        static std::vector<std::array<double, 6>> acc;
+        auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        acc.push_back({ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t0, t5), double(N)});
+        if (acc.size() == 60) {
+            double p[5];
+            for (int i = 0; i < 5; ++i) {
+                std::vector<double> v;
+                for (const auto& a : acc) v.push_back(a[i]);
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                p[i] = v[v.size() / 2];
+            }
+            double hands = 0;
+            for (const auto& a : acc) hands += a[5];
+            std::fprintf(stderr, "[v12 timing] 60 calls, %.2f hands/call | ms p50: pack %.2f, npu %.2f, unpack %.2f, heads %.2f, total %.2f (%s)\n",
+                         hands / 60.0, p[0], p[1], p[2], p[3], p[4], v12_heads ? "native" : "ort");
+            acc.clear();
+        }
+    }
+    static const char* dump = std::getenv("NIRHANDS_V9_DUMP");
+    static int dumped = 0;
+    static const int dump_max = std::getenv("NIRHANDS_V9_DUMP_HANDS") ? std::atoi(std::getenv("NIRHANDS_V9_DUMP_HANDS")) : 64;
+    if (dump && dumped < dump_max) {
+        auto put = [&](const char* name, const void* p, size_t bytes) {
+            if (FILE* f = std::fopen((std::string(dump) + "/" + name).c_str(), "ab")) { std::fwrite(p, 1, bytes, f); std::fclose(f); }
+        };
+        for (int h = 0; h < N && dumped < dump_max; ++h, ++dumped) {
+            put("input.f32", items[h].input, 2 * KK * sizeof(float));
+            if (items[h].raw_crop) put("raw_crop.u8", items[h].raw_crop, 2 * KK);
+            if (items[h].valid) put("valid.u8", items[h].valid, 2 * KK);
+            put("geometry.f32", geo.data() + h * 8, 8 * sizeof(float));
+            put("second_valid.f32", sv.data() + h, sizeof(float));
+            put("keypoints.f32", kp_buf.data() + size_t(h) * 2 * kJoints, 2 * kJoints * sizeof(float));
+            put("disparity.f32", disp_buf.data() + size_t(h) * kJoints, kJoints * sizeof(float));
+            if (have_exist) put("exist_logit.f32", exist_buf.data() + h, sizeof(float));
+        }
+    }
+}
+
 Models::Models(const std::string& dir, int threads) : impl_(new Impl) {
     std::ifstream f(dir + "/manifest.json");
     if (!f) throw std::runtime_error("cannot read " + dir + "/manifest.json");
@@ -554,8 +1028,9 @@ Models::Models(const std::string& dir, int threads) : impl_(new Impl) {
     impl_->tight_crop = manifest_tight_crop(manifest);
     impl_->read_temporal(manifest);
     impl_->read_crop_angle(manifest);
-    if (manifest_optional(manifest, "npu_graph") == "\"split_v9_opt_v2\"")
-        throw std::runtime_error("split_v9_opt_v2 requires a QNN16 program");
+    const std::string g_opt = manifest_optional(manifest, "npu_graph");
+    if (g_opt == "\"split_v9_opt_v2\"" || g_opt == "\"split_v10_opt\"")
+        throw std::runtime_error("split_v9_opt_v2 / split_v10_opt requires a QNN16 program");
     impl_->read_npu_split(manifest, dir);
     Ort::SessionOptions o;
     o.SetIntraOpNumThreads(threads);
@@ -615,11 +1090,35 @@ Models::~Models() {
 }
 int Models::detector_size() const { return impl_->det_size; }
 bool Models::detector_agnostic() const { return impl_->det_agnostic; }
+bool Models::detector_hybrid() const { return impl_->det_hybrid; }
+bool Models::detector_use_sat() const { return impl_->det_use_sat; }
 bool Models::cpu_detector() const { return impl_->cpu_detector && !impl_->hybrid; }
 bool Models::detector_accepts_nhwc() const { return impl_->run && !impl_->cpu_detector; }
 int Models::detector_out_channels() const { return impl_->det_out_c; }
 int Models::detector_grid() const { return impl_->det_grid(); }
-bool Models::has_side_logit() const { return impl_->split_v9_opt_v2 && impl_->vo_side; }
+double Models::detector_threshold() const { return impl_->det_threshold; }
+double Models::detector_candidate_threshold() const { return impl_->det_cand_threshold; }
+double Models::detector_single_view_threshold() const { return impl_->det_single_view_threshold; }
+bool Models::has_side_logit() const { return (impl_->split_v9_opt_v2 || impl_->split_v10_opt) && impl_->vo_side; }
+bool Models::has_exist_logit() const { return impl_->split_v10_opt && impl_->vo_exist; }
+bool Models::peak_union_crop() const { return impl_->peak_union; }
+bool Models::has_causal_p2() const { return impl_->causal_p2 != nullptr; }
+bool Models::soft_angle_filter() const { return impl_->soft_angle; }
+double Models::soft_vis_floor() const { return impl_->soft_vfloor; }
+double Models::soft_vis_ceil() const { return impl_->soft_vceil; }
+Joints Models::step_causal_p2(const Joints& joints_world, const std::array<float, 33>& profile, bool is_right,
+                              double time_s, const float* rel_feats_21x8, const Joints* hm_world,
+                              const float* joint_tokens_21xD, void* state_ptr) const {
+    if (!impl_->causal_p2 || !state_ptr) return joints_world;
+    auto* st = static_cast<V12CausalState*>(state_ptr);
+    return impl_->causal_p2->step(joints_world, profile, is_right, time_s, rel_feats_21x8, hm_world, joint_tokens_21xD, *st);
+}
+std::shared_ptr<void> Models::make_causal_p2_state() const {
+    return std::make_shared<V12CausalState>();
+}
+void Models::reset_causal_p2_state(void* state_ptr) const {
+    if (state_ptr) static_cast<V12CausalState*>(state_ptr)->reset();
+}
 int Models::keypoint_size() const { return impl_->kp_size; }
 bool Models::tight_crop() const { return impl_->tight_crop; }
 bool Models::is_skeleton() const { return impl_->skeleton; }
@@ -687,8 +1186,11 @@ void Models::detect(const float* input, std::vector<float>& maps, bool input_nhw
     if (!impl_->detector) throw std::runtime_error("no ORT detector session (pure NPU models)");
     const int64_t shape[4] = {2, CI, G, G};
     Ort::Value in = Ort::Value::CreateTensor<float>(impl_->mem, const_cast<float*>(input), in_count, shape, 4);
-    const char* in_names[] = {"image"};
-    const char* out_names[] = {"maps"};
+    Ort::AllocatorWithDefaultOptions alloc;
+    auto in_name_alloc = impl_->detector->GetInputNameAllocated(0, alloc);
+    auto out_name_alloc = impl_->detector->GetOutputNameAllocated(0, alloc);
+    const char* in_names[] = {in_name_alloc.get()};
+    const char* out_names[] = {out_name_alloc.get()};
     auto out = impl_->detector->Run(Ort::RunOptions{nullptr}, in_names, &in, 1, out_names, 1);
     const auto info = out[0].GetTensorTypeAndShapeInfo();
     const size_t count = info.GetElementCount();
@@ -984,10 +1486,10 @@ void Models::keypoints_backend(int slot, bool npu, const float* input, bool seco
 
 void Models::set_npu_batch(int batch) {
     if (batch < 1) throw std::runtime_error("NIR NPU batch must be >= 1");
-    // split_v9 programs take 2 crops per hand: the viewer passes the program's first input batch (2 * hands).
-    if (impl_->split_v9_opt_v2) {
-        if (batch != 2 * impl_->v9_hands) throw std::runtime_error("split_v9_opt_v2 program batch != 2 * manifest npu_hands");
-        if (impl_->hybrid) throw std::runtime_error("split_v9 programs do not support --hybrid");
+    // split_v9 / split_v10 programs take 2 crops per hand: the viewer passes the program's first input batch (2 * hands).
+    if (impl_->split_v9_opt_v2 || impl_->split_v10_opt) {
+        if (batch != 2 * impl_->v9_hands) throw std::runtime_error("split_v9/v10 program batch != 2 * manifest npu_hands");
+        if (impl_->hybrid) throw std::runtime_error("split_v9/v10 programs do not support --hybrid");
         batch = impl_->v9_hands;
     }
     impl_->npu_program_batch = batch;
@@ -1000,12 +1502,30 @@ void Models::add_npu_keypoint_program(size_t run_index, int stereo, int mono,
                                       const std::vector<std::vector<size_t>>& input_shapes,
                                       const std::vector<std::vector<size_t>>& output_shapes) {
     auto& m = *impl_;
-    if (!m.split_v9_opt_v2 || m.hybrid || !m.run)
-        throw std::runtime_error("mixed keypoint programs need a split_v9_opt_v2 NPU package");
+    if ((!m.split_v9_opt_v2 && !m.split_v10_opt) || m.hybrid || !m.run)
+        throw std::runtime_error("mixed keypoint programs need a split_v9_opt_v2 or split_v10_opt NPU package");
     if (run_index < 2) throw std::runtime_error("a mixed keypoint program needs its own Run index");
     if (stereo < 0 || mono < 0 || stereo + mono < 1 || stereo + mono > m.v9_hands)
         throw std::runtime_error("bad mixed keypoint program hand counts");
     const size_t slots = size_t(2 * stereo + mono);
+    const std::string name = "mixed keypoint program s" + std::to_string(stereo) + "m" + std::to_string(mono);
+    if (m.split_v10_opt) {
+        std::vector<std::vector<size_t>> in{{slots, size_t(m.v9_rows / 4), size_t(m.v9_cols / 4), size_t(m.vo_in_c)}};
+        if (stereo) in.push_back({size_t(2 * stereo), size_t(m.vo_pose_h), size_t(m.vo_pose_w), size_t(m.vo_mask_c)});
+        if (input_shapes != in) throw std::runtime_error(name + " inputs do not match the manifest");
+        const std::vector<size_t> want[4] = {{1, size_t(m.vo_hm_h), slots * m.vo_hm_w, size_t(m.vo_hm_c)},
+                                             {1, size_t(m.vo_s_h), slots * m.vo_s_w, size_t(m.vo_s_c)},
+                                             {1, size_t(m.vo_f_h), slots * m.vo_f_w, size_t(m.vo_f_c)},
+                                             {1, size_t(m.vo_pose_h), slots * m.vo_pose_w, size_t(m.vo_pose_c)}};
+        int index[4] = {-1, -1, -1, -1};
+        for (int k = 0; k < 4; ++k)
+            for (size_t i = 0; i < output_shapes.size(); ++i)
+                if (output_shapes[i] == want[k]) index[k] = int(i);
+        if (output_shapes.size() != 4 || index[0] < 0 || index[1] < 0 || index[2] < 0 || index[3] < 0)
+            throw std::runtime_error(name + " outputs do not match the manifest");
+        m.v9_programs.push_back({run_index, stereo, mono, index[0], index[1], index[2], index[3]});
+        return;
+    }
     // NHWC inputs: crops_s2d4 [2S+M, R/4, W/4, IC], glare_masks [2S, HH, HW, MC] (absent when S = 0).
     std::vector<std::vector<size_t>> in{{slots, size_t(m.v9_rows / 4), size_t(m.v9_cols / 4), size_t(m.vo_in_c)}};
     if (stereo) in.push_back({size_t(2 * stereo), size_t(m.vo_hm_h), size_t(m.vo_hm_w), size_t(m.vo_mask_c)});
@@ -1018,11 +1538,10 @@ void Models::add_npu_keypoint_program(size_t run_index, int stereo, int mono,
     for (int k = 0; k < 3; ++k)
         for (size_t i = 0; i < output_shapes.size(); ++i)
             if (output_shapes[i] == want[k]) index[k] = int(i);
-    const std::string name = "mixed keypoint program s" + std::to_string(stereo) + "m" + std::to_string(mono);
     if (input_shapes != in) throw std::runtime_error(name + " inputs do not match the manifest");
     if (output_shapes.size() != 3 || index[0] < 0 || index[1] < 0 || index[2] < 0)
         throw std::runtime_error(name + " outputs do not match the manifest");
-    m.v9_programs.push_back({run_index, stereo, mono, index[0], index[1], index[2]});
+    m.v9_programs.push_back({run_index, stereo, mono, index[0], index[1], index[2], -1});
 }
 
 int Models::npu_keypoint_program_for(int stereo, int mono) const {
@@ -1033,7 +1552,8 @@ int Models::npu_keypoint_program_for(int stereo, int mono) const {
 void Models::keypoints_batch(const KeypointCall* items, size_t count) {
     if (!count) return;
     const int B = impl_->npu_batch;
-    if (!impl_->run || impl_->hybrid || impl_->temporal || !impl_->skeleton || (B <= 1 && !impl_->split_v9_opt_v2) || count > size_t(B))
+    if (!impl_->run || impl_->hybrid || impl_->temporal || !impl_->skeleton ||
+        (B <= 1 && !impl_->split_v9_opt_v2 && !impl_->split_v10_opt) || count > size_t(B))
         throw std::runtime_error("NIR NPU keypoints_batch called with invalid configuration");
     if (impl_->npu_split) {
         impl_->split_keypoints(items, count, B);
@@ -1127,12 +1647,17 @@ struct Pipeline::Track {
     double score = 0;
     std::vector<int> views;
     std::unique_ptr<OneEuro> filter;
+    std::unique_ptr<SoftAngleFilter> soft_filter;
     bool filter_world = false;   // filter state is in the world frame (step got world_from_head)
     bool confirmed = false;
     int unmatched_detections = 0;  // detector runs in a row without a matching seed
     double last_hit_t = 0;
     std::deque<double> spans;
     TemporalState temporal;  // temporal skeleton models only
+    std::shared_ptr<void> p2_state;        // V12 Causal Pillar 2 ring buffer state
+    std::vector<Vec3> peak_union_pts;      // V12 Peak-Union Crop secondary candidate points (world/head frame)
+    bool has_exist = false;
+    double exist_p = 1.0;
     bool right = false;
     bool side_agnostic = false;  // started from a class-agnostic seed: the keypoint model decides the side
     bool is_right() const { return right; }
@@ -1237,12 +1762,20 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
     };
 
     // ---- detection (Detector.__call__ + _need_detect) ----
-    bool need = confirmed_count() < cfg.max_hands;
+    const int n_conf = confirmed_count();
+    // 0 hands, tentative, or weak tracks search every frame for instant acquisition/recovery.
+    // With 1 confirmed hand, search for the 2nd hand every search_every frames; with 2, every detect_every frames.
+    bool need = (n_conf == 0);
     for (auto& tr : s.tracks) need = need || !tr->confirmed || tr->weak;
-    need = need || s.frame % cfg.detect_every == 0;
+    if (!need && n_conf < cfg.max_hands) need = (cfg.search_every <= 1) || (s.frame % cfg.search_every == 0);
+    if (!need && cfg.detect_every > 0) need = (s.frame % cfg.detect_every == 0);
     // Detector run on preprocessed views (thread-safe given its own buffers; one job in flight at a time).
-    const bool detector_nhwc = models_->detector_agnostic() && models_->detector_accepts_nhwc();
-    auto run_detector = [this, &cfg, detector_nhwc](std::vector<float> input, int image_w, int image_h) {
+    const bool repdet = models_->detector_agnostic() || models_->detector_hybrid();
+    const bool detector_nhwc = repdet && models_->detector_accepts_nhwc();
+    const double det_thr = models_->detector_threshold() > 0 ? models_->detector_threshold() : cfg.detect_threshold;
+    const double cand_thr = models_->detector_candidate_threshold() > 0 ? models_->detector_candidate_threshold() : cfg.candidate_threshold;
+    const double sv_thr = models_->detector_single_view_threshold() > 0 ? models_->detector_single_view_threshold() : cfg.single_view_threshold;
+    auto run_detector = [this, &cfg, detector_nhwc, det_thr, cand_thr, sv_thr](std::vector<float> input, int image_w, int image_h) {
         const auto d0 = std::chrono::steady_clock::now();
         Impl::Detected out;
         const int S = models_->detector_size(), h = S / 4, w = S / 4, C = models_->detector_out_channels();
@@ -1251,21 +1784,25 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
         std::array<std::vector<Detection>, 2> cands;
         for (int v = 0; v < 2; ++v) {
             const float* m = maps.data() + size_t(v) * C * h * w;
-            cands[v] = models_->detector_agnostic()
-                           ? decode_view_shared(m, h, w, image_w, image_h, cfg.candidate_threshold, cfg.agnostic_top_k,
-                                                cfg.agnostic_merge_fraction)
-                           : decode_view(m, h, w, image_w, image_h, cfg.candidate_threshold, cfg.top_k);
-            for (const auto& d : cands[v]) if (d.score >= cfg.detect_threshold) out.shown[v].push_back(d);
+            if (models_->detector_hybrid()) {
+                cands[v] = decode_view_hybrid(m, h, w, image_w, image_h, cand_thr, 4);
+            } else if (models_->detector_agnostic()) {
+                cands[v] = decode_view_shared(m, h, w, image_w, image_h, cand_thr, cfg.agnostic_top_k,
+                                              cfg.agnostic_merge_fraction);
+            } else {
+                cands[v] = decode_view(m, h, w, image_w, image_h, cand_thr, cfg.top_k);
+            }
+            for (const auto& d : cands[v]) if (d.score >= det_thr) out.shown[v].push_back(d);
         }
         SeedConfig sc;
-        sc.single_view_threshold = cfg.single_view_threshold;
+        sc.single_view_threshold = sv_thr;
         out.seeds = seed_hands(cands, rig_, sc);
         out.ms = ms_since(d0);
         return out;
     };
     auto preprocess = [&]() {
         const int S = models_->detector_size();
-        if (models_->detector_agnostic()) {
+        if (repdet) {
             const int G = models_->detector_grid();
             const size_t plane = size_t(G) * G, per_view = size_t(kRepDetInChannels) * plane;
             if (s.det_geometry.empty() || s.geometry_w != images[0].width || s.geometry_h != images[0].height) {
@@ -1278,20 +1815,21 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
                 s.geometry_h = images[0].height;
             }
             const size_t gsize = size_t(kRepDetGeomChannels) * plane;
+            const bool use_sat = models_->detector_use_sat();
             std::vector<float> input(2 * per_view);
-            auto f1 = std::async(std::launch::async, [&] {
-                detector_input_repdet(images[1], S, s.det_geometry.data() + gsize, input.data() + per_view, detector_nhwc);
+            auto f1 = TaskPool::shared().submit([&] {
+                detector_input_repdet(images[1], S, s.det_geometry.data() + gsize, input.data() + per_view, detector_nhwc, use_sat);
             });
-            detector_input_repdet(images[0], S, s.det_geometry.data(), input.data(), detector_nhwc);
-            f1.get();
+            detector_input_repdet(images[0], S, s.det_geometry.data(), input.data(), detector_nhwc, use_sat);
+            TaskPool::shared().wait(f1);
             return input;
         }
         std::vector<float> input(size_t(2) * S * S);
-        auto f1 = std::async(std::launch::async, [&] {
+        auto f1 = TaskPool::shared().submit([&] {
             detector_preprocess(images[1], S, input.data() + size_t(S) * S);
         });
         detector_preprocess(images[0], S, input.data());
-        f1.get();
+        TaskPool::shared().wait(f1);
         return input;
     };
     bool associate = false;
@@ -1414,11 +1952,15 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
                 tr.center = sd.center;
                 tr.velocity = {0, 0, 0};
                 tr.temporal = TemporalState{};
-                tr.has_joints = false;  // the next crop is built around the seed, not the drifted joints
+                models_->reset_causal_p2_state(tr.p2_state.get());
+                tr.peak_union_pts.clear();
+                // Keep tr.soft_filter and tr.has_joints: build_track_sample shifts the tight crop to the new seed
+                // and SoftAngleFilter converges smoothly without snapping to an unsmoothed raw frame.
             }
             if (sd.side_known) tr.update_side(sd.is_right ? sd.score : -sd.score, cfg);
+            const bool exist_ok = !cfg.exist_gate || !tr.has_exist || tr.exist_p >= cfg.confirm_existence;
             if (!tr.confirmed && tr.hits >= cfg.confirm_hits && tr.has_joints && confirmed_count() < cfg.max_hands &&
-                tr.vis_mean() >= cfg.confirm_visibility && int(tr.spans.size()) >= cfg.confirm_span_frames &&
+                exist_ok && tr.vis_mean() >= cfg.confirm_visibility && int(tr.spans.size()) >= cfg.confirm_span_frames &&
                 median({tr.spans.begin(), tr.spans.end()}) >= cfg.confirm_span_m)
                 tr.confirmed = true;
         }
@@ -1457,9 +1999,15 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
             bool near = false;
             // An unmatched agnostic stereo seed inside another track's motion gate can be a second hand: tighter test.
             const bool tight = !sd.side_known && sd.views.size() == 2;
-            for (auto& tr : s.tracks)
-                near = near || (tight ? norm(sd.center - ref_center(*tr)) <= cfg.agnostic_duplicate_m
-                                      : cost(sd, ref_center(*tr)) <= 1.0);
+            for (auto& tr : s.tracks) {
+                const bool opp = sd.side_known && !tr->side_agnostic && (sd.is_right != tr->is_right());
+                if (opp) {
+                    near = near || norm(sd.center - ref_center(*tr)) <= 0.015;
+                } else {
+                    near = near || (tight ? norm(sd.center - ref_center(*tr)) <= cfg.agnostic_duplicate_m
+                                          : cost(sd, ref_center(*tr)) <= 1.0);
+                }
+            }
             if (near) continue;
             auto tr = std::make_unique<Track>();
             tr->id = s.next_id;
@@ -1498,8 +2046,19 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
         bool ok = false; Joints joints{}; std::array<float, kJoints> vis{}; bool stereo = false;
         bool has_heatmap = false; Joints heatmap{};  // skeleton models: decoded auxiliary heatmap keypoints
         bool has_side = false; double side_p = 0.5;   // sigmoid(correct_side_logit): the crop's side is right
+        bool has_exist = false; double exist_p = 1.0; // sigmoid(hand_existence_logit): real hand present in crop
+        bool has_p2 = false;
+        std::array<float, kJoints * 96> joint_tokens{};
+        std::array<float, 33> profile{};
+        std::array<float, kJoints> vis_max{};
+        std::array<float, kJoints * 8> rel_feats{};
+        std::vector<Vec3> peak_union_pts;
     };
-    const bool want_heatmap = models_->is_skeleton() && cfg.output != TrackerConfig::Output::Skeleton;
+    const bool want_p2 = models_->has_causal_p2();
+    static const bool no_peak_union = std::getenv("NIRHANDS_NO_PEAK_UNION") != nullptr;
+    const bool want_pu = models_->peak_union_crop() && !no_peak_union;
+    const bool want_soft = models_->soft_angle_filter();
+    const bool want_heatmap = models_->is_skeleton() && (cfg.output != TrackerConfig::Output::Skeleton || want_p2);
     std::vector<Out> outs(s.tracks.size());
     static const bool trace_tracks = std::getenv("NIRHANDS_TRACE_TRACKS") != nullptr;
     std::vector<double> slot_ms(s.tracks.size());
@@ -1551,7 +2110,8 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
     // Hybrid models have a third (ORT) slot: a tentative third track runs beside the two hands, not after them.
     const int batch = models_->npu_batch();
     const bool model_side = cfg.model_side && cfg.model_side_weight > 0 && models_->has_side_logit();
-    if ((batch > 1 || model_side) && !models_->is_temporal() && !s.tracks.empty()) {
+    const bool model_exist = models_->has_exist_logit();
+    if ((batch > 1 || model_side || model_exist) && !models_->is_temporal() && !s.tracks.empty()) {
         std::vector<Sample> opposite(model_side ? s.tracks.size() : 0);
         auto build_track_sample = [&](size_t i, bool flip) -> Sample {
             if (flip) return std::move(opposite[i]);
@@ -1568,12 +2128,26 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
                         max_pt[c] = std::max(max_pt[c], p[c]);
                     }
                 }
+                if (want_pu) {
+                    for (const Vec3& q : tr.peak_union_pts) {
+                        const Vec3 p = q + shift;
+                        for (int c = 0; c < 3; ++c) {
+                            min_pt[c] = std::min(min_pt[c], p[c]);
+                            max_pt[c] = std::max(max_pt[c], p[c]);
+                        }
+                    }
+                }
                 anchor = 0.5 * (min_pt + max_pt);
                 double max_d = 0;
                 for (int j = 0; j < kJoints; ++j)
                     max_d = std::max(max_d, norm(tr.joints[j] + shift - anchor));
+                if (want_pu) {
+                    for (const Vec3& q : tr.peak_union_pts)
+                        max_d = std::max(max_d, norm(q + shift - anchor));
+                }
                 double half = std::min(std::max(max_d * 1.3, 0.06), 0.16);
                 radius = half * 0.8;
+                if (want_pu) radius = std::max(radius, 0.078);
             }
             Sample* retry = model_side && !tr.confirmed ? &opposite[i] : nullptr;
             return build_sample(images, rig_, anchor, tr.is_right(), K, radius, 0.8, retry);
@@ -1587,22 +2161,50 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
             if (n > 1) {
                 std::vector<std::future<Sample>> futs;
                 for (size_t k = 1; k < n; ++k)
-                    futs.push_back(std::async(std::launch::async, build_track_sample, idx[i0 + k], flip));
+                    futs.push_back(TaskPool::shared().submit(
+                        [&build_track_sample, j = idx[i0 + k], flip] { return build_track_sample(j, flip); }));
                 samples[0] = build_track_sample(idx[i0], flip);
-                for (size_t k = 1; k < n; ++k) samples[k] = futs[k - 1].get();
+                for (size_t k = 1; k < n; ++k) samples[k] = TaskPool::shared().wait(futs[k - 1]);
             } else {
                 samples[0] = build_track_sample(idx[i0], flip);
             }
             std::vector<std::array<float, 2 * kJoints>> kp(n), kp_hm(n);
-            std::vector<std::array<float, kJoints>> disp(n), vl(n), disp_hm(n);
+            std::vector<std::array<float, kJoints>> disp(n), vl(n), disp_hm(n), vmax(n);
             std::vector<float> side_logit(n, std::numeric_limits<float>::quiet_NaN());
+            std::vector<float> exist_logit(n, std::numeric_limits<float>::quiet_NaN());
+            std::vector<std::array<float, kJoints * 96>> jtok(want_p2 ? n : 0);
+            std::vector<std::array<float, 33>> prof(want_p2 ? n : 0);
+            std::vector<std::array<float, kJoints * 8>> rfeats(want_p2 ? n : 0);
+            std::vector<std::array<float, kJoints * 9 * 3>> c3d(want_pu ? n : 0);
+            std::vector<std::array<float, kJoints * 9>> cprob(want_pu ? n : 0);
+            std::vector<std::array<uint8_t, kJoints * 9>> cval(want_pu ? n : 0);
             std::vector<Models::KeypointCall> calls(n);
             for (size_t k = 0; k < n; ++k) {
-                calls[k] = {samples[k].input.data(), samples[k].second_valid, &samples[k].geometry,
-                            kp[k].data(), disp[k].data(), vl[k].data(),
-                            want_heatmap ? kp_hm[k].data() : nullptr,
-                            want_heatmap ? disp_hm[k].data() : nullptr,
-                            model_side ? &side_logit[k] : nullptr};
+                Models::KeypointCall c;
+                c.input = samples[k].input.data();
+                c.second_valid = samples[k].second_valid;
+                c.geometry = &samples[k].geometry;
+                c.kp = kp[k].data();
+                c.disp = disp[k].data();
+                c.vis_logit = vl[k].data();
+                c.kp_hm = want_heatmap ? kp_hm[k].data() : nullptr;
+                c.disp_hm = want_heatmap ? disp_hm[k].data() : nullptr;
+                c.side_logit = model_side ? &side_logit[k] : nullptr;
+                c.raw_crop = samples[k].raw_crop.empty() ? nullptr : samples[k].raw_crop.data();
+                c.valid = samples[k].valid.empty() ? nullptr : samples[k].valid.data();
+                c.exist_logit = model_exist ? &exist_logit[k] : nullptr;
+                if (want_p2) {
+                    c.joint_tokens = jtok[k].data();
+                    c.profile = prof[k].data();
+                    c.rel_feats = rfeats[k].data();
+                }
+                if (want_p2 || want_soft) c.vis_max = vmax[k].data();
+                if (want_pu) {
+                    c.cand_3d = c3d[k].data();
+                    c.cand_probs = cprob[k].data();
+                    c.cand_valid = cval[k].data();
+                }
+                calls[k] = c;
             }
             models_->keypoints_batch(calls.data(), n);
             const double dt_ms = ms_since(r0);
@@ -1620,12 +2222,37 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
                         o.has_heatmap = o.has_heatmap && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
                 }
                 for (int j = 0; j < kJoints; ++j) o.vis[j] = float(1.0 / (1.0 + std::exp(-double(vl[k][j]))));
+                o.vis_max = (want_p2 || want_soft) ? vmax[k] : o.vis;
                 o.stereo = samples[k].geometry.stereo;
                 if (std::isfinite(side_logit[k])) {
                     o.has_side = true;
                     o.side_p = 1.0 / (1.0 + std::exp(-double(side_logit[k])));
                 }
-                dst[ti] = o;
+                if (std::isfinite(exist_logit[k])) {
+                    o.has_exist = true;
+                    o.exist_p = 1.0 / (1.0 + std::exp(-double(exist_logit[k])));
+                }
+                if (want_p2) {
+                    o.has_p2 = true;
+                    o.joint_tokens = jtok[k];
+                    o.profile = prof[k];
+                    o.rel_feats = rfeats[k];
+                }
+                if (want_pu && o.ok) {
+                    const Vec3 wrist = o.joints[0];
+                    for (int j = 0; j < kJoints; ++j) {
+                        for (int q = 0; q < 9; ++q) {
+                            const int idx_q = j * 9 + q;
+                            if (!cval[k][idx_q] || cprob[k][idx_q] < 0.03f) continue;
+                            const Vec3 pw = model_point_to_world(samples[k].geometry, &c3d[k][idx_q * 3]);
+                            if (std::isfinite(pw[0]) && std::isfinite(pw[1]) && std::isfinite(pw[2]) &&
+                                norm(pw - wrist) <= 0.17) {
+                                o.peak_union_pts.push_back(pw);
+                            }
+                        }
+                    }
+                }
+                dst[ti] = std::move(o);
             }
           }
         };
@@ -1693,6 +2320,8 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
         }
         if (implausible || norm(root - tr.center) > cfg.max_jump_m) {
             tr.temporal = TemporalState{};  // the memory followed a rejected output
+            models_->reset_causal_p2_state(tr.p2_state.get());
+            tr.peak_union_pts.clear();
             tr.weak += 1;
             tr.velocity = {0, 0, 0};
             if (tr.has_joints) tr.center = tr.joints[kRoot];
@@ -1706,19 +2335,43 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
         tr.has_joints = true;
         tr.visibility = o.vis;
         tr.stereo = o.stereo;
+        tr.has_exist = o.has_exist;
+        tr.exist_p = o.exist_p;
+        tr.peak_union_pts = o.peak_union_pts;
         tr.t = t;
         if (o.has_side && model_side) {
             const double signed_p = 2.0 * o.side_p - 1.0;
             const double vote = tr.right ? signed_p : -signed_p;
-            tr.update_side(cfg.model_side_weight * (tr.confirmed ? 2.0 : 1.0) * vote, cfg);
+            if (tr.update_side(cfg.model_side_weight * (tr.confirmed ? 2.0 : 1.0) * vote, cfg)) {
+                models_->reset_causal_p2_state(tr.p2_state.get());
+                if (tr.soft_filter) tr.soft_filter->reset();
+            }
         }
         tr.center = root;
-        tr.weak = tr.vis_mean() < cfg.min_visibility ? tr.weak + 1 : 0;
-        if (tr.weak >= cfg.max_weak) { if (trace_gate) std::fprintf(stderr, "[drop] low-visibility%s #%d vis %.2f\n", tr.confirmed ? "" : "-tentative", tr.id, tr.vis_mean()); retire(tr); continue; }
-        // Shown joints (TrackerConfig::output). Tracking above keeps using the skeleton output.
+        const bool exist_low = cfg.exist_gate && tr.has_exist && tr.exist_p < cfg.min_existence;
+        tr.weak = (tr.vis_mean() < cfg.min_visibility || exist_low) ? tr.weak + 1 : 0;
+        if (tr.weak >= cfg.max_weak) { if (trace_gate) std::fprintf(stderr, "[drop] %s%s #%d vis %.2f exist %.2f\n", exist_low ? "low-existence" : "low-visibility", tr.confirmed ? "" : "-tentative", tr.id, tr.vis_mean(), tr.exist_p); retire(tr); continue; }
+        // Shown joints: when Causal Pillar 2 is loaded, refine raw static pose causally before smoothing.
         tr.shown = tr.joints;
         tr.combined = false;
-        if (o.has_heatmap && cfg.output == TrackerConfig::Output::Heatmap) {
+        if (want_p2 && o.has_p2) {
+            if (!tr.p2_state) tr.p2_state = models_->make_causal_p2_state();
+            if (world_from_head) {
+                Joints wj{}, whm{};
+                for (int j = 0; j < kJoints; ++j) wj[j] = (*world_from_head) * tr.joints[j];
+                if (o.has_heatmap)
+                    for (int j = 0; j < kJoints; ++j) whm[j] = (*world_from_head) * o.heatmap[j];
+                const Joints wout = models_->step_causal_p2(wj, o.profile, tr.is_right(), t,
+                                                            o.rel_feats.data(), o.has_heatmap ? &whm : nullptr,
+                                                            o.joint_tokens.data(), tr.p2_state.get());
+                const Pose head_from_world = world_from_head->inverse();
+                for (int j = 0; j < kJoints; ++j) tr.shown[j] = head_from_world * wout[j];
+            } else {
+                tr.shown = models_->step_causal_p2(tr.joints, o.profile, tr.is_right(), t,
+                                                   o.rel_feats.data(), o.has_heatmap ? &o.heatmap : nullptr,
+                                                   o.joint_tokens.data(), tr.p2_state.get());
+            }
+        } else if (o.has_heatmap && cfg.output == TrackerConfig::Output::Heatmap) {
             tr.shown = o.heatmap;
         } else if (o.has_heatmap && cfg.output == TrackerConfig::Output::Combined) {
             const bool right = tr.is_right();
@@ -1728,23 +2381,83 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
                 tr.combined = combine_skeleton(tr.joints, o.heatmap, right, profile, cfg.heatmap_angle_weight, tr.shown);
         }
         // Restart the filter if the frame it runs in changes (pose lookup started or failed).
-        if (!tr.filter || tr.filter_world != (world_from_head != nullptr))
-            tr.filter = std::make_unique<OneEuro>(cfg.min_cutoff, cfg.beta, cfg.d_cutoff);
-        tr.filter_world = world_from_head != nullptr;
-        if (world_from_head) {
-            Joints world{};
-            for (int j = 0; j < kJoints; ++j) world[j] = (*world_from_head) * tr.shown[j];
-            const Joints filtered = (*tr.filter)(world, t);
-            const Pose head_from_world = world_from_head->inverse();
-            for (int j = 0; j < kJoints; ++j) tr.smoothed[j] = head_from_world * filtered[j];
+        if (want_soft) {
+            if (!tr.soft_filter || tr.filter_world != (world_from_head != nullptr)) {
+                SoftAngleFilter::Config sc;
+                sc.is_right = tr.is_right();
+                sc.soft_vis_floor = models_->soft_vis_floor();
+                sc.soft_vis_ceil = models_->soft_vis_ceil();
+                sc.max_hyperext_deg = 10.0;
+                tr.soft_filter = std::make_unique<SoftAngleFilter>(sc);
+            } else {
+                tr.soft_filter->set_right(tr.is_right());
+            }
+            tr.filter_world = world_from_head != nullptr;
+            if (world_from_head) {
+                Joints world{};
+                for (int j = 0; j < kJoints; ++j) world[j] = (*world_from_head) * tr.shown[j];
+                const Joints filtered = (*tr.soft_filter)(world, t, o.vis_max.data());
+                const Pose head_from_world = world_from_head->inverse();
+                for (int j = 0; j < kJoints; ++j) tr.smoothed[j] = head_from_world * filtered[j];
+            } else {
+                tr.smoothed = (*tr.soft_filter)(tr.shown, t, o.vis_max.data());
+            }
         } else {
-            tr.smoothed = (*tr.filter)(tr.shown, t);
+            if (!tr.filter || tr.filter_world != (world_from_head != nullptr))
+                tr.filter = std::make_unique<OneEuro>(cfg.min_cutoff, cfg.beta, cfg.d_cutoff);
+            tr.filter_world = world_from_head != nullptr;
+            if (world_from_head) {
+                Joints world{};
+                for (int j = 0; j < kJoints; ++j) world[j] = (*world_from_head) * tr.shown[j];
+                const Joints filtered = (*tr.filter)(world, t);
+                const Pose head_from_world = world_from_head->inverse();
+                for (int j = 0; j < kJoints; ++j) tr.smoothed[j] = head_from_world * filtered[j];
+            } else {
+                tr.smoothed = (*tr.filter)(tr.shown, t);
+            }
         }
         tr.spans.push_back(norm(tr.joints[5] - tr.joints[17]));
         if (int(tr.spans.size()) > cfg.span_window) tr.spans.pop_front();
         if (tr.confirmed && int(tr.spans.size()) == cfg.span_window &&
             median({tr.spans.begin(), tr.spans.end()}) < cfg.keep_span_m) { if (trace_gate) std::fprintf(stderr, "[drop] small-span #%d\n", tr.id); retire(tr); continue; }
         tr.age += 1;
+        // Live diagnostic logger (active while /tmp/v12_live_diag.enable exists)
+        {
+            static int diag_check = 0;
+            static FILE* diag_f = nullptr;
+            if ((++diag_check & 31) == 1) {
+                FILE* flag = std::fopen("/tmp/v12_live_diag.enable", "r");
+                if (flag) {
+                    std::fclose(flag);
+                    if (!diag_f) diag_f = std::fopen("/tmp/v12_live_diag.jsonl", "a");
+                } else if (diag_f) {
+                    std::fclose(diag_f);
+                    diag_f = nullptr;
+                }
+            }
+            if (diag_f) {
+                auto p4 = [&](const char* k, const Joints& j) {
+                    std::fprintf(diag_f, ",\"%s\":[[%.4f,%.4f,%.4f],[%.4f,%.4f,%.4f],[%.4f,%.4f,%.4f],[%.4f,%.4f,%.4f]]",
+                                 k,
+                                 j[0][0], j[0][1], j[0][2],
+                                 j[5][0], j[5][1], j[5][2],
+                                 j[9][0], j[9][1], j[9][2],
+                                 j[17][0], j[17][1], j[17][2]);
+                };
+                std::fprintf(diag_f, "{\"src\":\"pipe\",\"f\":%d,\"t\":%.4f,\"id\":%d,\"r\":%d,\"conf\":%d,\"age\":%d,\"st\":%d,\"wk\":%d,\"ex\":%.3f,\"sp\":%.3f,\"vm\":%.3f,\"vw\":%.3f,\"wfh\":%d",
+                             s.frame, t, tr.id, int(tr.is_right()), int(tr.confirmed), tr.age, int(tr.stereo), tr.weak,
+                             tr.exist_p, o.side_p, tr.vis_mean(), double(o.vis_max[0]), int(world_from_head != nullptr));
+                if (world_from_head) {
+                    const auto& wt = world_from_head->t;
+                    std::fprintf(diag_f, ",\"wt\":[%.4f,%.4f,%.4f]", wt[0], wt[1], wt[2]);
+                }
+                p4("j_st", tr.joints);
+                p4("j_p2", tr.shown);
+                p4("j_sm", tr.smoothed);
+                std::fprintf(diag_f, "}\n");
+                std::fflush(diag_f);
+            }
+        }
         survivors.push_back(std::move(s.tracks[i]));
     }
 
@@ -1758,8 +2471,10 @@ FrameResult Pipeline::step(const std::array<Image, 2>& images, double t, const P
     for (auto& tr : survivors) {
         bool dup = false;
         for (auto& k : kept) {
-            if (norm(tr->center - k->center) >= cfg.duplicate_m) continue;
-            if (!tr->has_joints || !k->has_joints || norm(tr->joints[0] - k->joints[0]) < cfg.duplicate_m) { dup = true; break; }
+            const bool opp = !tr->side_agnostic && !k->side_agnostic && (tr->is_right() != k->is_right());
+            const double dup_m = opp ? 0.015 : cfg.duplicate_m;
+            if (norm(tr->center - k->center) >= dup_m) continue;
+            if (!tr->has_joints || !k->has_joints || norm(tr->joints[0] - k->joints[0]) < dup_m) { dup = true; break; }
         }
         if (dup) { if (trace_gate) std::fprintf(stderr, "[drop] duplicate%s #%d\n", tr->confirmed ? "" : "-tentative", tr->id); retire(*tr); continue; }
         kept.push_back(std::move(tr));
