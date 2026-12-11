@@ -110,7 +110,7 @@ bin/fit_yaw_scan: tools/fit_yaw_scan.cpp $(YAW_SCAN_SRC) include/yaw_scan.hpp in
 bin/replay_rig_calibration: tools/replay_rig_calibration.cpp src/depth_pipeline.o $(YAW_SCAN_SRC) $(RIG_CAL_SRC) include/rig_calibration.hpp include/yaw_scan.hpp include/ir_motion_stereo_yaw.hpp | dirs
 	$(CXX) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -fopenmp -Iinclude -I$(NIR_GEOMETRY)/include $(filter %.cpp %.o,$^) -o $@
 
-bin/test_ir_dot_correct: tools/test_ir_dot_correct.cpp src/ir_dot_correct.cpp include/ir_dot_correct.hpp include/ir_dot_memory.hpp | dirs
+bin/test_ir_dot_correct: tools/test_ir_dot_correct.cpp src/ir_dot_correct.cpp include/ir_dot_correct.hpp include/ir_dot_memory.hpp include/ir_dot_background.hpp include/ir_row_alignment.hpp include/ir_motion_stereo_yaw.hpp | dirs
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -fopenmp -Iinclude $(filter %.cpp,$^) -o $@
 
 bin/test_rig_calibration: tools/test_rig_calibration.cpp $(RIG_CAL_SRC) include/rig_calibration.hpp | dirs

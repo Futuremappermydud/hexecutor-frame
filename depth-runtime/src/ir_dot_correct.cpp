@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <stdexcept>
 
@@ -68,69 +69,160 @@ std::vector<float> median5(const std::vector<float>& in) {
     return out;
 }
 
+constexpr int kShifts = 2 * kSearch + 1;
+constexpr int kSide = 2 * kWindow + 1;
+constexpr int kPad = kWindow + 2;  // zero columns each side, so windows need no edge cases
+constexpr int kLine = HW + 2 * kPad;
+constexpr int kRing = kSide + 2;
+
+// The high-passed pair in fixed point (grey levels x 8, so a window sum of products
+// fits 32 bits), and the left window sums, which no search changes.
+struct DotImages {
+    std::vector<int16_t> left, right;
+    std::vector<int32_t> sum, sumSquares;  // per model pixel
+};
+
+std::vector<int16_t> fixedPoint(const std::vector<float>& in) {
+    std::vector<int16_t> out(in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+        out[i] = int16_t(std::lrintf(std::clamp(in[i] * 8.f, -2040.f, 2040.f)));
+    return out;
+}
+
+// Window sums are only read at the high pixel (2x+1, 2y+1) behind each model pixel,
+// so keep one running sum per column and move it down two rows at a time.
+DotImages prepare(const std::vector<float>& left, const std::vector<float>& right) {
+    DotImages out{fixedPoint(left), fixedPoint(right), std::vector<int32_t>(size_t(W) * H),
+                  std::vector<int32_t>(size_t(W) * H)};
+    std::array<int32_t, kLine> column{}, columnSquares{};
+    int top = 0;  // next row to add
+    for (int y = 0; y < H; ++y) {
+        const int centre = 2 * y + 1;
+        for (; top <= centre + kWindow; ++top) {
+            const int bottom = top - kSide;
+            for (int x = 0; x < HW; ++x) {
+                const int32_t in = top < HH ? out.left[size_t(top) * HW + x] : 0;
+                const int32_t gone = bottom >= 0 ? out.left[size_t(bottom) * HW + x] : 0;
+                column[x + kPad] += in - gone;
+                columnSquares[x + kPad] += in * in - gone * gone;
+            }
+        }
+        for (int x = 0; x < W; ++x) {
+            const int first = 2 * x + 1 + kPad - kWindow;
+            int32_t sum = 0, squares = 0;
+            for (int c = first; c < first + kSide; ++c) sum += column[c], squares += columnSquares[c];
+            out.sum[size_t(y) * W + x] = sum;
+            out.sumSquares[size_t(y) * W + x] = squares;
+        }
+    }
+    return out;
+}
+
 // Dot disparity (model pixels, offset removed) on the model grid, kNone where unsure.
 std::vector<float> matchDots(const std::vector<uint8_t>& left, const std::vector<uint8_t>& right,
-                             const std::vector<float>& l, const std::vector<float>& r,
-                             const std::vector<float>& prior, float offsetPx) {
-    const size_t n = size_t(HW) * HH;
-    std::vector<float> shift(n);  // prior in 2x pixels, bilinear between model pixels
+                             const DotImages& images, const std::vector<float>& prior, float offsetPx) {
+    // Per 2x pixel: the prior shift, and where the right image is read for it (x - shift,
+    // as a column and a fraction in 64ths; integer search steps share the fraction).
+    std::vector<float> shift(size_t(HW) * HH);
+    std::vector<int16_t> column(shift.size());
+    std::vector<int16_t> fraction(shift.size());
+#pragma omp parallel for schedule(static) num_threads(4)
     for (int y = 0; y < HH; ++y) {
         const float my = std::clamp((y - .5f) * .5f, 0.f, H - 1.f);
         const int y0 = int(my), y1 = std::min(y0 + 1, H - 1);
+        std::array<float, W> row;
+        for (int x = 0; x < W; ++x)
+            row[x] = 2.f * ((1 - (my - y0)) * prior[size_t(y0) * W + x] + (my - y0) * prior[size_t(y1) * W + x]);
         for (int x = 0; x < HW; ++x) {
             const float mx = std::clamp((x - .5f) * .5f, 0.f, W - 1.f);
             const int x0 = int(mx), x1 = std::min(x0 + 1, W - 1);
-            const float a = mx - x0, b = my - y0;
-            shift[size_t(y) * HW + x] = 2.f * ((1 - b) * ((1 - a) * prior[size_t(y0) * W + x0] + a * prior[size_t(y0) * W + x1]) +
-                                               b * ((1 - a) * prior[size_t(y1) * W + x0] + a * prior[size_t(y1) * W + x1]));
-        }
-    }
-    std::vector<float> ll(n), meanL, meanLL;
-    for (size_t i = 0; i < n; ++i) ll[i] = l[i] * l[i];
-    boxMean(l, meanL, HW, HH, kWindow);
-    boxMean(ll, meanLL, HW, HH, kWindow);
-
-    std::array<std::vector<float>, 2 * kSearch + 1> score;
-#pragma omp parallel for schedule(dynamic) num_threads(4)
-    for (int k = -kSearch; k <= kSearch; ++k) {
-        std::vector<float> w(n), ww(n), lw(n), meanW, meanWW, meanLW;
-        for (int y = 0; y < HH; ++y)
-            for (int x = 0; x < HW; ++x) {
-                const size_t i = size_t(y) * HW + x;
-                const float at = std::clamp(x - shift[i] - k, 0.f, HW - 1.001f);
-                const int x0 = int(at);
-                const float a = at - x0;
-                w[i] = (1 - a) * r[size_t(y) * HW + x0] + a * r[size_t(y) * HW + x0 + 1];
-                ww[i] = w[i] * w[i];
-                lw[i] = l[i] * w[i];
-            }
-        boxMean(w, meanW, HW, HH, kWindow);
-        boxMean(ww, meanWW, HW, HH, kWindow);
-        boxMean(lw, meanLW, HW, HH, kWindow);
-        auto& out = score[size_t(k + kSearch)];
-        out.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            const float variance = (meanLL[i] - meanL[i] * meanL[i]) * (meanWW[i] - meanW[i] * meanW[i]);
-            out[i] = (meanLW[i] - meanL[i] * meanW[i]) / std::sqrt(std::max(variance, 1e-3f));
+            const size_t i = size_t(y) * HW + x;
+            shift[i] = (1 - (mx - x0)) * row[x0] + (mx - x0) * row[x1];
+            const float at = std::clamp(x - shift[i], float(kSearch), HW - 2.f - kSearch);
+            const int steps = int(at * 64.f + .5f);
+            column[i] = int16_t(steps >> 6);
+            fraction[i] = int16_t(steps & 63);
         }
     }
 
     std::vector<float> hint(size_t(W) * H, kNone);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) {
-            const int hx = 2 * x + 1, hy = 2 * y + 1;
-            const size_t i = size_t(hy) * HW + hx;
-            if (!left[i]) continue;
-            int best = 0;
-            for (int k = 1; k <= 2 * kSearch; ++k)
-                if (score[k][i] > score[best][i]) best = k;
-            if (best == 0 || best == 2 * kSearch || score[best][i] < .45f) continue;
-            const int rx = int(hx - shift[i] - (best - kSearch));
-            if (rx < 4 || rx >= HW - 4 || !right[size_t(hy) * HW + rx - 4] || !right[size_t(hy) * HW + rx + 4]) continue;
-            const float a = score[best - 1][i], b = score[best][i], c = score[best + 1][i];
-            const float sub = std::clamp(.5f * (a - c) / std::min(a - 2 * b + c, -1e-4f), -.5f, .5f);
-            hint[size_t(y) * W + x] = (shift[i] + (best - kSearch) + sub) * .5f - offsetPx;
+    constexpr int kBands = 16;
+#pragma omp parallel for schedule(dynamic) num_threads(4)
+    for (int band = 0; band < kBands; ++band) {
+        const int first = H * band / kBands, last = H * (band + 1) / kBands;
+        // Warped right rows for every search step, and the window's column sums of
+        // w, w*w and left*w.
+        std::vector<int16_t> ring(size_t(kRing) * kShifts * kLine, 0), blank(kLine, 0), leftRing(size_t(kRing) * kLine, 0);
+        std::vector<int32_t> sums(size_t(3) * kShifts * kLine, 0);
+        auto warpedRow = [&](int row, int k) { return &ring[(size_t((row + kRing) % kRing) * kShifts + k) * kLine]; };
+        auto leftRow = [&](int row) { return &leftRing[size_t((row + kRing) % kRing) * kLine]; };
+        int top = 2 * first + 1 - kWindow;  // next row to add
+        const int start = top;
+        for (int y = first; y < last; ++y) {
+            const int centre = 2 * y + 1;
+            for (; top <= centre + kWindow; ++top) {
+                const int bottom = top - kSide;
+                const bool inside = top >= 0 && top < HH, drop = bottom >= start;
+                if (inside) std::copy_n(&images.left[size_t(top) * HW], HW, leftRow(top) + kPad);
+                else std::fill_n(leftRow(top), kLine, 0);
+                for (int k = 0; k < kShifts; ++k) {
+                    int16_t* in = warpedRow(top, k);
+                    if (inside) {
+                        const int16_t* source = &images.right[size_t(top) * HW] - (k - kSearch);
+                        const int16_t* at = &column[size_t(top) * HW];
+                        const int16_t* part = &fraction[size_t(top) * HW];
+                        for (int x = 0; x < HW; ++x)
+                            in[x + kPad] = int16_t((source[at[x]] * (64 - part[x]) + source[at[x] + 1] * part[x]) >> 6);
+                    } else {
+                        std::fill_n(in, kLine, 0);
+                    }
+                    const int16_t* gone = drop ? warpedRow(bottom, k) : blank.data();
+                    const int16_t* leftIn = leftRow(top);
+                    const int16_t* leftGone = drop ? leftRow(bottom) : blank.data();
+                    int32_t* w = &sums[size_t(k) * 3 * kLine];
+                    int32_t* ww = w + kLine;
+                    int32_t* lw = ww + kLine;
+#pragma omp simd
+                    for (int x = 0; x < kLine; ++x) {
+                        w[x] += in[x] - gone[x];
+                        ww[x] += int32_t(in[x]) * in[x] - int32_t(gone[x]) * gone[x];
+                        lw[x] += int32_t(leftIn[x]) * in[x] - int32_t(leftGone[x]) * gone[x];
+                    }
+                }
+            }
+            for (int x = 0; x < W; ++x) {
+                const int hx = 2 * x + 1;
+                const size_t i = size_t(centre) * HW + hx, m = size_t(y) * W + x;
+                if (!left[i]) continue;
+                constexpr int64_t n = int64_t(kSide) * kSide;
+                const int64_t sumL = images.sum[m];
+                const float varianceL = float(n * images.sumSquares[m] - sumL * sumL);
+                std::array<float, kShifts> score;
+                for (int k = 0; k < kShifts; ++k) {
+                    const int32_t* w = &sums[size_t(k) * 3 * kLine + hx + kPad - kWindow];
+                    int32_t sw = 0, sww = 0, slw = 0;
+#pragma omp simd reduction(+ : sw, sww, slw)
+                    for (int c = 0; c < kSide; ++c) {
+                        sw += w[c];
+                        sww += w[c + kLine];
+                        slw += w[c + 2 * kLine];
+                    }
+                    const float variance = varianceL * float(n * sww - int64_t(sw) * sw);
+                    // The floor ignores windows with no structure at all.
+                    score[k] = float(n * slw - sumL * sw) / std::sqrt(std::max(variance, 3.3e9f));
+                }
+                int best = 0;
+                for (int k = 1; k < kShifts; ++k)
+                    if (score[k] > score[best]) best = k;
+                if (best == 0 || best == kShifts - 1 || score[best] < .45f) continue;
+                const int rx = int(hx - shift[i] - (best - kSearch));
+                if (rx < 4 || rx >= HW - 4 || !right[size_t(centre) * HW + rx - 4] || !right[size_t(centre) * HW + rx + 4]) continue;
+                const float a = score[best - 1], b = score[best], c = score[best + 1];
+                const float sub = std::clamp(.5f * (a - c) / std::min(a - 2 * b + c, -1e-4f), -.5f, .5f);
+                hint[m] = (shift[i] + (best - kSearch) + sub) * .5f - offsetPx;
+            }
         }
+    }
     return hint;
 }
 
@@ -230,11 +322,6 @@ bool fitTile(const std::vector<Sample>& samples, std::minstd_rand& random, Plane
     }
     return inliers(out, 1) >= samples.size() * 6 / 10;
 }
-float planeDisparity(const Rays& rays, const Plane& p, int x, int y) {
-    const auto b = rays.basis(x, y);
-    return rays.toDisparity(x, p[0] * b[0] + p[1] * b[1] + p[2] * b[2]);
-}
-
 float expectedBulge(float model, const IrDotCorrectConfig& config) {
     return std::min(config.bulge * model * model, 6.f);
 }
@@ -269,9 +356,10 @@ std::vector<uint8_t> texturedPixels(const std::vector<uint8_t>& image, const std
 
 void irDotCorrect(const std::vector<uint8_t>& highLeft, const std::vector<uint8_t>& highRight,
                   std::vector<float>& disparity, const IrDotCorrectConfig& config, IrDotCorrectResult& result,
-                  const std::vector<float>* known) {
+                  const std::vector<float>* known, const std::vector<uint8_t>* textureLeft) {
     if (highLeft.size() != size_t(HW) * HH || highRight.size() != highLeft.size() ||
-        disparity.size() != size_t(W) * H || !(config.stepRadians > 0))
+        disparity.size() != size_t(W) * H || !(config.stepRadians > 0) ||
+        (textureLeft && textureLeft->size() != highLeft.size()))
         throw std::invalid_argument("invalid IR dot correction input");
     const Rays rays(config.stepRadians);
     result.corrected.assign(size_t(W) * H, 0);
@@ -292,11 +380,13 @@ void irDotCorrect(const std::vector<uint8_t>& highLeft, const std::vector<uint8_
 #pragma omp section
         passRight = highPass(highRight);
     }
-    const auto textured = texturedPixels(highLeft, passLeft, config.textureLimit);
+    const auto images = prepare(passLeft, passRight);
+    const auto textured = textureLeft ? texturedPixels(*textureLeft, highPass(*textureLeft), config.textureLimit)
+                                      : texturedPixels(highLeft, passLeft, config.textureLimit);
     std::vector<float> hint, sum, weight;
     constexpr int columns = (W - kTile) / kStride + 1, rows = (H - kTile) / kStride + 1;
     for (int pass = 0; pass < kPasses; ++pass) {
-        hint = matchDots(highLeft, highRight, passLeft, passRight, prior, config.offsetPx);
+        hint = matchDots(highLeft, highRight, images, prior, config.offsetPx);
         std::vector<Sample> all(hint.size());
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x) {
@@ -327,10 +417,14 @@ void irDotCorrect(const std::vector<uint8_t>& highLeft, const std::vector<uint8_
                 for (int x = tx; x < tx + kTile; ++x) {
                     const float tent = (kTile * .5f - std::abs(x - tx - (kTile - 1) * .5f)) *
                                        (kTile * .5f - std::abs(y - ty - (kTile - 1) * .5f));
-                    sum[size_t(y) * W + x] += tent * planeDisparity(rays, planes[tile], x, y);
+                    const auto b = rays.basis(x, y);
+                    const Plane& p = planes[tile];
+                    sum[size_t(y) * W + x] += tent * (p[0] * b[0] + p[1] * b[1] + p[2] * b[2]);
                     weight[size_t(y) * W + x] += tent;
                 }
         }
+        for (size_t i = 0; i < sum.size(); ++i)
+            if (weight[i] > 0) sum[i] = weight[i] * rays.toDisparity(int(i % W), sum[i] / weight[i]);
         if (pass + 1 == kPasses) break;
         for (size_t i = 0; i < prior.size(); ++i)
             if (weight[i] > 0 && plausible(sum[i] / weight[i], disparity[i], textured[i], remembered(i), config))
