@@ -26,8 +26,12 @@ SPV = shaders/stereo_census.spv shaders/stereo_match.spv shaders/stereo_filter.s
 OPENXR_TARGET = bin/frame_openxr_point_cloud
 MESH_TARGET = bin/frame_openxr_mesh_viewer
 ROOM_REPLAY_TARGET = bin/replay_room_tsdf
-OPENXR_SRC = src/openxr_point_cloud.cpp src/cloud_worker.cpp src/tsdf_volume.cpp src/model_depth_pipeline.cpp src/model_temporal.cpp src/ir_pair_capture.cpp src/ir_dot_bridge.cpp src/ir_dot_refine.cpp src/persistent_depth.cpp src/vulkan_guarded_stereo_pipeline.cpp src/dma_capture.cpp src/timed_stereo_capture.cpp src/v4l2_capture_clock.cpp src/vk_detile.cpp src/depth_pipeline.cpp src/vulkan_stereo_pipeline.cpp
+NIR_GEOMETRY = ../samples/hand-tracking/nirhands
+IR_DOT_SRC = src/ir_pair_capture.cpp src/ir_dot_pulse.cpp src/ir_dot_stereo.cpp src/ir_dot_refine.cpp src/plane_patches.cpp $(NIR_GEOMETRY)/src/geometry.cpp
+
+OPENXR_SRC = src/openxr_point_cloud.cpp src/ir_model_depth_worker.cpp src/ir_dot_correct.cpp src/yaw_scan.cpp src/cloud_worker.cpp src/tsdf_volume.cpp src/model_depth_pipeline.cpp src/model_temporal.cpp $(IR_DOT_SRC) src/persistent_depth.cpp src/vulkan_guarded_stereo_pipeline.cpp src/dma_capture.cpp src/timed_stereo_capture.cpp src/v4l2_capture_clock.cpp src/vk_detile.cpp src/depth_pipeline.cpp src/vulkan_stereo_pipeline.cpp
 OPENXR_OBJ = $(OPENXR_SRC:.cpp=.o)
+src/ir_dot_stereo.o src/ir_model_depth_worker.o src/yaw_scan.o $(NIR_GEOMETRY)/src/geometry.o: CXXFLAGS += -I$(NIR_GEOMETRY)/include
 POINT_SPV = shaders/point_cloud.vert.spv shaders/point_cloud.frag.spv shaders/occlusion_demo.frag.spv
 MESH_SPV = shaders/mesh.vert.spv shaders/mesh.frag.spv
 
@@ -88,12 +92,12 @@ hand-viewer-host:
 HAND_SPV = shaders/hand_joints.vert.spv shaders/hand_joints.frag.spv shaders/hand_mesh.vert.spv shaders/hand_mesh.frag.spv
 hand-viewer: bin/frame_hand_viewer $(HAND_SPV)
 
-NIR_GEOMETRY = ../samples/hand-tracking/nirhands
 YAW_SCAN_SRC = src/yaw_scan.cpp $(NIR_GEOMETRY)/src/geometry.cpp
 .PHONY: yaw-viewer
-yaw-viewer: bin/frame_yaw_viewer bin/replay_ir_motion_yaw bin/fit_yaw_scan $(HAND_SPV)
+yaw-viewer: bin/frame_yaw_viewer bin/replay_ir_motion_yaw bin/fit_yaw_scan bin/replay_rig_calibration bin/test_rig_calibration $(HAND_SPV)
 
-bin/frame_yaw_viewer: tools/frame_yaw_viewer.cpp src/hand_viewer_xr.o src/ir_pair_capture.o src/v4l2_capture_clock.o $(YAW_SCAN_SRC) include/yaw_scan.hpp include/ir_motion_stereo_yaw.hpp include/ir_kb_spline.hpp $(NIR_GEOMETRY)/include/nirhands/geometry.hpp | dirs
+RIG_CAL_SRC = src/rig_calibration.cpp
+bin/frame_yaw_viewer: tools/frame_yaw_viewer.cpp src/hand_viewer_xr.o src/ir_pair_capture.o src/v4l2_capture_clock.o src/dma_capture.o src/timed_stereo_capture.o src/vk_detile.o src/depth_pipeline.o $(YAW_SCAN_SRC) $(RIG_CAL_SRC) include/yaw_scan.hpp include/rig_calibration.hpp include/ir_motion_stereo_yaw.hpp include/ir_kb_spline.hpp $(NIR_GEOMETRY)/include/nirhands/geometry.hpp | dirs
 	$(CXX) $(CXXFLAGS) -ffp-contract=off -I$(NIR_GEOMETRY)/include $(filter %.cpp %.o,$^) \
 		-L/opt/steamvr/bin/linuxarm64 -lopenxr_loader -Wl,-rpath,/opt/steamvr/bin/linuxarm64 -lvulkan -lpthread -o $@
 
@@ -102,6 +106,15 @@ bin/replay_ir_motion_yaw: tools/replay_ir_motion_yaw.cpp include/ir_motion_stere
 
 bin/fit_yaw_scan: tools/fit_yaw_scan.cpp $(YAW_SCAN_SRC) include/yaw_scan.hpp include/ir_motion_stereo_yaw.hpp include/ir_kb_spline.hpp $(NIR_GEOMETRY)/include/nirhands/geometry.hpp | dirs
 	$(CXX) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -Iinclude -I$(NIR_GEOMETRY)/include $(filter %.cpp,$^) -o $@
+
+bin/replay_rig_calibration: tools/replay_rig_calibration.cpp src/depth_pipeline.o $(YAW_SCAN_SRC) $(RIG_CAL_SRC) include/rig_calibration.hpp include/yaw_scan.hpp include/ir_motion_stereo_yaw.hpp | dirs
+	$(CXX) -O3 -ffp-contract=off -std=c++17 -Wall -Wextra -fopenmp -Iinclude -I$(NIR_GEOMETRY)/include $(filter %.cpp %.o,$^) -o $@
+
+bin/test_ir_dot_correct: tools/test_ir_dot_correct.cpp src/ir_dot_correct.cpp include/ir_dot_correct.hpp include/ir_dot_memory.hpp | dirs
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -fopenmp -Iinclude $(filter %.cpp,$^) -o $@
+
+bin/test_rig_calibration: tools/test_rig_calibration.cpp $(RIG_CAL_SRC) include/rig_calibration.hpp | dirs
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude $(filter %.cpp,$^) -o $@
 
 bin/test_yaw_scan: tools/test_yaw_scan.cpp $(YAW_SCAN_SRC) include/yaw_scan.hpp include/ir_motion_stereo_yaw.hpp include/ir_kb_spline.hpp $(NIR_GEOMETRY)/include/nirhands/geometry.hpp | dirs
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude -I$(NIR_GEOMETRY)/include $(filter %.cpp,$^) -o $@
@@ -126,20 +139,21 @@ HAND_DRIVER_BUILD ?= ../build-hand-driver
 NIR_DRIVER_DIR = steamvr/frame_nir_hands
 NIR_DRIVER = $(NIR_DRIVER_DIR)/bin/linuxarm64/driver_frame_nir_hands.so
 NIRHANDS_SRC = ../samples/hand-tracking/nirhands/src/pipeline.cpp ../samples/hand-tracking/nirhands/src/skeleton.cpp \
+	../samples/hand-tracking/nirhands/src/v12_temporal.cpp \
 	../samples/hand-tracking/nirhands/src/geometry.cpp ../samples/hand-tracking/nirhands/src/geometry_ops.cpp
 nir-hand-driver: $(NIR_DRIVER)
-# The executor host library is linked into a shared object, so it is built position-independent in its own tree.
+# The executor host & V12 heads libraries are linked into a shared object, so they are built position-independent.
 nir-hand-driver-host:
 	cmake -S .. -B $(HAND_DRIVER_BUILD) -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
-	cmake --build $(HAND_DRIVER_BUILD) --parallel --target hexecutor_host
+	cmake --build $(HAND_DRIVER_BUILD) --parallel --target hexecutor_host nirhands_v12_heads
 
-$(NIR_DRIVER): src/steamvr_nir_hands_driver.cpp src/nir_hand_engine.cpp include/nir_hand_engine.hpp include/openxr_hand_joints.hpp include/hand_pose_predictor.hpp $(NIRHANDS_SRC) $(wildcard ../samples/hand-tracking/nirhands/include/nirhands/*.hpp) nir-hand-driver-host
+$(NIR_DRIVER): src/steamvr_nir_hands_driver.cpp src/nir_hand_engine.cpp include/nir_hand_engine.hpp include/openxr_hand_joints.hpp include/hand_pose_predictor.hpp include/powered_one_euro.hpp $(NIRHANDS_SRC) $(wildcard ../samples/hand-tracking/nirhands/include/nirhands/*.hpp) nir-hand-driver-host
 	@if [ -z "$(OPENVR_INCLUDE)" ]; then echo "openvr_driver.h not found; pass OPENVR_INCLUDE=DIR" >&2; exit 1; fi
 	mkdir -p $(dir $@)
 	$(CXX) -O3 -Wall -Wextra -std=c++17 -fopenmp -fPIC -shared -fvisibility=hidden \
 		-isystem $(OPENVR_INCLUDE) -Iinclude -I../samples/hand-tracking/nirhands/include -I../hexecutor/include -I$(NIR_ORT)/include \
 		src/steamvr_nir_hands_driver.cpp src/nir_hand_engine.cpp $(NIRHANDS_SRC) \
-		$(HAND_DRIVER_BUILD)/libhexecutor_host.a \
+		$(HAND_DRIVER_BUILD)/libhexecutor_host.a $(HAND_DRIVER_BUILD)/libnirhands_v12_heads.a \
 		-L$(NIR_ORT)/lib -lonnxruntime -Wl,-rpath,$(abspath $(NIR_ORT))/lib -Wl,--no-undefined -Wl,--exclude-libs,ALL -lpthread -o $@
 
 # Headless check of the driver library with fake OpenVR host interfaces (tools/nir_hands_driver_harness.cpp).
@@ -165,7 +179,7 @@ bin/frame_hand_viewer: tools/frame_hand_viewer.cpp src/hand_viewer_xr.o ../sampl
 -include src/hand_viewer_xr.d
 
 OCCLUSION_TARGET = bin/libframe_openxr_occlusion.so
-OCCLUSION_SRC = src/openxr_occlusion_layer.cpp src/occlusion_renderer.cpp src/cloud_worker.cpp src/tsdf_volume.cpp src/model_depth_pipeline.cpp src/model_temporal.cpp src/ir_pair_capture.cpp src/ir_dot_bridge.cpp src/ir_dot_refine.cpp src/persistent_depth.cpp src/vulkan_guarded_stereo_pipeline.cpp src/dma_capture.cpp src/timed_stereo_capture.cpp src/v4l2_capture_clock.cpp src/vk_detile.cpp src/depth_pipeline.cpp src/vulkan_stereo_pipeline.cpp
+OCCLUSION_SRC = src/openxr_occlusion_layer.cpp src/occlusion_renderer.cpp src/cloud_worker.cpp src/tsdf_volume.cpp src/model_depth_pipeline.cpp src/model_temporal.cpp $(IR_DOT_SRC) src/persistent_depth.cpp src/vulkan_guarded_stereo_pipeline.cpp src/dma_capture.cpp src/timed_stereo_capture.cpp src/v4l2_capture_clock.cpp src/vk_detile.cpp src/depth_pipeline.cpp src/vulkan_stereo_pipeline.cpp
 OCCLUSION_OBJ = $(OCCLUSION_SRC:.cpp=.pic.o)
 OCCLUSION_SPV = shaders/occlusion.vert.spv shaders/occlusion.frag.spv
 
@@ -213,13 +227,13 @@ bin/benchmark_depth_processing: tools/benchmark_depth_processing.cpp src/tsdf_vo
 bin/test_tsdf_e07: tools/test_tsdf_e07.cpp src/tsdf_volume.cpp include/tsdf_volume.hpp | dirs
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -fopenmp -Iinclude tools/test_tsdf_e07.cpp src/tsdf_volume.cpp -o $@
 
-IR_DOT_TEST_SRC = src/ir_dot_refine.cpp src/ir_dot_bridge.cpp src/ir_pair_capture.cpp src/v4l2_capture_clock.cpp
+IR_DOT_TEST_SRC = $(IR_DOT_SRC) src/v4l2_capture_clock.cpp src/depth_pipeline.cpp
 
-bin/test_ir_dot_plane: tools/test_ir_dot_plane.cpp $(IR_DOT_TEST_SRC) include/ir_dot_refine.hpp include/ir_dot_bridge.hpp | dirs
-	$(CXX) -O3 -std=c++17 -Wall -Wextra -Iinclude tools/test_ir_dot_plane.cpp $(IR_DOT_TEST_SRC) -lpthread -o $@
+bin/test_ir_dot_plane: tools/test_ir_dot_plane.cpp $(IR_DOT_TEST_SRC) include/ir_dot_refine.hpp include/ir_dot_stereo.hpp include/ir_dot_result.hpp include/ir_dot_pulse.hpp | dirs
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -fopenmp -Iinclude -I$(NIR_GEOMETRY)/include tools/test_ir_dot_plane.cpp $(IR_DOT_TEST_SRC) -lpthread -o $@
 
-bin/test_ir_dot_bridge: tools/test_ir_dot_bridge.cpp src/ir_dot_bridge.cpp include/ir_dot_bridge.hpp | dirs
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude tools/test_ir_dot_bridge.cpp src/ir_dot_bridge.cpp -lpthread -o $@
+bin/test_ir_dot_bridge: tools/test_ir_dot_bridge.cpp src/ir_dot_bridge.cpp src/ir_dot_pulse.cpp include/ir_dot_bridge.hpp include/ir_dot_result.hpp include/ir_dot_pulse.hpp | dirs
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude tools/test_ir_dot_bridge.cpp src/ir_dot_bridge.cpp src/ir_dot_pulse.cpp -lpthread -o $@
 
 bin/probe_ir_pair: tools/probe_ir_pair.cpp src/ir_pair_capture.cpp src/v4l2_capture_clock.cpp include/ir_pair_capture.hpp | dirs
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Iinclude tools/probe_ir_pair.cpp src/ir_pair_capture.cpp src/v4l2_capture_clock.cpp -lpthread -o $@

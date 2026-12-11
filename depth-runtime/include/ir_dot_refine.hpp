@@ -8,7 +8,9 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "ir_dot_bridge.hpp"
+#include "belice_emitter.hpp"
+#include "ir_dot_pulse.hpp"
+#include "ir_dot_stereo.hpp"
 #include "ir_pair_capture.hpp"
 #include "tsdf_volume.hpp"
 
@@ -49,7 +51,7 @@ public:
     IrDotRefine();
     ~IrDotRefine();
     void setPoseLocator(PoseLocator locator) { locator_ = std::move(locator); }
-    bool initialize();
+    bool initialize(DepthPipeline& rectifier);
     bool active() const { return active_; }
     // rgbPose must be the capture-time pose of this disparity.
     void submit(const std::vector<float>& rgbDisparity, const std::vector<uint8_t>& rgbUncertainty,
@@ -69,14 +71,15 @@ private:
     bool collectDotPair(IrPairCapture::Pair& pair);
     void waitUntil(std::chrono::steady_clock::time_point deadline) const;
     void turnEmitterOff();
-    void publish(const IrBridgeReply& reply, const TsdfPose& irPose,
+    void publish(const IrDotResult& reply, const TsdfPose& irPose,
                  std::chrono::steady_clock::time_point captured);
     void stop();
 
     IrPairCapture capture_;
     std::atomic<bool> running_{false};
-    IrBridgeClient bridge_;
+    IrDotStereo stereo_;
     IrPulseProcess pulse_;
+    std::unique_ptr<BeliceEmitter> emitter_;
     PoseLocator locator_;
     bool active_ = false;
     std::thread thread_;

@@ -138,7 +138,7 @@ bool ModelDepthPipeline::initialize(const std::string& executable) {
 bool ModelDepthPipeline::process(const std::vector<uint8_t>& left,const std::vector<uint8_t>& right,std::vector<float>& depth,
                                  const ModelMotion& motion,const std::vector<uint8_t>* sphericalLeft,
                                  const std::vector<uint8_t>* sphericalRight,float sphericalStep,
-                                 const ModelCaptureMetadata* captureMetadata) {
+                                 const ModelCaptureMetadata* captureMetadata,float sphericalBaseline) {
     depth.clear();
     if(fd_<0){error_="Model depth worker is not initialized";return false;}
     try {
@@ -221,8 +221,9 @@ bool ModelDepthPipeline::process(const std::vector<uint8_t>& left,const std::vec
         }
         const auto postprocessBegin=std::chrono::steady_clock::now();
         if(useSpherical) {
-            if(sphericalMap_.step!=sphericalStep)
-                sphericalMap_=modelSphericalMap(sphericalStep,FOCAL_BASELINE/RECT_FOCAL,RECT_WIDTH,RECT_HEIGHT,
+            const float baseline=sphericalBaseline>0?sphericalBaseline:FOCAL_BASELINE/RECT_FOCAL;
+            if(sphericalMap_.step!=sphericalStep || sphericalMap_.baseline!=baseline)
+                sphericalMap_=modelSphericalMap(sphericalStep,baseline,RECT_WIDTH,RECT_HEIGHT,
                                                 RECT_FOCAL,RECT_CX,RECT_CY);
             modelSphericalPostprocess(disparity_,uncertainty_,sphericalMap_,maxUncertainty_,sphericalWorkspace_,
                                       depth,confidence_);

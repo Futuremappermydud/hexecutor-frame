@@ -44,8 +44,8 @@ static_assert(sizeof(Hello) == 28 && sizeof(RequestHeader) == 20 && sizeof(Reply
               "bridge wire structs must match ir_dot_refine_bridge.py");
 
 // Signal, wait up to graceMs, then SIGKILL. Returns true if the grace was enough.
-bool reap(pid_t pid, int signal, int graceMs, bool group) {
-    group ? killpg(pid, signal) : kill(pid, signal);
+bool reap(pid_t pid, int signal, int graceMs) {
+    kill(pid, signal);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(graceMs);
     int status = 0;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -53,7 +53,7 @@ bool reap(pid_t pid, int signal, int graceMs, bool group) {
         if (done == pid || (done < 0 && errno != EINTR)) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    group ? killpg(pid, SIGKILL) : kill(pid, SIGKILL);
+    kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return false;
 }
@@ -61,7 +61,7 @@ bool reap(pid_t pid, int signal, int graceMs, bool group) {
 
 void IrBridgeClient::stop() {
     if (pid_ > 0) {
-        reap(pid_, SIGTERM, 1000, false);
+        reap(pid_, SIGTERM, 1000);
         pid_ = -1;
     }
     if (fd_ >= 0) {
@@ -224,37 +224,6 @@ bool IrBridgeClient::exchange(const float* disparity, const uint8_t* uncertainty
     }
     backoffMs_ = 0;
     return true;
-}
-
-bool IrPulseProcess::start(const std::string& command) {
-    if (pid_ > 0) return false;
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-    posix_spawnattr_setpgroup(&attr, 0);
-    const char* args[] = {"/bin/sh", "-c", command.c_str(), nullptr};
-    pid_t child = -1;
-    const int result = posix_spawn(&child, "/bin/sh", nullptr, &attr, const_cast<char* const*>(args), environ);
-    posix_spawnattr_destroy(&attr);
-    if (result) return false;
-    pid_ = child;
-    return true;
-}
-
-IrPulseProcess::State IrPulseProcess::poll() {
-    if (pid_ <= 0) return State::Idle;
-    int status = 0;
-    const pid_t done = waitpid(pid_, &status, WNOHANG);
-    if (done == 0 || (done < 0 && errno == EINTR)) return State::Running;
-    pid_ = -1;
-    return done == -1 || !WIFEXITED(status) || WEXITSTATUS(status) ? State::Failed : State::Succeeded;
-}
-
-bool IrPulseProcess::abort(int graceMs) {
-    if (pid_ <= 0) return true;
-    const bool clean = reap(pid_, SIGINT, graceMs, true);
-    pid_ = -1;
-    return clean;
 }
 
 }  // namespace FrameSpatial

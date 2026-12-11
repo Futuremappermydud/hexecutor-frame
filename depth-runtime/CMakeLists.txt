@@ -41,15 +41,17 @@ add_executable(frame_spatial_runtime
     src/vulkan_stereo_pipeline.cpp
 )
 
+set(IR_DOT_SOURCES
+    src/ir_pair_capture.cpp src/ir_dot_pulse.cpp src/ir_dot_stereo.cpp src/ir_dot_refine.cpp
+    src/plane_patches.cpp ../samples/hand-tracking/nirhands/src/geometry.cpp)
 add_executable(frame_openxr_point_cloud
     src/openxr_point_cloud.cpp
+    src/ir_model_depth_worker.cpp src/ir_dot_correct.cpp src/yaw_scan.cpp
     src/vulkan_guarded_stereo_pipeline.cpp
     src/cloud_worker.cpp
     src/tsdf_volume.cpp
     src/model_depth_pipeline.cpp src/model_temporal.cpp
-    src/ir_pair_capture.cpp
-    src/ir_dot_bridge.cpp
-    src/ir_dot_refine.cpp
+    ${IR_DOT_SOURCES}
     src/dma_capture.cpp
     src/timed_stereo_capture.cpp
     src/v4l2_capture_clock.cpp
@@ -100,6 +102,7 @@ target_link_libraries(frame_spatial_runtime
     vulkan
 )
 
+target_include_directories(frame_openxr_point_cloud PRIVATE ../samples/hand-tracking/nirhands/include)
 target_link_libraries(frame_openxr_point_cloud
     PRIVATE
     OpenMP::OpenMP_CXX
@@ -132,7 +135,7 @@ endif()
 
 add_library(frame_openxr_occlusion SHARED
     src/openxr_occlusion_layer.cpp src/occlusion_renderer.cpp src/cloud_worker.cpp src/model_depth_pipeline.cpp src/model_temporal.cpp
-    src/ir_pair_capture.cpp src/ir_dot_bridge.cpp src/ir_dot_refine.cpp src/vulkan_guarded_stereo_pipeline.cpp
+    ${IR_DOT_SOURCES} src/vulkan_guarded_stereo_pipeline.cpp
     src/dma_capture.cpp
     src/timed_stereo_capture.cpp
     src/v4l2_capture_clock.cpp src/vk_detile.cpp src/depth_pipeline.cpp src/persistent_depth.cpp src/vulkan_stereo_pipeline.cpp)
@@ -142,6 +145,7 @@ add_executable(test_persistent_depth
     src/persistent_depth.cpp)
 target_include_directories(test_persistent_depth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(test_persistent_depth PRIVATE -O3 -Wall -Wextra)
+target_include_directories(frame_openxr_occlusion PRIVATE ../samples/hand-tracking/nirhands/include)
 target_link_libraries(frame_openxr_occlusion PRIVATE OpenMP::OpenMP_CXX pthread m vulkan)
 target_compile_options(frame_openxr_occlusion PRIVATE -O3 -Wall -Wextra -fvisibility=hidden)
 set(OCCLUSION_SHADER_OUTPUTS)
@@ -204,8 +208,9 @@ target_compile_options(frame_hand_viewer PRIVATE -O3 -Wall -Wextra)
 set_target_properties(frame_hand_viewer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set_property(TARGET frame_hand_viewer PROPERTY BUILD_RPATH "/opt/steamvr/bin/linuxarm64")
 
-add_executable(frame_yaw_viewer tools/frame_yaw_viewer.cpp src/yaw_scan.cpp src/hand_viewer_xr.cpp
-    src/ir_pair_capture.cpp src/v4l2_capture_clock.cpp ../samples/hand-tracking/nirhands/src/geometry.cpp)
+add_executable(frame_yaw_viewer tools/frame_yaw_viewer.cpp src/yaw_scan.cpp src/rig_calibration.cpp src/hand_viewer_xr.cpp
+    src/ir_pair_capture.cpp src/v4l2_capture_clock.cpp src/dma_capture.cpp src/timed_stereo_capture.cpp
+    src/vk_detile.cpp src/depth_pipeline.cpp ../samples/hand-tracking/nirhands/src/geometry.cpp)
 target_include_directories(frame_yaw_viewer PRIVATE ../samples/hand-tracking/nirhands/include)
 target_link_libraries(frame_yaw_viewer PRIVATE OpenMP::OpenMP_CXX openxr_loader pthread vulkan)
 target_compile_options(frame_yaw_viewer PRIVATE -O3 -Wall -Wextra -ffp-contract=off)
@@ -291,6 +296,7 @@ if(NIR_ORT AND EXISTS "${NIR_ORT}/include/onnxruntime_cxx_api.h" AND OPENVR_INCL
         src/nir_hand_engine.cpp
         ../samples/hand-tracking/nirhands/src/pipeline.cpp
         ../samples/hand-tracking/nirhands/src/skeleton.cpp
+        ../samples/hand-tracking/nirhands/src/v12_temporal.cpp
         ../samples/hand-tracking/nirhands/src/geometry.cpp
         ../samples/hand-tracking/nirhands/src/geometry_ops.cpp
     )
@@ -302,7 +308,7 @@ if(NIR_ORT AND EXISTS "${NIR_ORT}/include/onnxruntime_cxx_api.h" AND OPENVR_INCL
         ${NIR_ORT}/include
     )
     target_link_directories(driver_frame_nir_hands PRIVATE ${NIR_ORT}/lib)
-    target_link_libraries(driver_frame_nir_hands PRIVATE hexecutor_host onnxruntime OpenMP::OpenMP_CXX pthread)
+    target_link_libraries(driver_frame_nir_hands PRIVATE hexecutor_host nirhands_v12_heads onnxruntime OpenMP::OpenMP_CXX pthread)
     target_compile_options(driver_frame_nir_hands PRIVATE -O3 -Wall -Wextra -fvisibility=hidden)
     target_link_options(driver_frame_nir_hands PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
     set_target_properties(driver_frame_nir_hands PROPERTIES

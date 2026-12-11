@@ -209,6 +209,10 @@ void DepthPipeline::initialize() {
     const Mat3 frontFromRight = quaternionMatrix(
         frontFromRightQuaternion[0], frontFromRightQuaternion[1],
         frontFromRightQuaternion[2], frontFromRightQuaternion[3]);
+    m_headFromFront = headFromFront;
+    m_frontFromRightQuaternion = frontFromRightQuaternion;
+    m_frontFromRightTranslation = {frontFromRightTranslation[0], frontFromRightTranslation[1],
+                                   frontFromRightTranslation[2]};
     const auto leftToHead = [&](const Vec3& v) {
         return multiply(headFromFront, multiply(frontFromRight, multiply(rightFromLeft, v)));
     };

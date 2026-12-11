@@ -10,6 +10,7 @@
 #include "depth_speckle_filter.hpp"
 #include "cloud_visibility.hpp"
 #include "cloud_worker.hpp"
+#include "ir_model_depth_worker.hpp"
 #include "application_render_profile.hpp"
 #include "openxr_geometry.hpp"
 #include "dma_capture.hpp"
@@ -120,7 +121,7 @@ public:
     ~OpenXrPointRenderer() { release(); }
 
     bool initialize();
-    int run(FrameSpatial::DMACapture& capture);
+    int run(FrameSpatial::DMACapture& capture, bool modelIr, bool emitterOn);
 
 private:
     struct DepthTarget {
@@ -1001,9 +1002,14 @@ bool OpenXrPointRenderer::renderFrame() {
     return success;
 }
 
-int OpenXrPointRenderer::run(FrameSpatial::DMACapture& capture) {
+int OpenXrPointRenderer::run(FrameSpatial::DMACapture& capture, bool modelIr, bool emitterOn) {
     std::thread worker;
-    if (!mDemo) worker = std::thread(depthWorker, &capture);
+    bool irSucceeded = true;
+    // The compositor may leave both RGB pools stale until an OpenXR app is visible.
+    // Submit passthrough frames before attempting camera discovery and ownership checks.
+    using Clock = std::chrono::steady_clock;
+    auto nextCaptureAttempt = Clock::now();
+    int captureAttempts = 0;
     while (gRunning.load()) {
         if (!pollEvents()) {
             gRunning.store(false);
@@ -1014,12 +1020,30 @@ int OpenXrPointRenderer::run(FrameSpatial::DMACapture& capture) {
                 gRunning.store(false);
                 break;
             }
+            if (!mDemo && !worker.joinable() &&
+                (mSessionState == XR_SESSION_STATE_VISIBLE || mSessionState == XR_SESSION_STATE_FOCUSED) &&
+                Clock::now() >= nextCaptureAttempt) {
+                if (modelIr) {
+                    worker = std::thread([&irSucceeded, emitterOn] {
+                        irSucceeded = FrameSpatialCloud::irModelDepthWorker(emitterOn);
+                    });
+                } else {
+                    const pid_t compositor = FrameSpatial::DMACapture::findCompositorPid();
+                    if (compositor != 0 && capture.initialize(compositor, -1, -1)) {
+                        worker = std::thread(depthWorker, &capture);
+                    } else if (++captureAttempts == 8) {
+                        std::cerr << "[Camera] Could not attach to the active compositor camera pools." << std::endl;
+                        return 1;
+                    }
+                    nextCaptureAttempt = Clock::now() + std::chrono::milliseconds(250);
+                }
+            }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
     if (worker.joinable()) worker.join();
-    return 0;
+    return irSucceeded ? 0 : 1;
 }
 
 void OpenXrPointRenderer::release() {
@@ -1066,6 +1090,8 @@ int main(int argc, char** argv) {
     bool modelPrepared = false;
     bool modelQnn = false;
     bool model = false;
+    bool modelIr = false;
+    bool emitterOn = false;
     bool mesh = false;
     bool wireframe = false;
     bool tsdfMesh = false;
@@ -1091,6 +1117,11 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--occlusion-demo") == 0) {
             demo = true;
+        } else if (std::strcmp(argv[i], "--model-ir") == 0) {
+            modelIr = true;
+        } else if (std::strcmp(argv[i], "--model-ir-lit") == 0) {
+            modelIr = true;
+            emitterOn = true;
         } else if (std::strcmp(argv[i], "--model-spherical") == 0) {
             setenv("FRAME_DEPTH_SPHERICAL", "1", 1);
         } else if (std::strcmp(argv[i], "--model-pinhole") == 0) {
@@ -1127,6 +1158,8 @@ int main(int argc, char** argv) {
                       << "  --depth-model-prepared   Use prepared Model depth executor\n"
                       << "  --depth-model-qnn        Use QNN run-list Model depth executor (~23 ms)\n"
                       << "  --model-spherical        Model-style spherical model inputs, 0.29 deg/px (default with Model depth)\n"
+                      << "  --model-ir               Feed calibrated IR stereo to the depth model and render a TSDF mesh\n"
+                      << "  --model-ir-lit           Use synchronized BELICE pulses with IR model input\n"
                       << "  --model-pinhole          Previous resized-pinhole model inputs\n"
                       << "  --tsdf                   Fused room mesh from a Vogon-style sparse TSDF\n"
                       << "  --model-temporal         Feed Model-style warped history (hidden/t) to the model\n"
@@ -1140,6 +1173,18 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (modelIr && demo) {
+        std::cerr << "--model-ir requires the depth mesh viewer mode" << std::endl;
+        return 2;
+    }
+    if (modelIr) {
+        model = true;
+        mesh = true;
+        tsdfMesh = true;
+        setenv("FRAME_DEPTH_SPHERICAL", "1", 1);
+        setenv("FRAME_DEPTH_SPHERICAL_DEG", "0.29", 1);
+        setenv("FRAME_DEPTH_TEMPORAL", "0", 1);
+    }
     if (model) setenv("FRAME_CLOUD_STEREO", "model", 1);
     if (modelPrepared) setenv("FRAME_DEPTH_BACKEND", modelQnn ? "prepared-qnn" : "prepared", 1);
     // 2026-11-02 A/B on 300 headset captures: spherical inputs gave -22% frame-to-frame
@@ -1174,14 +1219,7 @@ int main(int argc, char** argv) {
               << "========================================================\n";
 
     FrameSpatial::DMACapture capture;
-    const pid_t compositor = FrameSpatial::DMACapture::findCompositorPid();
-    if (!demo && (compositor == 0 || !capture.initialize(compositor, -1, -1))) {
-        std::cerr << "[Camera] Could not attach to vrcompositor camera DMA-BUFs. "
-                  << "Check kernel.yama.ptrace_scope=0." << std::endl;
-        return 1;
-    }
-
     OpenXrPointRenderer renderer(demo, mesh, wireframe);
     if (!renderer.initialize()) return 2;
-    return renderer.run(capture);
+    return renderer.run(capture, modelIr, emitterOn);
 }
