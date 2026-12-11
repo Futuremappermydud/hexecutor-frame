@@ -1,4 +1,5 @@
 #include "ir_dot_refine.hpp"
+#include "depth_pipeline.hpp"
 #include "calibration.hpp"
 #include "model_depth_geometry.hpp"
 #include <algorithm>
@@ -104,14 +105,14 @@ void IrDotRefine::WorldPlane::fillDiskFootprint() {
         }
 }
 
-IrDotRefine::IrDotRefine() : bridge_(&running_) {}
+IrDotRefine::IrDotRefine() = default;
 
 IrDotRefine::~IrDotRefine() { stop(); }
 
 void IrDotRefine::stop() {
     running_.store(false);
     if (thread_.joinable()) thread_.join();
-    bridge_.stop();
+    emitter_.reset();
     active_ = false;
 }
 
@@ -122,6 +123,10 @@ void IrDotRefine::waitUntil(Clock::time_point deadline) const {
 }
 
 void IrDotRefine::turnEmitterOff() {
+    if (emitter_) {
+        if (!emitter_->set(false)) std::cerr << "[IrDot] emitter did not acknowledge off" << std::endl;
+        return;
+    }
     if (pulseOffCmd_.empty()) return;
     IrPulseProcess off;
     if (!off.start(pulseOffCmd_)) return;
@@ -135,9 +140,9 @@ IrDotRefine::WorldPlane IrDotRefine::worldPlane() const {
     return worldPlane_;
 }
 
-bool IrDotRefine::initialize() {
+bool IrDotRefine::initialize(DepthPipeline& rectifier) {
     if (setting("FRAME_IR_DOT", "0") != "1") return true;
-    // The bridge treats the prior as spherical disparity at 0.29 deg/px.
+    // The IR matcher expects spherical disparity at 0.29 degrees per pixel.
     if (setting("FRAME_DEPTH_SPHERICAL", "0") != "1" ||
         std::abs(std::atof(setting("FRAME_DEPTH_SPHERICAL_DEG", "0.29").c_str()) - 0.29) > 1e-4) {
         error_ = "FRAME_IR_DOT needs FRAME_DEPTH_SPHERICAL=1 at 0.29 deg";
@@ -149,44 +154,44 @@ bool IrDotRefine::initialize() {
         error_ = "FRAME_IR_DOT needs a measured session IR_YAW_DEG";
         return false;
     }
-    setenv("IR_PITCH", setting("IR_PITCH", "0.25").c_str(), 0);
-    setenv("IR_ROLL_DEG", setting("IR_ROLL_DEG", "0.4").c_str(), 0);
     periodMs_ = std::max(200, std::atoi(setting("FRAME_IR_DOT_PERIOD_MS", "1500").c_str()));
     minDotRatio_ = float(std::atof(setting("FRAME_IR_DOT_MIN_RATIO", "1.04").c_str()));
     maxPriorDegrees_ = float(std::atof(setting("FRAME_IR_DOT_MAX_PRIOR_DEG", "6").c_str()));
     exposureOffsetNs_ = int(1e6 * std::atof(setting("FRAME_IR_EXPOSURE_OFFSET_MS", "8").c_str()));
     if (setting("FRAME_IR_DOT_PULSE", "1") == "1") {
-        const std::string secondsText = setting("FRAME_IR_DOT_PULSE_S", "0.12");
-        pulseSeconds_ = float(std::atof(secondsText.c_str()));
-        pulseCmd_ = setting("FRAME_IR_DOT_PULSE_CMD", "");
-        if (pulseCmd_.empty()) {
-            const std::string home = setting("HOME", "/home/steamos");
-            const std::string py = setting("FRAME_BELICE_PYTHON", home + "/Documents/belice/.venv/bin/python");
-            const std::string flash = setting("FRAME_BELICE_FLASH", home + "/Documents/belice/belice_flash.py");
-            // From the belice tree so HID discovery matches the offline pulse script.
-            // stderr stays visible so a missing HID device shows in the viewer log.
-            const std::string run = "cd " + home + "/Documents/belice && exec " + py + " " + flash +
-                                    " emitter --seconds ";
-            pulseCmd_ = run + secondsText + " >/dev/null";
-            pulseOffCmd_ = run + "0 >/dev/null";
+        pulseSeconds_ = float(std::atof(setting("FRAME_IR_DOT_PULSE_S", "0.12").c_str()));
+        if (!std::isfinite(pulseSeconds_) || pulseSeconds_ <= 0.f) {
+            error_ = "invalid FRAME_IR_DOT_PULSE_S";
+            return false;
         }
+        pulseCmd_ = setting("FRAME_IR_DOT_PULSE_CMD", "");
+        pulseOffCmd_ = setting("FRAME_IR_DOT_PULSE_OFF_CMD", "");
+    }
+    try {
+        rectifier.initialize();
+        stereo_.initialize(rectifier);
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        return false;
     }
     if (!capture_.initialize()) {
         error_ = capture_.lastError();
         std::cerr << "[IrDot] capture: " << error_ << std::endl;
         return false;
     }
-    running_.store(true);
-    if (!bridge_.start()) {
-        error_ = bridge_.lastError();
-        std::cerr << "[IrDot] bridge: " << error_ << std::endl;
-        stop();
-        return false;
+    if (setting("FRAME_IR_DOT_PULSE", "1") == "1" && pulseCmd_.empty()) {
+        auto emitter = std::make_unique<BeliceEmitter>();
+        if (!emitter->open()) {
+            error_ = "BELICE emitter unavailable or could not acknowledge off";
+            return false;
+        }
+        emitter_ = std::move(emitter);
     }
+    running_.store(true);
     active_ = true;
     thread_ = std::thread([this] { worker(); });
     std::cout << "[IrDot] RGB prior + IR dots, period " << periodMs_ << " ms, yaw "
-              << setting("IR_YAW_DEG", "") << " deg, pulse=" << (pulseCmd_.empty() ? "off" : "on")
+              << setting("IR_YAW_DEG", "") << " deg, pulse=" << (pulseCmd_.empty() && !emitter_ ? "off" : "on")
               << std::endl;
     return true;
 }
@@ -273,32 +278,39 @@ void IrDotRefine::apply(std::vector<float>& rgbDepth, const std::vector<uint8_t>
         std::cout << "[IrDot] plane corrected " << overwritten << " RGB pixels" << std::endl;
 }
 
-// Starts a pulse and returns the pair with the most dots. Python startup means the
-// emitter's on time is unknown here, and a frame lit at the end of the pulse is
-// only delivered after the pulse process exits, so frames are scored until then.
+// A frame lit at the end of a pulse can arrive after the emitter turns off.
+// Keep scoring for one delivery interval after the pulse.
 bool IrDotRefine::collectDotPair(IrPairCapture::Pair& pair) {
-    if (pulseCmd_.empty()) return capture_.grab(pair, 250);
+    if (!emitter_ && pulseCmd_.empty()) return capture_.grab(pair, 250);
     IrPairCapture::Pair baselinePair;
     if (!capture_.grab(baselinePair, 250)) {
         error_ = capture_.lastError();
         return false;
     }
     const float baseline = IrPairCapture::dotScore(baselinePair.left);
-    if (!pulse_.start(pulseCmd_)) {
+    const bool started = emitter_ ? emitter_->set(true) : pulse_.start(pulseCmd_);
+    if (!started) {
+        turnEmitterOff();
         error_ = "could not start dot pulse";
         return false;
     }
     float best = 0.f;
-    const auto deadline = Clock::now() + std::chrono::milliseconds(int(pulseSeconds_ * 1000.f) + 3000);
-    Clock::time_point stopAt = deadline;
+    const auto pulseTime = std::chrono::duration<float>(pulseSeconds_);
+    const auto onUntil = Clock::now() + std::chrono::duration_cast<Clock::duration>(pulseTime);
+    auto stopAt = onUntil + (emitter_ ? std::chrono::milliseconds(60) : std::chrono::milliseconds(3000));
     bool pulseDone = false, pulseOk = false;
     while (running_.load() && Clock::now() < stopAt) {
         if (!pulseDone) {
-            const auto state = pulse_.poll();
-            if (state != IrPulseProcess::State::Running) {
+            if (emitter_ && Clock::now() >= onUntil) {
+                pulseOk = emitter_->set(false);
                 pulseDone = true;
-                pulseOk = state == IrPulseProcess::State::Succeeded;
-                stopAt = Clock::now() + std::chrono::milliseconds(60);
+            } else if (!emitter_) {
+                const auto state = pulse_.poll();
+                if (state != IrPulseProcess::State::Running) {
+                    pulseDone = true;
+                    pulseOk = state == IrPulseProcess::State::Succeeded;
+                    stopAt = Clock::now() + std::chrono::milliseconds(60);
+                }
             }
         }
         IrPairCapture::Pair candidate;
@@ -310,25 +322,23 @@ bool IrDotRefine::collectDotPair(IrPairCapture::Pair& pair) {
         }
     }
     if (!pulseDone) {
-        if (!pulse_.abort()) {
-            std::cerr << "[IrDot] pulse did not stop on SIGINT; forcing the emitter off" << std::endl;
-            turnEmitterOff();
-        }
+        if (emitter_ || !pulse_.abort()) turnEmitterOff();
         error_ = "dot pulse timed out";
         return false;
     }
     if (!pulseOk) {
+        turnEmitterOff();
         error_ = "dot pulse failed (is BELICE 04D8:00DD plugged in?)";
         return false;
     }
-    if (best < baseline * minDotRatio_) {
+    if (pair.left.empty() || best < baseline * minDotRatio_) {
         error_ = "no dots in the pulse frames";  // not lit or out of range: skip the CPU refine
         return false;
     }
     return true;
 }
 
-void IrDotRefine::publish(const IrBridgeReply& reply, const TsdfPose& irPose, Clock::time_point captured) {
+void IrDotRefine::publish(const IrDotResult& reply, const TsdfPose& irPose, Clock::time_point captured) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (reply.kept >= kMinObservationPoints) {
         observation_.depth = std::make_shared<const std::vector<float>>(reply.depth);
@@ -363,7 +373,7 @@ void IrDotRefine::worker() {
     uint32_t cycles = 0, noDots = 0, refined = 0, planes = 0;
     std::vector<float> disparity;
     std::vector<uint8_t> uncertainty;
-    IrBridgeReply reply;
+    IrDotResult reply;
     while (running_.load()) {
         waitUntil(next);
         next = Clock::now() + std::chrono::milliseconds(periodMs_);
@@ -410,14 +420,13 @@ void IrDotRefine::worker() {
             std::cerr << "[IrDot] prior " << priorDegrees << " deg from the IR pose, skipped" << std::endl;
             continue;
         }
-        if (!bridge_.exchange(disparity.data(), uncertainty.data(), pair.left.data(), pair.right.data(), reply)) {
-            if (running_.load()) std::cerr << "[IrDot] bridge: " << bridge_.lastError() << std::endl;
-            continue;
-        }
+        stereo_.refine(disparity.data(), uncertainty.data(), pair.left.data(), pair.right.data(),
+                       priorPose, irPose, reply);
+        if (!running_.load()) break;
         ++refined;
         planes += reply.hasPlane ? 1u : 0u;
         publish(reply, irPose, captured);
-        if (cycles % 20 == 0)
+        if (refined == 1 || cycles % 20 == 0)
             std::cout << "[IrDot] " << cycles << " cycles: " << noDots << " without dots, " << refined
                       << " refined, " << planes << " planes, last " << reply.milliseconds << " ms" << std::endl;
     }

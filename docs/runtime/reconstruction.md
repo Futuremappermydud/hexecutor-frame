@@ -66,3 +66,9 @@ The offline plane tools can fit local patches from individual depth frames, extr
 This guide describes the implemented representations. It does not replace or modify the ongoing temporal-fusion report or its related notes.
 
 Source: [TSDF interface](../../depth-runtime/include/tsdf_volume.hpp), [integration and meshing](../../depth-runtime/src/tsdf_volume.cpp), [persistent depth](../../depth-runtime/src/persistent_depth.cpp), and [worker](../../depth-runtime/src/cloud_worker.cpp).
+
+### Active IR-dot refinement
+
+`FRAME_IR_DOT=1` enables CPU IR-dot stereo on the model-depth mesh path. Use `FRAME_DEPTH_SPHERICAL=1` at 0.29° per pixel and supply a measured session `IR_YAW_DEG`. The native matcher reads the IR factory calibration and uses the active RGB rectifier's selected rig transform. It projects RGB disparity into the IR rectification using both exposure poses, runs a two-pass normalized correlation search around that prior, and publishes a depth observation at the IR exposure pose. Only supported cells of a fitted plane can adjust later RGB depth, and foreground IR points can block those cells.
+
+`IR_CALIB` and `IR_DEVICE_CONFIG` accept explicit factory calibration snapshots. The runtime pulses a connected BELICE emitter through its native HID interface. For an external pulse command, set `FRAME_IR_DOT_PULSE_CMD` and optionally `FRAME_IR_DOT_PULSE_OFF_CMD`. Set `FRAME_IR_DOT_PULSE=0` to use an emitter controlled elsewhere. [IR matcher and plane fit](../../depth-runtime/src/ir_dot_stereo.cpp)

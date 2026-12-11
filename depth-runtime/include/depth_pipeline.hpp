@@ -27,6 +27,12 @@ public:
     const std::string& calibrationPolicy() const { return m_calibrationPolicy; }
     int calibrationEntry() const { return m_calibrationEntry; }
     int calibrationEntries() const { return m_calibrationEntries; }
+    // The rig chain used at initialize: head <- IR slam_right (frontCam0) <- RGB right <- RGB left.
+    const std::array<std::array<float, 3>, 3>& headFromFront() const { return m_headFromFront; }
+    const std::array<float, 4>& frontFromRightQuaternion() const { return m_frontFromRightQuaternion; }
+    const std::array<float, 3>& frontFromRightTranslation() const { return m_frontFromRightTranslation; }
+    const std::array<std::array<float, 3>, 3>& headFromRectified() const { return m_headFromRectified; }
+    const std::array<float, 3>& leftOriginInHead() const { return m_leftOriginInHead; }
 
     // RGB view of the left NV12 camera, using the same calibrated LUT as luma.
     // Chroma is interleaved UV at half resolution. No raw DMA storage is retained.
@@ -78,6 +84,9 @@ private:
     int m_calibrationEntry = -1, m_calibrationEntries = 0;
     std::array<float, 4> m_stereoQuaternion{};
     std::array<float, 3> m_stereoTranslation{};
+    std::array<std::array<float, 3>, 3> m_headFromFront{};
+    std::array<float, 4> m_frontFromRightQuaternion{};
+    std::array<float, 3> m_frontFromRightTranslation{};
     uint64_t m_frameCount = 0;
 };
 

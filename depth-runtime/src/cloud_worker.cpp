@@ -373,7 +373,7 @@ void depthWorker(FrameSpatial::DMACapture* capture) {
         pose = rectifiedCameraPose(location.pose);
         return true;
     });
-    if (model && !irDot.initialize()) {
+    if (model && !irDot.initialize(rectifier)) {
         std::cerr << "[Cloud] IR-dot refine disabled: " << irDot.lastError() << std::endl;
     }
     std::cout << "[Cloud] Stereo matcher: "

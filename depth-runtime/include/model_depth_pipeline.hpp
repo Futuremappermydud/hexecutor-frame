@@ -54,7 +54,8 @@ public:
                  std::vector<float>& depthMeters,const ModelMotion& motion=ModelMotion{},
                  const std::vector<uint8_t>* sphericalLeft=nullptr,
                  const std::vector<uint8_t>* sphericalRight=nullptr,float sphericalStep=0,
-                 const ModelCaptureMetadata* captureMetadata=nullptr);
+                 const ModelCaptureMetadata* captureMetadata=nullptr,
+                 float sphericalBaseline=0);
     bool spherical() const {return spherical_;}
     bool temporal() const {return temporal_;}
     // Per rectified pixel weight in [0.05,1] from the model uncertainty of the
