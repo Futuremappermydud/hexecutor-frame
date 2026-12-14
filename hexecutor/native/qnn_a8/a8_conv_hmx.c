@@ -519,7 +519,7 @@ static int conv_hmx(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
     /* Tap t reads window (dy, dx) of channel group kb * group_step + cgo and uses weight tile T = tile_of[t]. */
     static const uint32_t s2_tile[9] = {1, 4, 0, 7, 8, 6, 3, 5, 2};
     StageJob job;
-    memset(&job, 0, sizeof job);
+    q16_a8_zero(&job, sizeof job);
     job.e = e;
     job.x = o->x;
     job.tw = tw;

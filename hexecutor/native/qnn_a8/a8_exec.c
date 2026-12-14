@@ -185,7 +185,7 @@ static uint32_t conv_u8(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         unpack_weights((const uint8_t *)q16x_at(e, o->y), wt, k, s, ci, nb, n_out, taps);
 
     ConvU8Job job;
-    memset(&job, 0, sizeof job);
+    q16_a8_zero(&job, sizeof job);
     job.e = e;
     job.out = o->out;
     job.zo = o->p[4];

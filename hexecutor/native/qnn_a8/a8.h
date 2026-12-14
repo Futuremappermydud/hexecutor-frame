@@ -56,6 +56,14 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Zero a stack job with scalar stores: the engine's memset uses HVX for 128 bytes and more, and
+ * HVX stores to the stack followed by scalar accesses to the same lines stall (about 2k cycles
+ * per op measured on the Frame). */
+static inline void q16_a8_zero(void *p, uint32_t bytes) {
+    volatile uint32_t *w = (volatile uint32_t *)p;
+    for (uint32_t i = 0; i < bytes / 4u; i++)
+        w[i] = 0;
+}
 typedef struct {
     uint32_t parameters[4];
     uint8_t scalar[256], packed[256];

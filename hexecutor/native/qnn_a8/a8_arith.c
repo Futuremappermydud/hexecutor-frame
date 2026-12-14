@@ -23,6 +23,11 @@
 #endif
 
 
+#ifdef A8_NOCHECK /* timing experiments only: skips the exactness fallback */
+#define A8_PENDING_ANY(any) ((void)(any), 0)
+#else
+#define A8_PENDING_ANY(any) Q6_R_vextract_VR(any, 0)
+#endif
 typedef struct {
     Q16Exec *e;
     uint32_t kind, x, y, out, nb, nh, nw, nc;
@@ -32,7 +37,8 @@ typedef struct {
     int memo;                /* ADD/MUL results memoised per (x, y) code pair in mb[] */
     uint16_t *mb[Q16_A8_MEMO_BLOCKS]; /* memo blocks (VTCM, p[6]/p[7]), 1024 entries each */
     const uint8_t *lut, *packed_lut; /* LINCLIP */
-    float a[256], bop[256];  /* ADD/MUL: exact per-code operands (x and y) */
+    float sxf, syf;          /* ADD/MUL operands: A = (float)(x - zxi) * sxf, B = (float)(y - zyi) * syf */
+    int32_t zxi, zyi;
 } ArithJob;
 
 static const uint8_t arith_zero[32]; /* absent operand reads as code 0 */
@@ -94,9 +100,12 @@ static void arith_run_lin(const uint8_t *src, uint8_t *dst, uint32_t n, const ui
         dst[i] = lut[src[i]];
 }
 
+/* The reference's per-code operands, evaluated on demand. */
+static inline float arith_xop(const ArithJob *j, uint32_t c) { return (float)((int32_t)c - j->zxi) * j->sxf; }
+static inline float arith_yop(const ArithJob *j, uint32_t c) { return (float)((int32_t)c - j->zyi) * j->syf; }
 static inline uint32_t arith_pair(const ArithJob *j, uint32_t xc, uint32_t yc) {
-    return arith_clamp_u8(j->kind == Q16_ADD_U8 ? (j->a[xc] + j->bop[yc]) / j->so + j->zo_f
-                                                : (j->a[xc] * j->bop[yc]) / j->so + j->zo_f);
+    const float a = arith_xop(j, xc), b = arith_yop(j, yc);
+    return arith_clamp_u8(j->kind == Q16_ADD_U8 ? (a + b) / j->so + j->zo_f : (a * b) / j->so + j->zo_f);
 }
 
 /* Each entry is one 16-bit store of the same value whichever part computes it, so parts may share the memo. */
@@ -116,10 +125,10 @@ static void arith_run_memo(const ArithJob *j, const uint8_t *xs, const uint8_t *
 static void arith_run_direct(const ArithJob *j, const uint8_t *xs, const uint8_t *ys, uint8_t *dst, uint32_t n) {
     if (j->kind == Q16_ADD_U8) {
         for (uint32_t i = 0; i < n; i++)
-            dst[i] = (uint8_t)arith_clamp_u8((j->a[xs[i]] + j->bop[ys[i]]) / j->so + j->zo_f);
+            dst[i] = (uint8_t)arith_clamp_u8((arith_xop(j, xs[i]) + arith_yop(j, ys[i])) / j->so + j->zo_f);
     } else {
         for (uint32_t i = 0; i < n; i++)
-            dst[i] = (uint8_t)arith_clamp_u8((j->a[xs[i]] * j->bop[ys[i]]) / j->so + j->zo_f);
+            dst[i] = (uint8_t)arith_clamp_u8((arith_xop(j, xs[i]) * arith_yop(j, ys[i])) / j->so + j->zo_f);
     }
 }
 
@@ -198,6 +207,12 @@ typedef struct {
     int32_t zx, zy;
     int mul255;
     float sx, sy, inv, c2, eps;
+    int exact_int;   /* arith_int_vector: MUL k = sx * sy / so; ADD kx = sx / so, ky = sy / so */
+    float k, kx, ky;
+    /* arith_int_vector in Q.F fixed point: kq = k * 2^(F+17) (MUL) or kxq, kyq = kx, ky * 2^(F+9) (ADD),
+     * cq = (zo + 2.5) * 2^F, epsq its margin in units of 2^-F (arith_vec), F in 16..24 */
+    int32_t F, kq, kxq, kyq, cq, epsq;
+    int flat; /* every lane of every block is logical: whole vectors over contiguous ranges */
 } ArithVec;
 
 static HVX_VectorPred arith_range_q(uint32_t lo, uint32_t hi) { /* lanes [lo, hi), 0 <= lo < hi <= 128 */
@@ -231,9 +246,12 @@ static inline HVX_Vector arith_mul255(HVX_Vector x, HVX_Vector y) {
  * v->eps is 8 * 2^-23 * M doubled (at least 2^-10). A lane whose estimate is more than eps from an
  * integer has the reference's floor, and a lane estimated below -2 or above 258 saturates like the
  * reference. The other lanes take arith_pair through the worker’s VTCM spill slot. */
+static HVX_Vector arith_int_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector yv, uint8_t *spill);
 static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector yv, uint8_t *spill) {
     if (v->mul255)
         return arith_mul255(xv, yv);
+    if (v->exact_int)
+        return arith_int_vector(v, xv, yv, spill);
     const HVX_Vector zero = Q6_V_vzero(), one = Q6_V_vsplat_R(1), two = Q6_V_vsplat_R(2), v255 = Q6_V_vsplat_R(255);
     const HVX_Vector vzx = Q6_V_vsplat_R(v->zx), vzy = Q6_V_vsplat_R(v->zy), vsx = arith_splatf(v->sx),
                      vsy = arith_splatf(v->sy), vc2 = arith_splatf(v->c2);
@@ -265,7 +283,7 @@ static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector y
     any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 16));
     any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 8));
     any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 4));
-    if (Q6_R_vextract_VR(any, 0)) {
+    if (A8_PENDING_ANY(any)) {
         volatile HVX_Vector *sv = (volatile HVX_Vector *)spill;
         sv[0] = xv;
         sv[1] = yv;
@@ -277,6 +295,97 @@ static HVX_Vector arith_qf_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector y
                 const uint32_t k = q * 32u + (uint32_t)__builtin_ctz(pending);
                 b[256u + k] = (uint8_t)arith_pair(v->j, b[k], b[128u + k]);
                 pending &= pending - 1u;
+            }
+        }
+        res = sv[2];
+    }
+    return res;
+}
+
+/* ADD and MUL (without mul255) from the exact integer differences dx = x - zx, dy = y - zy
+ * (|d| <= 255), in Q.F fixed point (arith_vec picks F so every intermediate fits in int32):
+ *   MUL: t2 = hi(P << 14, kq) + cq, P = dx * dy exact (|P| <= 65025), kq = k * 2^(F+17)
+ *   ADD: t2 = hi(dx << 22, kxq) + hi(dy << 22, kyq) + cq, kxq, kyq = kx, ky * 2^(F+9)
+ * hi(a, b) = (a * b) >> 31 by vmpye + vmpyo:<<1:sat:shift, within 2 units of 2^-F;
+ * cq = (zo + 2.5) * 2^F. k = fl(fl(sx * sy) / so), kx = fl(sx / so), ky = fl(sy / so) carry at most
+ * two float roundings, so the estimate is within 2^-23 * M + 6 * 2^-F of the exact value (M of
+ * arith_vec), and the reference's five round-to-nearest steps within 5 * 2^-24 * M: epsq =
+ * 4 * 2^-23 * M + 9 units of 2^-F covers both (arith_vec; F >= 16). A lane is safe when t2 is
+ * below 0 or above 260 (saturated either way) or its fraction is more than epsq from an integer;
+ * others take the float reference through the spill slot. Lanes stay in byte order through
+ * even/odd halfword words. A8_QF_SELFCHECK checks every (x, y) pair of each op on the simulator. */
+static inline HVX_Vector arith_hi32(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vw_vmpyoacc_VwVwVh_s1_sat_shift(Q6_Vw_vmpye_VwVuh(a, b), a, b);
+}
+/* The codes of one vector; uns[2h + p] gets the unsafe lanes (words 0 or 1) of half h, parity p,
+ * also ORed into *anyv. */
+static inline __attribute__((always_inline)) HVX_Vector arith_int_core(const ArithVec *v, HVX_Vector xv, HVX_Vector yv,
+                                                                      HVX_Vector *anyv, HVX_Vector *uns) {
+    const HVX_Vector vkq = Q6_V_vsplat_R(v->kq), vkxq = Q6_V_vsplat_R(v->kxq), vkyq = Q6_V_vsplat_R(v->kyq);
+    const HVX_Vector vcq = Q6_V_vsplat_R(v->cq), vtwo = Q6_V_vsplat_R(2), vfrac = Q6_V_vsplat_R((1 << v->F) - 1);
+    /* safe fraction: d in (epsq, 2^F - epsq), i.e. (d - epsq - 1) mod 2^F <= 2^F - 2 epsq - 2;
+     * saturated: t2 outside [0, 260 * 2^F] (unsigned compare) */
+    const HVX_Vector veps = Q6_V_vsplat_R(v->epsq + 1), vbound = Q6_V_vsplat_R((1 << v->F) - 2 * v->epsq - 1);
+    const HVX_Vector vhi = Q6_V_vsplat_R(260 << v->F);
+    const HVX_Vector vzx = Q6_V_vsplat_R((int)(((uint32_t)v->zx & 0xffffu) * 0x10001u));
+    const HVX_Vector vzy = Q6_V_vsplat_R((int)(((uint32_t)v->zy & 0xffffu) * 0x10001u));
+    const int add = v->j->kind == Q16_ADD_U8, F = v->F;
+    const HVX_VectorPair xh = Q6_Wuh_vunpack_Vub(xv), yh = Q6_Wuh_vunpack_Vub(yv);
+    HVX_Vector half[2], any = *anyv;
+    for (uint32_t h = 0; h < 2u; h++) {
+        const HVX_Vector dx = Q6_Vh_vsub_VhVh(h ? Q6_V_hi_W(xh) : Q6_V_lo_W(xh), vzx);
+        const HVX_Vector dy = Q6_Vh_vsub_VhVh(h ? Q6_V_hi_W(yh) : Q6_V_lo_W(yh), vzy);
+        /* lo: even halfword lanes, hi: odd */
+        const HVX_VectorPair P = add ? Q6_Ww_vsxt_Vh(dx) : Q6_Ww_vmpy_VhVh(dx, dy);
+        const HVX_VectorPair Py = add ? Q6_Ww_vsxt_Vh(dy) : P;
+        HVX_Vector code[2];
+        for (uint32_t par = 0; par < 2u; par++) {
+            const HVX_Vector p = par ? Q6_V_hi_W(P) : Q6_V_lo_W(P);
+            HVX_Vector t2;
+            if (add) {
+                const HVX_Vector py = par ? Q6_V_hi_W(Py) : Q6_V_lo_W(Py);
+                t2 = Q6_Vw_vadd_VwVw(arith_hi32(Q6_Vw_vasl_VwR(p, 22), vkxq), arith_hi32(Q6_Vw_vasl_VwR(py, 22), vkyq));
+            } else {
+                t2 = arith_hi32(Q6_Vw_vasl_VwR(p, 14), vkq);
+            }
+            t2 = Q6_Vw_vadd_VwVw(t2, vcq);
+            const HVX_Vector r = Q6_V_vand_VV(Q6_Vw_vsub_VwVw(t2, veps), vfrac);
+            const HVX_VectorPred safe = Q6_Q_or_QQ(Q6_Q_vcmp_gt_VuwVuw(vbound, r), Q6_Q_vcmp_gt_VuwVuw(t2, vhi));
+            /* |t2| < 2^30 and F >= 16: the code fits a halfword; the byte pack saturates it */
+            code[par] = Q6_Vw_vsub_VwVw(Q6_Vw_vasr_VwR(t2, F), vtwo);
+            uns[2u * h + par] = Q6_V_vand_QnR(safe, 1);
+            any = Q6_V_vor_VV(any, uns[2u * h + par]);
+        }
+        half[h] = Q6_Vh_vshuffe_VhVh(code[1], code[0]);
+    }
+    *anyv = any;
+    return Q6_Vub_vpack_VhVh_sat(half[1], half[0]);
+}
+
+static HVX_Vector arith_int_vector(const ArithVec *v, HVX_Vector xv, HVX_Vector yv, uint8_t *spill) {
+    HVX_Vector uns[4], any = Q6_V_vzero();
+    HVX_Vector res = arith_int_core(v, xv, yv, &any, uns);
+    any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 64));
+    any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 32));
+    any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 16));
+    any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 8));
+    any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 4));
+    if (A8_PENDING_ANY(any)) {
+        /* Operands, codes and the unsafe lanes as bytes in lane order in this worker's 512-byte
+         * VTCM spill slot; 64-bit scans find the lanes for the scalar reference. */
+        volatile HVX_Vector *sv = (volatile HVX_Vector *)spill;
+        sv[0] = xv;
+        sv[1] = yv;
+        sv[2] = res;
+        sv[3] = Q6_Vub_vpack_VhVh_sat(Q6_Vh_vshuffe_VhVh(uns[3], uns[2]), Q6_Vh_vshuffe_VhVh(uns[1], uns[0]));
+        volatile uint8_t *b = (volatile uint8_t *)spill;
+        const volatile uint64_t *m = (const volatile uint64_t *)(spill + 384u);
+        for (uint32_t w = 0; w < 16u; w++) {
+            uint64_t bits = m[w];
+            while (bits) {
+                const uint32_t z = (uint32_t)__builtin_ctzll(bits), k = w * 8u + z / 8u;
+                b[256u + k] = (uint8_t)arith_pair(v->j, b[k], b[128u + k]);
+                bits &= ~(0xffull << (z & ~7u));
             }
         }
         res = sv[2];
@@ -307,6 +416,51 @@ static inline HVX_Vector arith_byte_lut(HVX_Vector codes, const HVX_Vector *tabl
     val = Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 5);
     val = Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 6);
     return Q6_Vb_vlut32or_VbVbVbI(val, codes, hi, 7);
+}
+
+static void arith_flat_task(void *ctx, uint32_t part, uint32_t parts) {
+    const ArithVec *v = ctx;
+    const ArithJob *j = v->j;
+    uint8_t *vtcm = j->e->vtcm, *spill = v->gdst + part * 512u;
+    const uint32_t n = v->blocks * 16u, v0 = n * part / parts, v1 = n * (part + 1u) / parts;
+    uint32_t i0 = v0;
+    if (v->by && v->exact_int) {
+        /* Four vectors per pending test; a group with an unsafe lane is redone vector by vector. */
+        for (; i0 + 4u <= v1; i0 += 4u) {
+            HVX_Vector x[4], y[4], any = Q6_V_vzero();
+            for (uint32_t g = 0; g < 4u; g++) {
+                const uint32_t i = i0 + g, at = (i & 15u) * 128u;
+                x[g] = *(const HVX_Vector *)(vtcm + v->bx[i >> 4] + at);
+                y[g] = *(const HVX_Vector *)(vtcm + v->by[i >> 4] + at);
+                HVX_Vector uns[4];
+                *(HVX_Vector *)(vtcm + v->bo[i >> 4] + at) = arith_int_core(v, x[g], y[g], &any, uns);
+            }
+            any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 64));
+            any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 32));
+            any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 16));
+            any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 8));
+            any = Q6_V_vor_VV(any, Q6_V_vror_VR(any, 4));
+            if (A8_PENDING_ANY(any))
+                for (uint32_t g = 0; g < 4u; g++) {
+                    const uint32_t i = i0 + g;
+                    *(HVX_Vector *)(vtcm + v->bo[i >> 4] + (i & 15u) * 128u) = arith_int_vector(v, x[g], y[g], spill);
+                }
+        }
+    }
+    if (v->by) {
+        for (uint32_t i = i0; i < v1; i++) {
+            const uint32_t at = (i & 15u) * 128u;
+            const HVX_Vector x = *(const HVX_Vector *)(vtcm + v->bx[i >> 4] + at);
+            const HVX_Vector y = *(const HVX_Vector *)(vtcm + v->by[i >> 4] + at);
+            *(HVX_Vector *)(vtcm + v->bo[i >> 4] + at) = arith_qf_vector(v, x, y, spill);
+        }
+    } else {
+        const HVX_Vector *table = (const HVX_Vector *)v->table;
+        for (uint32_t i = v0; i < v1; i++) {
+            const uint32_t at = (i & 15u) * 128u;
+            *(HVX_Vector *)(vtcm + v->bo[i >> 4] + at) = arith_byte_lut(*(const HVX_Vector *)(vtcm + v->bx[i >> 4] + at), table);
+        }
+    }
 }
 
 static void arith_vec_task(void *ctx, uint32_t part, uint32_t parts) {
@@ -384,7 +538,7 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
             return 0;
     }
     ArithVec v;
-    memset(&v, 0, sizeof v);
+    q16_a8_zero(&v, sizeof v);
     v.j = job;
     v.bx = bx;
     v.by = by;
@@ -402,6 +556,10 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
     v.B = O->dims.b;
     if (v.blocks != O->full.b * v.nh * v.nw * v.nc)
         return 0;
+    v.flat = arith_same_dims(O->dims, O->full) && !(O->padding.b | O->padding.h | O->padding.w | O->padding.c) &&
+             !(O->full.h & 7u) && !(O->full.w & 7u) && !(O->full.c & 31u);
+    for (uint32_t i = 0; v.flat && i < O->block_count; i++)
+        v.flat = bo[i] != Q16P_NONE;
     v.gdst = e->vtcm + Q16P_COMPLETION_OFFSET;
     if (job->binary) {
         v.sx = arith_f32(o->p[0]);
@@ -415,6 +573,30 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
          * rounding error is below 0.001 code. */
         v.mul255 = job->kind == Q16_MUL_U8 && o->p[0] == o->p[2] && o->p[1] == 0x3b808081u &&
                    !(o->p[3] | o->p[4] | o->p[5]) && v.sx >= 0x1p-30f && v.sx <= 0x1p30f;
+        /* arith_int_vector: zero points that keep x - zx and y - zy in 0..255 in magnitude, finite k. */
+        if (!v.mul255 && o->p[3] <= 255u && o->p[4] <= 255u) {
+            v.k = v.sx * v.sy / job->so;
+            v.kx = v.sx / job->so;
+            v.ky = v.sy / job->so;
+            const float k = job->kind == Q16_MUL_U8 ? v.k : v.kx + v.ky;
+            v.exact_int = k == k && k - k == 0.0f && (job->kind == Q16_MUL_U8 ? v.k != 0.0f : 1);
+            /* Largest F <= 24 keeping |t2| (and each high product) below 2^30; F < 16 is too coarse. */
+            const float zabs = job->zo_f < 0.0f ? -job->zo_f : job->zo_f;
+            const float span = (job->kind == Q16_MUL_U8 ? 65025.0f * v.k : 255.0f * (v.kx + v.ky)) + zabs + 3.0f;
+            const float kmax = job->kind == Q16_MUL_U8 ? v.k * 131072.0f : (v.kx > v.ky ? v.kx : v.ky) * 512.0f;
+            int32_t F = 24;
+            while (F >= 16 && !(span * (float)(1 << F) < 1073741824.0f && kmax * (float)(1 << F) < 2147483520.0f))
+                F--;
+            if (F < 16 || !v.exact_int) {
+                v.exact_int = 0;
+            } else {
+                v.F = F;
+                v.kq = (int32_t)(v.k * 131072.0f * (float)(1 << F) + 0.5f);
+                v.kxq = (int32_t)(v.kx * 512.0f * (float)(1 << F) + 0.5f);
+                v.kyq = (int32_t)(v.ky * 512.0f * (float)(1 << F) + 0.5f);
+                v.cq = (int32_t)((job->zo_f + 2.5f) * (float)(1 << F));
+            }
+        }
         const float zo_abs = job->zo_f < 0.0f ? -job->zo_f : job->zo_f;
         const float M = job->kind == Q16_ADD_U8 ? 255.0f * (v.sx + v.sy) / job->so + zo_abs + 3.0f : 512.0f + zo_abs;
         v.eps = 16.0f * 0x1p-23f * M;
@@ -422,6 +604,11 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
             v.eps = 0x1p-10f;
         if (!(v.eps <= 0.25f)) /* too wide a margin (or NaN): the scalar form */
             return 0;
+        /* arith_int_vector: the reference's five roundings (2^-24 each of at most M) and the
+         * estimate's float k (at most two roundings of its terms, also bounded by M) stay under
+         * 4 * 2^-23 * M; the fixed point adds at most 6 * 2^-F (8 counted). */
+        if (v.exact_int)
+            v.epsq = (int32_t)(4.0f * 0x1p-23f * M * (float)(1 << v.F)) + 9;
     } else {
         v.table = v.gdst + 1024u;
         if (job->packed_lut)
@@ -446,7 +633,7 @@ static int arith_vec(Q16Exec *e, const Q16Op *o, const ArithJob *job) {
         printf("A8QF kind %u eps %g: %u of 65536 pairs differ\n", (unsigned)job->kind, (double)v.eps, (unsigned)bad);
     }
 #endif
-    arith_dispatch(e, arith_vec_task, &v);
+    arith_dispatch(e, v.flat && e->parallel ? arith_flat_task : arith_vec_task, &v);
     return 1;
 }
 #endif
@@ -468,7 +655,7 @@ int q16_a8_arith_fast(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         return 1;
 
     ArithJob job;
-    memset(&job, 0, sizeof job);
+    q16_a8_zero(&job, sizeof job);
     job.e = e;
     job.kind = o->kind;
     job.x = o->x;
@@ -498,10 +685,10 @@ int q16_a8_arith_fast(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
         const int32_t zx = (int32_t)o->p[3], zy = (int32_t)o->p[4], zo = (int32_t)o->p[5];
         job.so = arith_f32(o->p[2]);
         job.zo_f = (float)zo;
-        for (uint32_t i = 0; i < 256u; i++) {
-            job.a[i] = (float)((int32_t)i - zx) * sx;
-            job.bop[i] = (float)((int32_t)i - zy) * sy;
-        }
+        job.sxf = sx;
+        job.syf = sy;
+        job.zxi = zx;
+        job.zyi = zy;
     }
 #ifdef __HVX__
     /* The engine uses four parts and each part has its own spill slot. */

@@ -132,9 +132,8 @@ static Q16InputCache input_cache_plan(const Q16Program *p, const HxSessionConfig
             const Q16Tensor *out = &p->tensors[o->out];
             if (out->dims.c != 32u)
                 continue;
-            if (excluded_slot == Q16P_NONE && o->kind == Q16_INPUT_U8 && ((io->dims.w & 3u) || o->p[2] || out->dims.w != io->dims.w ||
-                    (uint64_t)o->p[1] + out->dims.h > io->dims.h))
-                continue;
+            /* INPUT_U8 tiles of any origin and width: a8_move.c copies aligned rows or crops (with
+             * the fill value outside the source) from the cache, so halo tiles count as reuse. */
             if (first && ((o->kind == Q16_INPUT_U8) != (first->kind == Q16_INPUT_U8) || o->p[4] != first->p[4] ||
                           o->p[5] != first->p[5]))
                 break;
