@@ -496,8 +496,10 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
         return is_f32(p, o->out) && o->p[0] < h->inputs && o->p[3] <= p->io[o->p[0]].dims.b &&
                TO.dims.b <= p->io[o->p[0]].dims.b - o->p[3] && p->io[o->p[0]].dims.c == TO.dims.c;
     case Q16_OUTPUT: {
-        if (o->p[0] >= h->outputs || !(is_f32(p, o->x) || is_f16(p, o->x)) ||
-            p->io[h->inputs + o->p[0]].reserved[0] == Q16_IO_RAW_U16)
+        if (o->p[0] >= h->outputs)
+            return 0;
+        const uint32_t raw = p->io[h->inputs + o->p[0]].reserved[0];
+        if (raw == Q16_IO_RAW_U16 || (raw == Q16_IO_RAW_F16 ? !is_f16(p, o->x) : !(is_f32(p, o->x) || is_f16(p, o->x))))
             return 0;
         return io_tile_fits(TX.dims, p->io[h->inputs + o->p[0]].dims, o);
     }
@@ -506,6 +508,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
                compact(&TO) && quantization_ok(o) && io_tile_fits(TO.dims, p->io[o->p[0]].dims, o);
     case Q16_OUTPUT_U16:
         return o->p[0] < h->outputs && tensor_ok(p, o->x) && TX.dtype == Q16_U16 &&
+               p->io[h->inputs + o->p[0]].reserved[0] != Q16_IO_RAW_F16 &&
                quantization_ok(o) && io_tile_fits(TX.dims, p->io[h->inputs + o->p[0]].dims, o);
     case Q16_FORMAT:
         return tensor_ok(p, o->x) && tensor_ok(p, o->out) && same(TX.dims, TO.dims) &&
@@ -767,7 +770,7 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
     p->io = (const Q16Io *)(b + h->io_offset);
     for (uint32_t i = 0; i < h->inputs + h->outputs; i++) {
         const Q16Io *io = &p->io[i];
-        const int raw = i >= h->inputs && io->reserved[0] == Q16_IO_RAW_U16;
+        const int raw = i >= h->inputs && (io->reserved[0] == Q16_IO_RAW_U16 || io->reserved[0] == Q16_IO_RAW_F16);
         if (!elements64(io->dims) || io->bytes != elements64(io->dims) * (raw ? 2u : 4u) || (io->offset & 127u) ||
             !span(io->offset, io->bytes, h->exchange_bytes) || (io->reserved[0] && !raw) || io->reserved[1])
             return Q16_RANGE;

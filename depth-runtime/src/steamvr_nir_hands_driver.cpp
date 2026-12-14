@@ -48,6 +48,8 @@ const char* driver_usage() {
            "          [--controller-handoff-m M (0.15; 0 = never yield to a controller)] [--hand-lost-ms MS (1000; 0 = keep the role)]\n"
            "          [--motion-mode powered|interp|predict (powered)] [--filter-preset vr|mr|fmm (vr)]\n"
            "          [--finger-cutoff-scale 1..3 (1)]\n"
+           "          [--predict-fit-frames 0..16 (0 = braked predictor)] [--predict-gain 0..4 (2)] [--predict-tau-ms 5..200 (45)]\n"
+           "          [--predict-keep-lag-ms 0..100 (0): predict to display minus this instead of capping]\n"
            "          [--interp-delay-ms 0..150 (0 = auto)] [--interp-extrapolate-ms 0..80 (20)]\n"
            "          [--interp-brake 0..6 (2.0)] [--view-ease-ms 0..1000 (250)]\n";
 }
@@ -69,6 +71,10 @@ struct DriverOptions {
     std::string motion_mode = "powered";
     std::string filter_preset = "vr";
     double finger_cutoff_scale = 1.0;
+    int predict_fit_frames = 0;
+    double predict_gain = 2.0;
+    double predict_tau_seconds = 0.045;
+    double predict_keep_lag_seconds = 0.0;
     double interp_delay_ms = 0.0;
     double interp_extrapolate_ms = 20.0;
     double interp_brake = 2.0;
@@ -334,6 +340,10 @@ public:
                 if (flag == "--update-hz") driver_.update_hz = number(30, 1000);
                 else if (flag == "--predict-ahead-ms") driver_.predict_ahead_ms = number(-1, 100);
                 else if (flag == "--predict-max-ms") driver_.predict_max_seconds = number(0, hand_prediction::AdaptiveRigidPredictor::kMaxHorizon * 1000) / 1000;
+                else if (flag == "--predict-fit-frames") driver_.predict_fit_frames = int(number(0, 16));
+                else if (flag == "--predict-gain") driver_.predict_gain = number(0, 4);
+                else if (flag == "--predict-keep-lag-ms") driver_.predict_keep_lag_seconds = number(0, 100) / 1000;
+                else if (flag == "--predict-tau-ms") driver_.predict_tau_seconds = number(5, 200) / 1000;
                 else if (flag == "--predict-smooth-ms") driver_.predict_smooth_seconds = number(0, 100) / 1000;
                 else if (flag == "--result-timeout-ms") driver_.result_timeout_seconds = number(50, 5000) / 1000;
                 else if (flag == "--hand-priority") driver_.hand_priority = int(number(-100000, 100000));
@@ -467,6 +477,29 @@ private:
         return found;
     }
 
+    // Prediction log (diagnostic): active while /tmp/frame-nir-hands/pred_log.enable exists (checked every ~0.5 s),
+    // appending CSV to /tmp/frame-nir-hands/pred_log.csv:
+    //   O,right,exposure_ns,now_ns,raw x,y,z * 21,filtered x,y,z * 21   (each new tracker result)
+    //   P,right,now_ns,display_ns,predicted x,y,z * 21                   (each publish tick)
+    // All world space (powered motion mode only). Compare P against the O trajectory at display_ns.
+    FILE* pred_log() {
+        if ((++pred_log_checks_ & 127) == 1) {
+            if (FILE* flag = std::fopen("/tmp/frame-nir-hands/pred_log.enable", "r")) {
+                std::fclose(flag);
+                if (!pred_log_f_) pred_log_f_ = std::fopen("/tmp/frame-nir-hands/pred_log.csv", "a");
+            } else if (pred_log_f_) {
+                std::fclose(pred_log_f_);
+                pred_log_f_ = nullptr;
+            }
+        }
+        return pred_log_f_;
+    }
+    template <class J> static void put_joints(FILE* f, const J& j) {
+        for (size_t i = 0; i < j.size(); ++i) std::fprintf(f, ",%.5f,%.5f,%.5f", double(j[i].x), double(j[i].y), double(j[i].z));
+    }
+    FILE* pred_log_f_ = nullptr;
+    uint64_t pred_log_checks_ = 0;
+
     void publish() {
         const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / driver_.update_hz));
         auto next = std::chrono::steady_clock::now();
@@ -505,7 +538,9 @@ private:
                         dev.powered_filter.reset();
                         dev.interpolator.setConfig({driver_.interp_delay_ms, driver_.interp_extrapolate_ms, driver_.interp_brake});
                         dev.interpolator.reset();
-                        dev.powered_predictor.setConfig({driver_.predict_max_seconds, driver_.predict_smooth_seconds, driver_.interp_brake, 3.5, 8.0});
+                        dev.powered_predictor.setConfig({driver_.predict_max_seconds, driver_.predict_smooth_seconds, driver_.interp_brake, 3.5, 8.0,
+                                                         driver_.predict_fit_frames, driver_.predict_gain, driver_.predict_tau_seconds,
+                                                         driver_.predict_keep_lag_seconds});
                         dev.powered_predictor.reset();
                         dev.shown_track = hand->track;
                         dev.last_age = -1;
@@ -520,11 +555,22 @@ private:
                             const auto smoothed = dev.powered_filter.filter(eased, ts_ns);
                             dev.powered_predictor.addFrame(smoothed, ts_ns, display_ns);
                             dev.last_age = hand->age;
+                            if (FILE* f = pred_log()) {
+                                std::fprintf(f, "O,%d,%lld,%llu", int(dev.right()), (long long)ts_ns, (unsigned long long)now);
+                                put_joints(f, hand->raw_joints);
+                                put_joints(f, smoothed);
+                                std::fputc('\n', f);
+                            }
                         }
                         ume_processing::Joints eval_j{};
                         if (dev.powered_predictor.evaluate(display_ns, eval_j)) {
                             for (size_t j = 0; j < joints.size(); ++j) joints[j] = {eval_j[j].x, eval_j[j].y, eval_j[j].z};
                             have = true;
+                            if (FILE* f = pred_log()) {
+                                std::fprintf(f, "P,%d,%llu,%lld", int(dev.right()), (unsigned long long)now, (long long)display_ns);
+                                put_joints(f, eval_j);
+                                std::fputc('\n', f);
+                            }
                         }
                     } else if (driver_.motion_mode == "interp" && hand->world_locked && snap->exposure_ns > 0) {
                         if (hand->age != dev.last_age) {
@@ -650,7 +696,14 @@ private:
                 last_report = now;
             }
             next += period;
-            std::this_thread::sleep_until(next);
+            // Sleep until the next tick, but publish a new result as soon as it lands (instead of up to one tick
+            // later); the tick schedule restarts from that moment.
+            const auto now_sc = std::chrono::steady_clock::now();
+            if (next > now_sc) {
+                const uint64_t deadline = nir_hand_engine::monotonic_ns() +
+                    uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(next - now_sc).count());
+                if (engine_->wait_newer(snap ? snap->seq : 0, deadline)) next = std::chrono::steady_clock::now();
+            }
             if (std::chrono::steady_clock::now() - next > std::chrono::milliseconds(50)) next = std::chrono::steady_clock::now();
         }
     }

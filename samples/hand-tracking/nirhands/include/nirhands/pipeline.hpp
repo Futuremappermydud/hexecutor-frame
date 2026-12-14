@@ -133,9 +133,17 @@ constexpr int kPriorDim = 3 * kJoints + 1 + 3, kPriorDimDt = kPriorDim + 2;
 // ---- ONNX models ----
 class Models {
 public:
-    struct Buffer { const void* data; size_t bytes; };
+    // scale != 0: data holds raw U16 codes of a QNN16 output, value = float(code - zero_point) * scale.
+    // scale > 0: raw U16 codes, value = (code - zero_point) * scale; scale == kHalfOutput (< 0): raw binary16.
+    static constexpr float kHalfOutput = -1.0f;
+    struct Buffer { const void* data; size_t bytes; float scale = 0.0f; int32_t zero_point = 0; };
     using Bytes = std::vector<uint8_t>;
     using Run = std::function<std::vector<Bytes>(size_t, const std::vector<Buffer>&, const Geometry*)>;
+    // Zero-copy variant of Run: consume() reads the program outputs in place (hexecutor::Session::run_view).
+    using Consume = std::function<void(const std::vector<Buffer>&)>;
+    using RunView = std::function<void(size_t, const std::vector<Buffer>&, const Geometry*, const Consume&)>;
+    // Optional: split_v10_opt keypoint calls then unpack the DSP outputs without copying them first.
+    void set_run_view(RunView run_view);
     // dir holds detector.onnx, keypoints.onnx and manifest.json; threads per keypoint session.
     Models(const std::string& dir, int threads = 2);
     // Run prepared NPU programs: program 0 detector, program 1 keypoints.

@@ -10,7 +10,7 @@
 
 namespace hexecutor {
 using Bytes = std::vector<uint8_t>;
-enum class ScalarType { u8, i8, u16, i16, i32, f32 };
+enum class ScalarType { u8, i8, u16, i16, i32, f32, f16 };
 struct TensorSpec {
     std::string name;
     ScalarType type;

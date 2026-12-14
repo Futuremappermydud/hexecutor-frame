@@ -91,6 +91,8 @@ public:
     // Joins the threads and closes the inference session. Safe to call more than once.
     void stop();
     std::shared_ptr<const Snapshot> latest() const;
+    // Blocks until a result newer than `seq` is published or `deadline_ns` (CLOCK_MONOTONIC) passes; true if newer.
+    bool wait_newer(uint64_t seq, uint64_t deadline_ns) const;
     Stats stats() const;
     const Options& options() const;
 

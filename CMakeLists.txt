@@ -116,6 +116,7 @@ if(FRAME_BUILD_TESTS)
 endif()
 # Native V12 student heads (replaces heads.onnx of split_v10_opt packages; no ONNX Runtime).
 add_library(nirhands_v12_heads samples/hand-tracking/nirhands/src/v12_heads.cpp
+    samples/hand-tracking/nirhands/src/v14_heads.cpp
     samples/hand-tracking/nirhands/src/v12_kernels.cpp)
 set_property(TARGET nirhands_v12_heads PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nirhands_v12_heads PUBLIC samples/hand-tracking/nirhands/include)

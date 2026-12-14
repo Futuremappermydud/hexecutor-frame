@@ -136,6 +136,17 @@ int main(int argc, char** argv) {
                 }
             const int kp_batch = (!programs[1].inputs.empty() && !programs[1].inputs[0].shape.empty())
                                      ? int(programs[1].inputs[0].shape[0]) : 1;
+            // Raw U16 outputs (hexecutor Q16_IO_RAW_U16): dequantized on the CPU by the zero-copy consumer.
+            std::vector<std::vector<std::pair<float, int32_t>>> encodings;
+            for (const auto& p : programs) {
+                encodings.emplace_back();
+                for (const auto& t : p.outputs)
+                    encodings.back().push_back(t.type == hexecutor::ScalarType::u16
+                                                   ? std::make_pair(t.scale, t.zero_point)
+                                               : t.type == hexecutor::ScalarType::f16
+                                                   ? std::make_pair(nirhands::Models::kHalfOutput, 0)
+                                                   : std::make_pair(0.0f, 0));
+            }
             artifacts.max_wake_seconds = max_wake_seconds;
             session = std::make_unique<hexecutor::Session>(std::move(programs), artifacts);
             if (check_cpu) {
@@ -204,6 +215,25 @@ int main(int argc, char** argv) {
             if (hybrid && check_cpu) throw std::runtime_error("--hybrid and --check-cpu are exclusive");
             models = hybrid ? std::make_shared<nirhands::Models>(models_dir, runner, threads, true, 2, fallback_threads)
                             : std::make_shared<nirhands::Models>(models_dir, runner);
+            // Zero-copy keypoint outputs as in the driver (needed for raw U16 programs); NIRHANDS_REPLAY_COPY=1 keeps
+            // the copying Run path.
+            if (!hybrid && !check_cpu && !std::getenv("NIRHANDS_REPLAY_COPY"))
+                models->set_run_view([&, encodings](size_t index, const std::vector<nirhands::Models::Buffer>& inputs,
+                                                    const nirhands::Geometry*, const nirhands::Models::Consume& consume) {
+                    std::lock_guard<std::mutex> lock(session_mutex);
+                    std::vector<hexecutor::Buffer> request;
+                    for (const auto& input : inputs) request.push_back({input.data, input.bytes});
+                    const auto t0 = std::chrono::steady_clock::now();
+                    session->run_view(request, index, [&](const std::vector<hexecutor::Buffer>& out) {
+                        std::vector<nirhands::Models::Buffer> views;
+                        for (size_t i = 0; i < out.size(); ++i)
+                            views.push_back({out[i].data, out[i].bytes, encodings[index][i].first, encodings[index][i].second});
+                        consume(views);
+                    });
+                    if (run_calls.size() <= index) { run_calls.resize(index + 1); run_ms.resize(index + 1); }
+                    ++run_calls[index];
+                    run_ms[index] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                });
             if (kp_batch > 1) models->set_npu_batch(kp_batch);
             for (const auto& x : mixed) {
                 models->add_npu_keypoint_program(x.run, x.stereo, x.mono, x.in, x.out);
@@ -245,6 +275,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("unknown --tracker key " + k);
         }
         nirhands::Pipeline pipe(rig, models, tracker);
+        std::cout.precision(9);
         std::ifstream in(input, std::ios::binary);
         if (!in) throw std::runtime_error("cannot read " + input);
         const int W = 1056, H = 1024;

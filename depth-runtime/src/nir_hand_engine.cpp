@@ -197,6 +197,7 @@ struct Engine::Impl {
 
     mutable std::mutex mutex;
     std::condition_variable pair_ready;
+    mutable std::condition_variable result_ready;  // notified on every published snapshot
     std::unique_ptr<Pair> newest, spare;
     std::shared_ptr<const Snapshot> snapshot;
     uint64_t pairs = 0, replaced = 0, camera_gaps = 0, results = 0;
@@ -315,6 +316,17 @@ struct Engine::Impl {
                     for (const auto& t : programs.back().outputs) x.out.push_back(t.shape);
                     mixed.push_back(std::move(x));
                 }
+            // Raw U16 outputs (hexecutor Q16_IO_RAW_U16): the zero-copy consumer dequantizes them on the CPU.
+            std::vector<std::vector<std::pair<float, int32_t>>> encodings;
+            for (const auto& p : programs) {
+                encodings.emplace_back();
+                for (const auto& t : p.outputs)
+                    encodings.back().push_back(t.type == hexecutor::ScalarType::u16
+                                                   ? std::make_pair(t.scale, t.zero_point)
+                                               : t.type == hexecutor::ScalarType::f16
+                                                   ? std::make_pair(nirhands::Models::kHalfOutput, 0)
+                                                   : std::make_pair(0.0f, 0));
+            }
             hexecutor::Artifacts artifacts = o.artifacts;
             artifacts.max_wake_seconds = o.max_wake_seconds;
             inf->session = std::make_unique<hexecutor::Session>(std::move(programs), artifacts);
@@ -336,6 +348,44 @@ struct Engine::Impl {
                 // Always pin to fast CPUs 2-7: crop warp, packing, native V12Heads and Causal Pillar 2 run on CPU.
                 pin_to_inference_cpus();
                 inf->nets = std::make_shared<nirhands::Models>(o.models, runner, o.cpu_detector_threads);
+                // Zero-copy keypoint outputs: unpack straight from the DSP exchange memory under the session lock.
+                inf->nets->set_run_view([self, first_program, encodings](size_t index,
+                    const std::vector<nirhands::Models::Buffer>& inputs, const nirhands::Geometry*,
+                    const nirhands::Models::Consume& consume) {
+                    if (index < first_program) throw std::logic_error("CPU detector requested a DSP program");
+                    std::vector<hexecutor::Buffer> request;
+                    for (const auto& input : inputs) request.push_back({input.data, input.bytes});
+                    // NIRHANDS_NPU_TIMING=1: split the keypoint DSP call into lock wait / submit+DSP+return / consume.
+                    static const bool npu_timing = std::getenv("NIRHANDS_NPU_TIMING") != nullptr;
+                    using C = std::chrono::steady_clock;
+                    const auto t0 = C::now();
+                    std::lock_guard<std::mutex> lock(self->session_mutex);
+                    const auto t1 = C::now();
+                    C::time_point t2{};
+                    self->session->run_view(request, index - first_program, [&](const std::vector<hexecutor::Buffer>& out) {
+                        t2 = C::now();
+                        const auto& enc = encodings[index - first_program];
+                        std::vector<nirhands::Models::Buffer> views;
+                        for (size_t i = 0; i < out.size(); ++i)
+                            views.push_back({out[i].data, out[i].bytes, enc[i].first, enc[i].second});
+                        consume(views);
+                    });
+                    if (npu_timing) {
+                        const auto t3 = C::now();
+                        static std::vector<double> lk, call, dsp, use;
+                        auto ms = [](C::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                        lk.push_back(ms(t1 - t0));
+                        call.push_back(ms(t2 - t1));
+                        dsp.push_back(double(self->session->profile().timer_ticks) / 19200.0);
+                        use.push_back(ms(t3 - t2));
+                        if (lk.size() == 300) {
+                            auto p50 = [](std::vector<double> v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+                            std::fprintf(stderr, "[npu timing] ms p50: lock wait %.2f, submit->outputs %.2f (DSP timer %.2f), consume %.2f\n",
+                                         p50(lk), p50(call), p50(dsp), p50(use));
+                            lk.clear(); call.clear(); dsp.clear(); use.clear();
+                        }
+                    }
+                });
             }
             if (kp_batch > 1) inf->nets->set_npu_batch(kp_batch);
             for (const auto& x : mixed) {
@@ -497,6 +547,7 @@ struct Engine::Impl {
                     snapshot = snap;
                     if (!spare) spare = std::move(pair);
                 }
+                result_ready.notify_all();
                 if (release_detector) release_detector->set_value();
                 if (!timing_every) continue;
                 const auto ms = [](uint64_t from, uint64_t to) { return double(int64_t(to - from)) * 1e-6; };
@@ -586,6 +637,15 @@ void Engine::stop() {
 std::shared_ptr<const Snapshot> Engine::latest() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->snapshot;
+}
+
+bool Engine::wait_newer(uint64_t seq, uint64_t deadline_ns) const {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    const auto newer = [&] { return impl_->snapshot && impl_->snapshot->seq > seq; };
+    if (newer()) return true;
+    const uint64_t now = monotonic_ns();
+    if (deadline_ns <= now) return false;
+    return impl_->result_ready.wait_for(lock, std::chrono::nanoseconds(deadline_ns - now), newer);
 }
 
 Stats Engine::stats() const {

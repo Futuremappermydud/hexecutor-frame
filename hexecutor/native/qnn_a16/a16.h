@@ -77,6 +77,8 @@ void q16_a16_pointwise_issue(Q16Exec *, const Q16Op *, uint8_t *);
 int q16_a16_s2d_ready(const Q16Program *, const Q16Op *);
 void q16_a16_s2d_run(Q16Exec *, const Q16Op *, uint32_t count);
 int q16_a16_fast(Q16Exec *, const Q16Op *);
+/* Q16_OUTPUT of a Crouton FP16 tensor to a Q16_IO_RAW_F16 output: the raw halves, streamed (0: not this form). */
+int q16_a16_output_raw16(Q16Exec *, const Q16Op *);
 #ifdef __cplusplus
 }
 #endif

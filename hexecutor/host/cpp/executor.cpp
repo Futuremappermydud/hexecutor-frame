@@ -107,6 +107,7 @@ size_t TensorSpec::bytes() const {
         break;
     case ScalarType::u16:
     case ScalarType::i16:
+    case ScalarType::f16:
         size = 2;
         break;
     case ScalarType::i32:
@@ -135,8 +136,9 @@ void Program::validate() const {
         for (const auto *group : {&inputs, &outputs})
             for (const auto &spec : *group)
                 require(spec.type == ScalarType::f32 || spec.type == ScalarType::i32 ||
-                            (backend == Backend::qnn16_f16 && group == &outputs && spec.type == ScalarType::u16),
-                        "tensor backend requires float32 or int32 I/O (QNN16 outputs may be raw u16)");
+                            (backend == Backend::qnn16_f16 && group == &outputs &&
+                             (spec.type == ScalarType::u16 || spec.type == ScalarType::f16)),
+                        "tensor backend requires float32 or int32 I/O (QNN16 outputs may be raw u16 or f16)");
     }
     for (const auto *group : {&inputs, &outputs}) {
         std::vector<std::string> names;
@@ -307,8 +309,9 @@ Program load_qnn16_program(const std::filesystem::path &image,
         bool input = i < q.header->inputs;
         auto &group = input ? p.inputs : p.outputs;
         const bool raw = !input && q.io[i].reserved[0] == Q16_IO_RAW_U16;
+        const bool half = !input && q.io[i].reserved[0] == Q16_IO_RAW_F16;
         group.push_back({std::string(input ? "input" : "output") + std::to_string(group.size()),
-                         raw ? ScalarType::u16 : ScalarType::f32,
+                         raw ? ScalarType::u16 : half ? ScalarType::f16 : ScalarType::f32,
                          {d.b, d.h, d.w, d.c}});
     }
     // Raw U16 outputs: one encoding per output, taken from its Q16_OUTPUT_U16 ops (all must agree).

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <vector>
 #include <string>
 
 namespace ume_processing {
@@ -642,6 +643,16 @@ public:
         double brake_strength = 2.0;
         double max_lin_speed = 3.5;
         double max_ang_speed = 8.0;
+        // lsq_frames > 0 selects the fitted predictor: velocity = least-squares slope over the last
+        // lsq_frames filtered results (no brake), extrapolated on a saturating curve
+        // gain * tau * (1 - exp(-h / tau)) instead of a straight line. Tuned offline on live logs
+        // (2026-12-13): same lag as the braked mode with far less turnaround overshoot.
+        int lsq_frames = 0;
+        double sat_gain = 2.0;
+        double sat_tau_s = 0.045;
+        // keep_lag_s > 0: predict to (display - keep_lag_s) instead of capping the horizon, so the shown hand
+        // keeps moving between results (a capped horizon freezes it and steps at each new result).
+        double keep_lag_s = 0.0;
     };
 
     BrakedRigidPredictor() = default;
@@ -736,9 +747,48 @@ private:
         w = rotvec(a.rot, b.rot) * (1.0 / dt);
     }
 
+    void fitVelocity() {
+        const size_t n = std::min<size_t>(hist_.size(), size_t(cfg_.lsq_frames));
+        const Sample& b = hist_.back();
+        const size_t first = hist_.size() - n;
+        double mt = 0.0;
+        for (size_t i = first; i < hist_.size(); ++i) mt += double(hist_[i].ts - b.ts) * 1e-9;
+        mt /= double(n);
+        Vec3 mp{}, mr{};
+        std::vector<Vec3> rv(n);
+        for (size_t i = first; i < hist_.size(); ++i) {
+            rv[i - first] = rotvec(b.rot, hist_[i].rot);
+            mp = mp + hist_[i].palm * (1.0 / double(n));
+            mr = mr + rv[i - first] * (1.0 / double(n));
+        }
+        double stt = 0.0;
+        Vec3 stp{}, str{};
+        for (size_t i = first; i < hist_.size(); ++i) {
+            const double t = double(hist_[i].ts - b.ts) * 1e-9 - mt;
+            stt += t * t;
+            stp = stp + (hist_[i].palm - mp) * t;
+            str = str + (rv[i - first] - mr) * t;
+        }
+        Vec3 v{}, w{};
+        if (stt > 1e-8) {
+            v = stp * (1.0 / stt);
+            w = str * (1.0 / stt);
+        }
+        const double vn = v.norm();
+        if (vn > cfg_.max_lin_speed) v = v * (cfg_.max_lin_speed / vn);
+        const double wn = w.norm();
+        if (wn > cfg_.max_ang_speed) w = w * (cfg_.max_ang_speed / wn);
+        lin_vel_ = v;
+        ang_vel_ = w;
+    }
+
     void updateVelocity(int64_t now_ns) {
         if (hist_.size() < 2) {
             lin_vel_ = ang_vel_ = {};
+            return;
+        }
+        if (cfg_.lsq_frames > 0) {
+            fitVelocity();
             return;
         }
         // Adaptive window: 160 ms calm when steady, 35 ms quick when starting/stopping/turning.
@@ -787,12 +837,23 @@ private:
         // Fade prediction gently if updates stall past 120 ms.
         const double stale = std::clamp((dt - 0.120) / 0.080, 0.0, 1.0);
         const double decay = 1.0 - stale * stale * (3.0 - 2.0 * stale);
-        const double h = std::clamp(dt, 0.0, cfg_.max_horizon_s) * decay;
+        const double h = std::clamp(dt - cfg_.keep_lag_s, 0.0, cfg_.max_horizon_s) * decay;
 
-        Vec3 dp = gated(lin_vel_, 0.030) * (0.95 * h);
-        if (dp.norm() > 0.065) dp = dp * (0.065 / dp.norm());
-        Vec3 dr = gated(ang_vel_, 0.25) * (0.85 * h);
-        if (dr.norm() > 0.50) dr = dr * (0.50 / dr.norm());
+        Vec3 dp{}, dr{};
+        if (cfg_.lsq_frames > 0) {
+            const double tau = std::max(cfg_.sat_tau_s, 1e-3);
+            const double g = cfg_.sat_gain * tau * (1.0 - std::exp(-h / tau));
+            dp = gated(lin_vel_, 0.030) * g;
+            if (dp.norm() > 0.10) dp = dp * (0.10 / dp.norm());
+            // Rotation: same fitted velocity, half the gain (not tuned offline; kept conservative).
+            dr = gated(ang_vel_, 0.25) * (0.5 * g);
+            if (dr.norm() > 0.50) dr = dr * (0.50 / dr.norm());
+        } else {
+            dp = gated(lin_vel_, 0.030) * (0.95 * h);
+            if (dp.norm() > 0.065) dp = dp * (0.065 / dp.norm());
+            dr = gated(ang_vel_, 0.25) * (0.85 * h);
+            if (dr.norm() > 0.50) dr = dr * (0.50 / dr.norm());
+        }
 
         const Vec3 palm = cur.palm + dp;
         const Quat rot = (quatFromAxisAngle(dr) * cur.rot).normalized();

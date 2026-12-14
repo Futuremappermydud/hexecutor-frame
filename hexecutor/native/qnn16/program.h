@@ -181,6 +181,9 @@ typedef struct {
     uint32_t offset, bytes, reserved[2];
 } Q16Io; /* 32 bytes */
 #define Q16_IO_RAW_U16 1u
+/* reserved[0] of an output may instead be Q16_IO_RAW_F16: written only by Q16_OUTPUT ops from FP16 tensors, as
+ * raw binary16 (2 bytes per element, `bytes` = elements * 2); the host widens to float32. */
+#define Q16_IO_RAW_F16 2u
 
 typedef struct {
     uint32_t kind, x, y, z, out, p[11];

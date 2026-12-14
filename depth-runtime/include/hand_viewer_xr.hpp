@@ -52,6 +52,7 @@ struct HeadPose {
 struct XrFrameTiming {
     uint64_t wait_ns = 0;     // xrWaitFrame returned
     uint64_t latch_ns = 0;    // the scene was taken for this frame (0: nothing was rendered)
+    uint64_t submit_ns = 0;   // xrEndFrame returned
     uint64_t display_ns = 0;  // predicted display time (needs XR_KHR_convert_timespec_time)
     uint64_t period_ns = 0;   // predicted display period
     int64_t display_xr_time = 0;  // predicted display time as an XrTime (for XR_EXT_hand_tracking)
@@ -69,6 +70,10 @@ public:
     // Test aid: draw and submit frames while the runtime says shouldRender is false (nobody wearing the headset), so
     // frame timing can be measured. Off by default.
     void renderWhenHidden(bool on);
+    // Sleep this long after xrWaitFrame returns before locating the views and hands (late latch). SteamVR releases
+    // the frame ~6 ms before the vsync it composites on, and this app needs well under 1 ms, so a delay of a few ms
+    // takes fresher poses for the same display time.
+    void setLatchDelay(double ms);
     // Enable XR_EXT_hand_tracking (when the runtime offers it) and create left/right hand trackers. Call before
     // initialize(). SteamVR provides it from hand-role controllers' skeleton input, e.g. the frame_nir_hands driver.
     void enableHandTracking(bool on);

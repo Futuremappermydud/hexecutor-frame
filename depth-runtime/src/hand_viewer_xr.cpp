@@ -134,6 +134,7 @@ struct HandViewerXr::Impl {
     // XR_FB_display_refresh_rate (enabled only when a rate was requested).
     float wantedRate = 0;
     std::atomic<float> currentRate{0};
+    uint64_t latchDelayNs = 0;  // setLatchDelay
     bool renderHidden = false;  // render while shouldRender is false (timing checks with nobody wearing the headset)
     PFN_xrEnumerateDisplayRefreshRatesFB enumerateRates = nullptr;
     PFN_xrGetDisplayRefreshRateFB getRate = nullptr;
@@ -1003,6 +1004,10 @@ struct HandViewerXr::Impl {
         timing.display_xr_time=frame.predictedDisplayTime;
         keepRefreshRate(timing.wait_ns,frame.predictedDisplayPeriod);
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO}; check(xrBeginFrame(session,&begin),"xrBeginFrame");
+        if (latchDelayNs) {
+            const uint64_t until=timing.wait_ns+latchDelayNs, now=monotonicNow();
+            if (until>now) std::this_thread::sleep_for(std::chrono::nanoseconds(until-now));
+        }
         std::array<XrView,2> views{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};
         std::array<XrCompositionLayerProjectionView,2> projection_views{{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}}};
         XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -1102,6 +1107,7 @@ struct HandViewerXr::Impl {
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO}; end.displayTime=frame.predictedDisplayTime; end.environmentBlendMode=blend;
         end.layerCount=submitted?1:0; end.layers=submitted?&layer:nullptr;
         check(xrEndFrame(session,&end),"xrEndFrame");
+        timing.submit_ns=monotonicNow();
         if (++frames%600==0) std::cout << "[Hand OpenXR] submitted=" << frames << " visible=" << frame.shouldRender << '\n';
         return timing;
     }
@@ -1122,6 +1128,7 @@ bool HandViewerXr::headPoseAt(uint64_t ns, HeadPose& pose, bool requireTracked) 
 }
 void HandViewerXr::requestRefreshRate(float hz) { impl_->wantedRate=hz>0 ? hz : 0; }
 void HandViewerXr::renderWhenHidden(bool on) { impl_->renderHidden=on; }
+void HandViewerXr::setLatchDelay(double ms) { impl_->latchDelayNs=ms>0 ? uint64_t(ms*1e6) : 0; }
 void HandViewerXr::enableHandTracking(bool on) { impl_->wantHands=on; }
 bool HandViewerXr::handTrackingSupported() const { return impl_->handTracking; }
 int HandViewerXr::locateHands(int64_t xrTime, std::vector<HandSkeleton>& hands) const { return impl_->locateHands(XrTime(xrTime),hands); }

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 #include <string>
 #include <time.h>
 #include <vector>
@@ -44,7 +45,7 @@ bool moved_to_driver(const std::string& a) {
 
 int main(int argc, char** argv) {
     int seconds = 0;
-    double refresh_hz = 120, report_seconds = 10;
+    double refresh_hz = 120, report_seconds = 10, latch_delay_ms = 0;
     bool render_hidden = false, finger_collision = true;
     HandRenderMode active_mode = HandRenderMode::SmoothMesh;
     std::string mesh_dir;
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
             else if (a == "--refresh-rate") refresh_hz = std::stod(value());
             else if (a == "--render-hidden") render_hidden = true;
             else if (a == "--report-seconds") report_seconds = std::stod(value());
+            else if (a == "--latch-delay-ms") latch_delay_ms = std::stod(value());
             else if (a == "--mesh") {
                 const std::string m = value();
                 if (m == "smooth") active_mode = HandRenderMode::SmoothMesh;
@@ -79,6 +81,7 @@ int main(int argc, char** argv) {
             else if (a == "--no-aux-button") aux_cfg.enabled = false;
             else if (a == "--help") {
                 std::cout << "frame_nir_hand_viewer [--seconds N] [--refresh-rate HZ (120, 0 = runtime's)] [--render-hidden] [--report-seconds S (10, 0 = off)]\n"
+                             "  [--latch-delay-ms MS (0): sleep after xrWaitFrame before taking views and hands]\n"
                              "  [--mesh smooth|skeleton (smooth)] [--hand-mesh-dir DIR | --mano-dir DIR] [--finger-collision (default) | --no-finger-collision]\n"
                              "  [--mesh-alpha 0..1 (0.28)] [--outline-alpha 0..1 (0.85)] [--outline-width-mm 0..5 (1.2)]\n"
                              "  [--aux-button-device PATH] [--aux-button-code N (353=KEY_SELECT)] [--no-aux-button]\n"
@@ -104,6 +107,8 @@ int main(int argc, char** argv) {
         HandViewerXr viewer;
         viewer.requestRefreshRate(float(refresh_hz));
         viewer.renderWhenHidden(render_hidden);
+        if (!(latch_delay_ms >= 0 && latch_delay_ms <= 20)) throw std::runtime_error("invalid --latch-delay-ms (0-20)");
+        viewer.setLatchDelay(latch_delay_ms);
         viewer.enableHandTracking(true);
         if (!mesh_dir.empty()) {
             viewer.loadManoMeshes(mesh_dir);
@@ -138,7 +143,7 @@ int main(int argc, char** argv) {
             hud_until_ns = now_ns + 1500000000ull;
             std::cout << "[viewer] mesh mode -> " << (active_mode == HandRenderMode::SmoothMesh ? "smooth" : "skeleton") << '\n' << std::flush;
         };
-        struct Window { uint64_t frames = 0, late = 0, left = 0, right = 0, first_ns = 0; } window;
+        struct Window { uint64_t frames = 0, late = 0, left = 0, right = 0, first_ns = 0; std::vector<double> latch_ms, submit_ms; } window;
         window.first_ns = started;
         HandScene presented;
         int located[2] = {0, 0};
@@ -184,6 +189,8 @@ int main(int argc, char** argv) {
             }
             if (!frame.latch_ns) continue;
             ++window.frames;
+            if (frame.display_ns > frame.latch_ns) window.latch_ms.push_back(double(frame.display_ns - frame.latch_ns) * 1e-6);
+            if (frame.submit_ns > frame.wait_ns) window.submit_ms.push_back(double(frame.submit_ns - frame.wait_ns) * 1e-6);
             window.left += located[0] > 0;
             window.right += located[1] > 0;
             if (report_seconds > 0 && double(now - window.first_ns) * 1e-9 >= report_seconds && window.frames) {
@@ -193,7 +200,9 @@ int main(int argc, char** argv) {
                 std::snprintf(line, sizeof line, "[display] %llu frames, %.0f Hz, %llu late | hands located: left %.0f%%, right %.0f%%",
                               (unsigned long long)window.frames, hz, (unsigned long long)window.late,
                               100.0 * double(window.left) / double(window.frames), 100.0 * double(window.right) / double(window.frames));
-                std::cout << line << '\n' << std::flush;
+                auto p50 = [](std::vector<double> v) { if (v.empty()) return 0.0; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+                std::cout << line << " | latch->display p50 " << p50(window.latch_ms) << " ms, wait->submit p50 "
+                          << p50(window.submit_ms) << " ms\n" << std::flush;
                 window = Window{};
                 window.first_ns = now;
             }

@@ -1685,6 +1685,25 @@ uint32_t q16_exec_op(Q16Exec *e, uint32_t index) {
     }
     case Q16_OUTPUT: {
         const Q16Io *io = &p->io[p->header->inputs + o->p[0]];
+        if (io->reserved[0] == Q16_IO_RAW_F16) {
+#ifdef __HVX__
+            if (!(e->flags & Q16_EXEC_NO_TILE) && q16_a16_output_raw16(e, o))
+                break;
+#endif
+            const Qnn16Shape tile = T[o->x].dims;
+            uint16_t *half = (uint16_t *)cursor;
+            uint16_t *raw = (uint16_t *)(e->exchange + io->offset);
+            if (gather(e, half, o->x))
+                return Q16_SHAPE;
+            for (uint32_t b = 0; b < tile.b; b++)
+                for (uint32_t y = 0; y < tile.h; y++) {
+                    size_t offset = (((size_t)(b + o->p[3]) * io->dims.h + y + o->p[1]) *
+                                     io->dims.w + o->p[2]) * io->dims.c;
+                    memcpy(raw + offset, half, (size_t)tile.w * tile.c * sizeof(uint16_t));
+                    half += (size_t)tile.w * tile.c;
+                }
+            break;
+        }
         const float *src = (const float *)at(e, o->x);
         if (T[o->x].dtype == Q16_F16) {
             Qnn16Tensor v = view(e, o->x);

@@ -971,6 +971,35 @@ Q16_PW_SECTION static void raw_row_stream(void *ctx, uint32_t part, uint32_t par
     }
 }
 
+/* Q16_IO_RAW_F16: FP16 Crouton blocks are byte-identical to U16 ones, so the raw U16 streams copy them as is. */
+int q16_a16_output_raw16(Q16Exec *e, const Q16Op *o) {
+    const Q16Program *p = e->program;
+    const Q16Tensor *X = &p->tensors[o->x];
+    if (o->p[0] >= p->header->outputs || X->direct || X->dtype != Q16_F16 || X->dims.b != 1u || X->padding.b ||
+        (X->padding.c % 32u))
+        return 0;
+    const Q16Io *io = &p->io[p->header->inputs + o->p[0]];
+    if (io->reserved[0] != Q16_IO_RAW_F16 || io->dims.c != X->dims.c || o->p[3] >= io->dims.b ||
+        o->p[1] + X->dims.h > io->dims.h || o->p[2] + X->dims.w > io->dims.w)
+        return 0;
+    OutJob j;
+    j.e = e;
+    j.o = o;
+    j.X = X;
+    j.xb = p->words + X->block_first;
+    j.W = io->dims.w;
+    j.C = io->dims.c;
+    const size_t origin = (((size_t)o->p[3] * io->dims.h + o->p[1]) * io->dims.w + o->p[2]) * io->dims.c;
+    j.dst = 0;
+    j.rdst = (uint16_t *)(e->exchange + io->offset) + origin;
+    j.xnw = (X->full.w + 3u) / 4u;
+    j.xnc = (X->full.c + 31u) / 32u;
+    const uint32_t pairs = (X->dims.w + 1u + (X->padding.w & 1u)) / 2u;
+    j.items = X->dims.h * pairs * ((X->dims.c + 31u) / 32u);
+    run(e, (X->padding.w & 1u) ? raw_task : raw_row_stream, &j);
+    return 1;
+}
+
 static int output_fast(Q16Exec *e, const Q16Op *o) {
     const Q16Program *p = e->program;
     const Q16Tensor *X = &p->tensors[o->x];

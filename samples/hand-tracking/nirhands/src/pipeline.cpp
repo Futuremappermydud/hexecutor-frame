@@ -1,8 +1,12 @@
 // Native model execution and the tracker: a port of HandPipeline in samples/hand-tracking/tools/nirhands_pipeline.py.
 #include "nirhands/pipeline.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "nirhands/task_pool.hpp"
 #include "nirhands/skeleton.hpp"
 #include "nirhands/v12_heads.hpp"
+#include "nirhands/v14_heads.hpp"
 #include "nirhands/v12_temporal.hpp"
 
 #include <onnxruntime_cxx_api.h>
@@ -24,6 +28,33 @@
 #include <stdexcept>
 
 namespace nirhands {
+namespace {
+// Exact IEEE binary16 -> float32 widening (raw FP16 DSP outputs).
+inline void half_to_float(const uint16_t* src, size_t n, float* dst) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(h));
+    }
+#endif
+    for (; i < n; ++i) {
+        const uint32_t h = src[i], sign = (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
+        uint32_t bits;
+        if (e == 31u) bits = sign | 0x7f800000u | (m << 13);
+        else if (e) bits = sign | ((e + 112u) << 23) | (m << 13);
+        else if (!m) bits = sign;
+        else {  // subnormal
+            int k = -1;
+            uint32_t mm = m;
+            do { ++k; mm <<= 1; } while (!(mm & 1024u));
+            bits = sign | ((112u - uint32_t(k)) << 23) | ((mm & 1023u) << 13);
+        }
+        std::memcpy(dst + i, &bits, 4);
+    }
+}
+}  // namespace
 
 // ------------------------------------------------------------------------------------------- models
 
@@ -165,9 +196,11 @@ struct Models::Impl {
     bool soft_angle = false;
     double soft_vfloor = 0.20, soft_vceil = 0.40;
     std::unique_ptr<V12Heads> v12_heads;
+    std::unique_ptr<V14Heads> v14_heads;  // split_v10_opt V14.1 heads (heads_v14w), native in place of heads.onnx
     std::unique_ptr<V12CausalTemporal> causal_p2;
     SkeletonProfile mean_profile{};
     Run run;
+    RunView run_view;  // set_run_view: zero-copy outputs for split_v10_opt
     bool hybrid = false, cpu_detector = false;  // see the hybrid constructor
     // set_npu_fallback
     double budget_ms = 0, rotation_s = 1.0;
@@ -248,11 +281,19 @@ struct Models::Impl {
             v12_heads = std::make_unique<V12Heads>(dir + "/" + v12w, threads, gemm);
             vo_side = v12_heads->config().handedness_head;
             has_exist_out = v12_heads->config().existence_head;
+        } else if (std::string v14w = manifest_optional(manifest, "heads_v14w");
+                   (v14w.erase(std::remove(v14w.begin(), v14w.end(), '"'), v14w.end()), !v14w.empty()) && !force_ort) {
+            // Native FP32 port of the V14.1 heads.onnx (parity <= 1.3e-4 px, logits exact); 2 threads: one per hand.
+            v14_heads = std::make_unique<V14Heads>(dir + "/" + v14w, threads);
+            vo_side = v14_heads->has_side();
+            has_exist_out = v14_heads->has_existence();
         } else {
             std::string file = manifest_value(manifest, "heads_onnx");
             file.erase(std::remove(file.begin(), file.end(), '"'), file.end());
             Ort::SessionOptions options;
-            options.SetIntraOpNumThreads(threads);
+            // ORT heads (e.g. V14.1 heads.onnx, ~3.9k nodes): 4 intra-op threads measured 4.4 ms vs 5.7 ms with 2 for
+            // two hands on the Frame (same outputs); NIRHANDS_V9_HEAD_THREADS still overrides.
+            options.SetIntraOpNumThreads(env_threads ? threads : 4);
             options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
             heads = std::make_unique<Ort::Session>(env, (dir + "/" + file).c_str(), options);
             Ort::AllocatorWithDefaultOptions alloc;
@@ -838,55 +879,165 @@ void Models::Impl::split_keypoints_v10_opt(const Models::KeypointCall* items, si
         in.push_back({masks.data(), masks.size() * sizeof(float)});
     }
     const auto t1 = Clock::now();
-    const auto out = run(prog->run, in, items[0].geometry);
-    const auto t2 = Clock::now();
-    if (out.size() != 4) throw std::runtime_error("NIR NPU split_v10_opt output count mismatch (expected 4)");
-    if (out[prog->out_hm].size() != size_t(HH) * SL * HW * HC * sizeof(float) ||
-        out[prog->out_s].size() != size_t(HH) * SL * HW * SC * sizeof(float) ||
-        out[prog->out_pose].size() != size_t(PH) * SL * PW * PC * sizeof(float) ||
-        out[prog->out_f].size() != size_t(FH) * SL * FW * FC * sizeof(float))
-        throw std::runtime_error("NIR NPU split_v10_opt output size mismatch");
-
-    auto unpack_w = [&](const std::vector<uint8_t>& bytes, int H, int Wd, int C, std::vector<float>& dst_all) {
-        const float* src_all = reinterpret_cast<const float*>(bytes.data());
-        dst_all.assign(size_t(N) * 2 * C * H * Wd, 0.0f);
-        for (int h = 0; h < N; ++h)
-            for (int v = 0; v < 2; ++v) {
-                const int slot = slot_of[h][v];
-                if (slot < 0) continue;
-                const int k = 2 * h + v;
-                float* dst = dst_all.data() + size_t(k) * C * H * Wd;
-                for (int y = 0; y < H; ++y)
-                    for (int x = 0; x < Wd; ++x) {
-                        const float* src = src_all + ((size_t(y) * SL + slot) * Wd + x) * C;
-                        for (int c = 0; c < C; ++c) dst[(size_t(c) * H + y) * Wd + x] = src[c];
-                    }
-            }
-    };
     std::vector<float> hm, sfeat, pose;
-    unpack_w(out[prog->out_hm], HH, HW, HC, hm);
-    unpack_w(out[prog->out_s], HH, HW, SC, sfeat);
-    unpack_w(out[prog->out_pose], PH, PW, PC, pose);
     std::vector<float> hp(size_t(N) * 2 * FC, 0.0f);
-    {
-        const float* of = reinterpret_cast<const float*>(out[prog->out_f].data());
+    // Reads every output block once with memcpy (wide loads: the DSP exchange memory is uncached) into a small
+    // cached scratch, then transposes / pools from there. Same arithmetic and order as before.
+    std::vector<float> scratch;
+    auto consume = [&](const std::vector<Models::Buffer>& out) {
+        if (out.size() != 4) throw std::runtime_error("NIR NPU split_v10_opt output count mismatch (expected 4)");
+        // Raw U16 outputs (Buffer::scale != 0) take 2 bytes per value instead of 4.
+        auto esize = [](const Models::Buffer& b) { return b.scale != 0.0f ? sizeof(uint16_t) : sizeof(float); };
+        if (out[prog->out_hm].bytes != size_t(HH) * SL * HW * HC * esize(out[prog->out_hm]) ||
+            out[prog->out_s].bytes != size_t(HH) * SL * HW * SC * esize(out[prog->out_s]) ||
+            out[prog->out_pose].bytes != size_t(PH) * SL * PW * PC * esize(out[prog->out_pose]) ||
+            out[prog->out_f].bytes != size_t(FH) * SL * FW * FC * esize(out[prog->out_f]))
+            throw std::runtime_error("NIR NPU split_v10_opt output size mismatch");
+        // Copy n values starting at element `at` of an output into the cached scratch as float. U16 codes are
+        // dequantized exactly as the DSP's float32 OUTPUT_U16 does: float(code - zero_point) * scale.
+        std::vector<uint16_t> codes;
+        auto load_row = [&](const Models::Buffer& b, size_t at, size_t n, float* dst) {
+            if (b.scale == 0.0f) {
+                std::memcpy(dst, static_cast<const float*>(b.data) + at, sizeof(float) * n);
+                return;
+            }
+            codes.resize(n);
+            std::memcpy(codes.data(), static_cast<const uint16_t*>(b.data) + at, sizeof(uint16_t) * n);
+            if (b.scale < 0.0f) {  // raw binary16 (Q16_IO_RAW_F16): widening is exact, as the DSP's CAST_F32 was
+                half_to_float(codes.data(), n, dst);
+                return;
+            }
+            const float scale = b.scale;
+            const int32_t zp = b.zero_point;
+            for (size_t i = 0; i < n; ++i) dst[i] = float(int32_t(codes[i]) - zp) * scale;
+        };
+        auto unpack_w = [&](const Models::Buffer& bytes, int H, int Wd, int C, std::vector<float>& dst_all) {
+            dst_all.assign(size_t(N) * 2 * C * H * Wd, 0.0f);
+            scratch.resize(size_t(Wd) * C);
+            for (int h = 0; h < N; ++h)
+                for (int v = 0; v < 2; ++v) {
+                    const int slot = slot_of[h][v];
+                    if (slot < 0) continue;
+                    const int k = 2 * h + v;
+                    float* dst = dst_all.data() + size_t(k) * C * H * Wd;
+                    for (int y = 0; y < H; ++y) {
+                        load_row(bytes, (size_t(y) * SL + slot) * Wd * C, size_t(Wd) * C, scratch.data());
+                        // NHWC row -> C rows of Wd: 4x4 register transposes (pure moves), scalar for the rest.
+                        const float* sc = scratch.data();
+                        const size_t plane = size_t(H) * Wd;
+                        float* out0 = dst + size_t(y) * Wd;
+                        int c = 0;
+#if defined(__aarch64__)
+                        for (; c + 4 <= C; c += 4) {
+                            float* r0 = out0 + size_t(c) * plane;
+                            int x = 0;
+                            for (; x + 4 <= Wd; x += 4) {
+                                const float32x4_t p0 = vld1q_f32(sc + size_t(x) * C + c);
+                                const float32x4_t p1 = vld1q_f32(sc + size_t(x + 1) * C + c);
+                                const float32x4_t p2 = vld1q_f32(sc + size_t(x + 2) * C + c);
+                                const float32x4_t p3 = vld1q_f32(sc + size_t(x + 3) * C + c);
+                                const float32x4_t t0 = vtrn1q_f32(p0, p1), t1 = vtrn2q_f32(p0, p1);
+                                const float32x4_t t2 = vtrn1q_f32(p2, p3), t3 = vtrn2q_f32(p2, p3);
+                                const float64x2_t d0 = vreinterpretq_f64_f32(t0), d1 = vreinterpretq_f64_f32(t1);
+                                const float64x2_t d2 = vreinterpretq_f64_f32(t2), d3 = vreinterpretq_f64_f32(t3);
+                                vst1q_f32(r0 + x, vreinterpretq_f32_f64(vtrn1q_f64(d0, d2)));
+                                vst1q_f32(r0 + plane + x, vreinterpretq_f32_f64(vtrn1q_f64(d1, d3)));
+                                vst1q_f32(r0 + 2 * plane + x, vreinterpretq_f32_f64(vtrn2q_f64(d0, d2)));
+                                vst1q_f32(r0 + 3 * plane + x, vreinterpretq_f32_f64(vtrn2q_f64(d1, d3)));
+                            }
+                            for (; x < Wd; ++x)
+                                for (int k = 0; k < 4; ++k) r0[k * plane + x] = sc[size_t(x) * C + c + k];
+                        }
+#endif
+                        for (; c < C; ++c) {
+                            float* row = out0 + size_t(c) * plane;
+                            for (int x = 0; x < Wd; ++x) row[x] = sc[size_t(x) * C + c];
+                        }
+                    }
+                }
+        };
+        unpack_w(out[prog->out_hm], HH, HW, HC, hm);
+        unpack_w(out[prog->out_s], HH, HW, SC, sfeat);
+        unpack_w(out[prog->out_pose], PH, PW, PC, pose);
         const double inv_f = 1.0 / double(FH * FW);
         std::vector<double> acc_f(FC);
+        scratch.resize(size_t(FW) * FC);
         for (int h = 0; h < N; ++h)
             for (int v = 0; v < 2; ++v) {
                 const int slot = slot_of[h][v];
                 if (slot < 0) continue;
                 const int k = 2 * h + v;
                 std::fill(acc_f.begin(), acc_f.end(), 0.0);
-                for (int y = 0; y < FH; ++y)
+                for (int y = 0; y < FH; ++y) {
+                    load_row(out[prog->out_f], (size_t(y) * SL + slot) * FW * FC, size_t(FW) * FC, scratch.data());
                     for (int x = 0; x < FW; ++x) {
-                        const float* src = of + ((size_t(y) * SL + slot) * FW + x) * FC;
+                        const float* src = scratch.data() + size_t(x) * FC;
                         for (int c = 0; c < FC; ++c) acc_f[c] += double(src[c]);
                     }
+                }
                 float* pool = hp.data() + size_t(k) * FC;
                 for (int c = 0; c < FC; ++c) pool[c] = float(acc_f[c] * inv_f);
             }
+        // NIRHANDS_UNPACK_CHECK=1: redo the unpack with the former direct indexing and compare (bit-exact expected).
+        static const bool unpack_check = std::getenv("NIRHANDS_UNPACK_CHECK") != nullptr;
+        if (unpack_check) {
+            static long checks = 0, mismatches = 0;
+            auto at = [](const Models::Buffer& b, size_t i) {
+                if (b.scale < 0.0f) {
+                    float f;
+                    half_to_float(static_cast<const uint16_t*>(b.data) + i, 1, &f);
+                    return f;
+                }
+                return b.scale == 0.0f ? static_cast<const float*>(b.data)[i]
+                                       : float(int32_t(static_cast<const uint16_t*>(b.data)[i]) - b.zero_point) * b.scale;
+            };
+            auto ref_w = [&](const Models::Buffer& bytes, int H, int Wd, int C, const std::vector<float>& got) {
+                for (int h = 0; h < N; ++h)
+                    for (int v = 0; v < 2; ++v) {
+                            const int slot = slot_of[h][v];
+                        if (slot < 0) continue;
+                        const int k = 2 * h + v;
+                        const float* dst = got.data() + size_t(k) * C * H * Wd;
+                        for (int y = 0; y < H; ++y)
+                            for (int x = 0; x < Wd; ++x)
+                                for (int c = 0; c < C; ++c)
+                                {
+                                    const float want = at(bytes, ((size_t(y) * SL + slot) * Wd + x) * C + c);
+                                    mismatches += std::memcmp(&dst[(size_t(c) * H + y) * Wd + x], &want, 4) != 0;
+                                }
+                    }
+            };
+            ref_w(out[prog->out_hm], HH, HW, HC, hm);
+            ref_w(out[prog->out_s], HH, HW, SC, sfeat);
+            ref_w(out[prog->out_pose], PH, PW, PC, pose);
+            for (int h = 0; h < N; ++h)
+                for (int v = 0; v < 2; ++v) {
+                    const int slot = slot_of[h][v];
+                    if (slot < 0) continue;
+                    const int k = 2 * h + v;
+                    std::vector<double> acc(FC, 0.0);
+                    for (int y = 0; y < FH; ++y)
+                        for (int x = 0; x < FW; ++x)
+                            for (int c = 0; c < FC; ++c)
+                                acc[c] += double(at(out[prog->out_f], ((size_t(y) * SL + slot) * FW + x) * FC + c));
+                    for (int c = 0; c < FC; ++c) {
+                        const float want = float(acc[c] * inv_f);
+                        mismatches += std::memcmp(&want, &hp[size_t(k) * FC + c], 4) != 0;
+                    }
+                }
+            if (++checks % 300 == 0)
+                std::fprintf(stderr, "[unpack check] %ld calls, %ld mismatching values\n", checks, mismatches);
+        }
+    };
+    if (run_view) {
+        run_view(prog->run, in, items[0].geometry, consume);
+    } else {
+        const auto out = run(prog->run, in, items[0].geometry);
+        std::vector<Models::Buffer> views;
+        for (const auto& o : out) views.push_back({o.data(), o.size()});
+        consume(views);
     }
+    const auto t2 = Clock::now();
 
     const auto t3 = Clock::now();
     std::vector<float> kp_buf(size_t(N) * 2 * kJoints), disp_buf(size_t(N) * kJoints), vis_buf(size_t(N) * kJoints);
@@ -938,6 +1089,21 @@ void Models::Impl::split_keypoints_v10_opt(const Models::KeypointCall* items, si
             if (it.cand_probs) std::memcpy(it.cand_probs, cp_buf.data() + size_t(h) * kJoints * 9, sizeof(float) * kJoints * 9);
             if (it.cand_valid) std::memcpy(it.cand_valid, cv_buf.data() + size_t(h) * kJoints * 9, size_t(kJoints * 9));
         }
+    } else if (v14_heads) {
+        if (HH != v14_heads->hm_h() || HW != v14_heads->hm_w())
+            throw std::runtime_error("heads.v14w map size does not match the trunk outputs");
+        V14HeadsInputs hin{hm.data(), sfeat.data(), pose.data(), hp.data(), sat4.data(), geo.data(), sv.data()};
+        V14HeadsOutputs hout;
+        hout.keypoints = kp_buf.data();
+        hout.disparity = disp_buf.data();
+        hout.visibility_logit = vis_buf.data();
+        hout.keypoints_hm = kphm_buf.data();
+        hout.disparity_hm = disphm_buf.data();
+        hout.hand_existence_logit = vo_exist ? exist_buf.data() : nullptr;
+        hout.correct_side_logit = vo_side ? side_buf.data() : nullptr;
+        v14_heads->run(N, hin, hout);
+        have_exist = vo_exist;
+        have_side = vo_side;
     } else {
         const int64_t hshape[5] = {N, 2, HC, HH, HW}, sfshape[5] = {N, 2, SC, HH, HW}, poseshape[5] = {N, 2, PC, PH, PW};
         const int64_t pshape[3] = {N, 2, FC}, satshape[4] = {N, 2, HH, HW}, gshape[2] = {N, 8}, sshape[1] = {N};
@@ -962,6 +1128,11 @@ void Models::Impl::split_keypoints_v10_opt(const Models::KeypointCall* items, si
         if (exist_idx >= 0) { std::memcpy(exist_buf.data(), r[exist_idx].GetTensorData<float>(), size_t(N) * sizeof(float)); have_exist = true; }
         if (side_idx >= 0) { std::memcpy(side_buf.data(), r[side_idx].GetTensorData<float>(), size_t(N) * sizeof(float)); have_side = true; }
     }
+    // NIRHANDS_HEADS_EPS=e (debug): add e (normalized units) to every keypoint, to measure how far the tracking loop
+    // amplifies a perturbation of that size (the replay's noise floor for comparing head implementations).
+    static const float heads_eps = std::getenv("NIRHANDS_HEADS_EPS") ? std::strtof(std::getenv("NIRHANDS_HEADS_EPS"), nullptr) : 0.0f;
+    if (heads_eps != 0.0f)
+        for (auto& v : kp_buf) v += heads_eps;
     const auto t4 = Clock::now();
     for (int h = 0; h < N; ++h) {
         const auto& it = items[h];
@@ -991,8 +1162,29 @@ void Models::Impl::split_keypoints_v10_opt(const Models::KeypointCall* items, si
             double hands = 0;
             for (const auto& a : acc) hands += a[5];
             std::fprintf(stderr, "[v12 timing] 60 calls, %.2f hands/call | ms p50: pack %.2f, npu %.2f, unpack %.2f, heads %.2f, total %.2f (%s)\n",
-                         hands / 60.0, p[0], p[1], p[2], p[3], p[4], v12_heads ? "native" : "ort");
+                         hands / 60.0, p[0], p[1], p[2], p[3], p[4], v12_heads ? "native" : v14_heads ? "native-v14" : "ort");
             acc.clear();
+        }
+    }
+    // Head-stage reference dump (NIRHANDS_HEADS_DUMP=DIR, up to NIRHANDS_HEADS_DUMP_CALLS calls, default 400): one record
+    // per call appended to DIR/heads_io.bin: int32 N, int32 dims[13] (HC,HH,HW,SC,PC,PH,PW,FC,J,exist,side,0,0), then f32
+    // inputs hm_disp[N,2,HC,HH,HW], s_feat[N,2,SC,HH,HW], pose8[N,2,PC,PH,PW], f16_pool[N,2,FC], sat4[N,2,HH,HW],
+    // geometry[N,8], second_valid[N], then f32 outputs keypoints[N,J,2], disparity[N,J], visibility_logit[N,J],
+    // keypoints_hm[N,J,2], disparity_hm[N,J], hand_existence_logit[N] (if exist), correct_side_logit[N] (if side).
+    static const char* heads_dump = std::getenv("NIRHANDS_HEADS_DUMP");
+    static int heads_dumped = 0;
+    static const int heads_dump_max = std::getenv("NIRHANDS_HEADS_DUMP_CALLS") ? std::atoi(std::getenv("NIRHANDS_HEADS_DUMP_CALLS")) : 400;
+    if (heads_dump && heads_dumped < heads_dump_max) {
+        ++heads_dumped;
+        if (FILE* f = std::fopen((std::string(heads_dump) + "/heads_io.bin").c_str(), "ab")) {
+            const int32_t hdr[14] = {N, HC, HH, HW, SC, PC, PH, PW, FC, kJoints, have_exist ? 1 : 0, have_side ? 1 : 0, 0, 0};
+            std::fwrite(hdr, sizeof(hdr), 1, f);
+            auto w = [&](const std::vector<float>& v) { std::fwrite(v.data(), sizeof(float), v.size(), f); };
+            w(hm); w(sfeat); w(pose); w(hp); w(sat4); w(geo); w(sv);
+            w(kp_buf); w(disp_buf); w(vis_buf); w(kphm_buf); w(disphm_buf);
+            if (have_exist) w(exist_buf);
+            if (have_side) w(side_buf);
+            std::fclose(f);
         }
     }
     static const char* dump = std::getenv("NIRHANDS_V9_DUMP");
@@ -1483,6 +1675,8 @@ void Models::keypoints_backend(int slot, bool npu, const float* input, bool seco
     std::copy_n(out[1].GetTensorData<float>(), kJoints, disp);
     std::copy_n(out[2].GetTensorData<float>(), kJoints, vis_logit);
 }
+
+void Models::set_run_view(RunView run_view) { impl_->run_view = std::move(run_view); }
 
 void Models::set_npu_batch(int batch) {
     if (batch < 1) throw std::runtime_error("NIR NPU batch must be >= 1");
