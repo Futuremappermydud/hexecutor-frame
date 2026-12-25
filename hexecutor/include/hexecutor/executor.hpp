@@ -5,11 +5,18 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace hexecutor {
 using Bytes = std::vector<uint8_t>;
+// The DSP is stuck, or a session could not show that it left the DSP as it found it. Do not open
+// another session: recover by hand first, usually with a reboot (docs/hexecutor/operations.md).
+// Any other exception from Session means the DSP was not touched or was verifiably restored.
+struct DeviceLost : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 enum class ScalarType { u8, i8, u16, i16, i32, f32, f16 };
 struct TensorSpec {
     std::string name;
@@ -61,6 +68,9 @@ Program load_tensor_program(const std::filesystem::path &image,
 // bootstrap with the qnn16 engine (Artifacts::engine).
 Program load_qnn16_program(const std::filesystem::path &image,
                            const std::filesystem::path &constants);
+// Why these HXFG programs cannot share one session, or an empty string when their images, arenas,
+// constants and state fit where Session::open places them. Does not touch the device.
+std::string tensor_capacity_problem(const std::vector<Program> &programs);
 Bytes read_file(const std::filesystem::path &path);
 // Bytes of persistent state (conv rings, KV caches) an HXFG image needs: the end of its furthest
 // persistent tensor, zero when it has none. Bounds-checks the image's tensor table; throws on a
@@ -100,6 +110,8 @@ struct ExecutionProfile {
 };
 class Session {
   public:
+    // Constructors, run() and close() throw DeviceLost when the DSP needs recovery. After any other
+    // exception from run(), call close(): it verifies the DSP and throws if that fails.
     Session(Program program, Artifacts artifacts);
     Session(std::vector<Program> programs, Artifacts artifacts);
     ~Session();

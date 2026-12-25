@@ -34,4 +34,4 @@ Weights, generated model headers, execution packages, captures, and datasets are
 
 ## License
 
-Hexecutor is `LGPL-3.0-or-later`; its kernel modules have separate `GPL-2.0` terms. See the [Hexecutor license and distribution terms](hexecutor/LICENSE.md). Model weights, datasets, and third-party components retain their own upstream licenses and attribution.
+The root [LICENSE](LICENSE) covers `hexecutor/`, which is `LGPL-3.0-or-later`; its kernel modules are `GPL-2.0`. See the [distribution terms](hexecutor/LICENSE.md) for what to ship alongside it. The Frame application (`depth-runtime/`) and the samples are outside it: some files there name their own license, and the rest do not have one yet. Model weights, datasets, and third-party components keep their own upstream licenses and attribution.

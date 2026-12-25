@@ -36,6 +36,14 @@ def is_artifact(path):
     return False
 
 
+# Vendor SDK files that may not be redistributed (removed from history on 2026-12-24).
+PROPRIETARY = re.compile(rb'confidential\s+and\s+proprietary|proprietary\s+and\s+confidential', re.I)
+
+
+def proprietary(data):
+    return bool(PROPRIETARY.search(data))
+
+
 def embedded_model_array(data):
     """Catch captured weights/pools stored as C initializers, regardless of name."""
     if len(data) < 8192:
@@ -98,6 +106,7 @@ def main():
         raise SystemExit(f'{len(failures)} artifact paths found')
     process = subprocess.Popen(['git', 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     checked = 0
+    vendor = []
     try:
         for oid, path in objects.items():
             process.stdin.write((oid + '\n').encode())
@@ -110,6 +119,8 @@ def main():
             if header[1] != b'blob':
                 continue
             checked += 1
+            if proprietary(data):
+                vendor.append(path)
             image = data.startswith((b'\x89PNG', b'\xff\xd8\xff', b'\x00\x00\x01\x00'))
             try:
                 data.decode('utf-8')
@@ -122,6 +133,9 @@ def main():
         process.stdin.close()
         process.stdout.close()
         process.wait()
+    if vendor:
+        print('\n'.join(sorted(set(vendor))))
+        raise SystemExit('Files with a vendor confidentiality notice found; take them from the vendor SDK instead')
     if failures:
         print('\n'.join(sorted(set(failures))))
         raise SystemExit('Binary dumps or embedded arrays found in tracked Git blobs')

@@ -197,7 +197,10 @@ class Op:
 
 def _infer_shapes(model):
     """Shape inference with data propagation, so Shape/Gather/Concat size chains resolve."""
-    return onnx.shape_inference.infer_shapes(model, strict_mode=True, data_prop=True).graph
+    try:
+        return onnx.shape_inference.infer_shapes(model, strict_mode=True, data_prop=True).graph
+    except onnx.shape_inference.InferenceError as e:
+        raise ValueError(f"the ONNX model's shapes are inconsistent: {e}") from e
 
 
 def _static_dims(graph):

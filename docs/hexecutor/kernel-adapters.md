@@ -2,7 +2,7 @@
 
 The adapter directories bridge a prepared tensor description to a particular native/provider kernel ABI. They are focused implementations and investigations, not a promise that every model with the same operation name is supported.
 
-The source layout follows kernel families. The 1×1 and padded-channel ABI work lives under [adapters](../../hexecutor/native/kernels/adapters/). Use [convolution](../../hexecutor/native/kernels/convolution/) for HMX leaf layouts, [stride-2](../../hexecutor/native/kernels/stride2/) for caller and staging work, [u16](../../hexecutor/native/kernels/u16/) for halfword layouts and [quantization](../../hexecutor/native/kernels/quantize/) for isolated conversion semantics. Provider-specific probes live under [provider runtime research](../../hexecutor/research/provider-runtime/).
+The source layout follows kernel families. The 1×1 and padded-channel ABI work lives under [adapters](../../hexecutor/native/kernels/adapters/). Use [convolution](../../hexecutor/native/kernels/convolution/) for HMX leaf layouts, [stride-2](../../hexecutor/native/kernels/stride2/) for caller and staging work, [blocked](../../hexecutor/native/kernels/blocked/) for u8 and u16 block layouts and [quantization](../../hexecutor/native/kernels/quantize/) for isolated conversion semantics. Provider-specific probes live under [provider runtime research](../../hexecutor/research/provider-runtime/).
 
 ## The acceptance contract
 
