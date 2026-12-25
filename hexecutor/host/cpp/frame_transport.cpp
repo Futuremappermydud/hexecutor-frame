@@ -508,14 +508,13 @@ struct Transport::Impl {
         const auto deadline = Clock::now() + std::chrono::seconds(5);
         while (!(idle() && load(work + 24) == 0)) {
             if (Clock::now() >= deadline) {
-                const bool stuck = load(ctrl) == 2 && load(ctrl + 4) == 0;
-                throw std::runtime_error(
-                    std::string(stuck ? "CDSP firmware is stuck" : "CDSP is not idle") +
-                    " at control " + control_text() +
-                    (stuck ? ". An earlier session held one wake too long; only a headset "
-                             "reboot clears this, and XRService's own DSP work (eye "
-                             "tracking, stereo features) is failing until then."
-                           : ". Another DSP client may own it; retry after it exits."));
+                if (load(ctrl) == 2 && load(ctrl + 4) == 0)
+                    throw DeviceLost("CDSP firmware is stuck at control " + control_text() +
+                                     ". An earlier session held one wake too long; only a headset "
+                                     "reboot clears this, and XRService's own DSP work (eye "
+                                     "tracking, stereo features) is failing until then.");
+                throw std::runtime_error("CDSP is not idle at control " + control_text() +
+                                         ". Another DSP client may own it; retry after it exits.");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -745,7 +744,19 @@ struct Transport::Impl {
 Transport::Transport(const Artifacts &a, const std::filesystem::path &payload, bool fourth)
     : impl_(std::make_unique<Impl>(a, payload, fourth)) {
 #ifdef __linux__
-    impl_->open();
+    try {
+        impl_->open();
+    } catch (const DeviceLost &) {
+        throw;
+    } catch (const std::exception &e) {
+        const std::string why = e.what();
+        try {
+            impl_->close();
+        } catch (const std::exception &after) {
+            throw DeviceLost(why + "; then " + after.what());
+        }
+        throw;
+    }
 #else
     throw std::runtime_error("Frame transport requires Linux");
 #endif

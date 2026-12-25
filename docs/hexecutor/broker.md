@@ -4,11 +4,32 @@
 
 ## Client and scheduling contract
 
-- Clients connect on a Unix stream socket and send length-prefixed messages with inline input/output bytes. A client opens a `StreamSpec` against a registered graph and can use `submit`/`wait` or synchronous `run`. The public API is in [broker.hpp](../../hexecutor/include/hexecutor/broker.hpp).
-- The daemon preflights startup `--graph NAME=IMAGE,CONSTANTS` programs and supports HXFG runtime registration by image and constant identity. At most eight graphs fit one session. The device session opens on the first job and can be rebuilt when a graph is added. Verify stateful-client recovery across registration. [Daemon](../../hexecutor/host/cpp/hexecutord.cpp)
+- Clients connect on a Unix stream socket and send length-prefixed messages with inline input/output bytes. A client opens a `StreamSpec` against a registered graph and can use `submit`/`wait` or synchronous `run`. `Client::hello()` returns the daemon's protocol and version. The public API is in [broker.hpp](../../hexecutor/include/hexecutor/broker.hpp).
+- The daemon preflights startup `--graph NAME=IMAGE,CONSTANTS` programs, and clients can register HXFG graphs while it runs. [Model slots](#model-slots), [daemon backend](../../hexecutor/host/cpp/session_backend.cpp)
 - One executor runs jobs by earliest deadline, with tracking, interactive and bulk priority used as a tie-breaker. It expires queued jobs before dispatch and can replace an older queued job for a latest-only stream. Graphs run to completion. Admission uses measured in-process cost or the client's cost hint and the configured utilization limit (default 0.7). [Scheduler](../../hexecutor/host/cpp/broker.cpp)
 - `hexecutord --socket PATH --reference` serves every job from the portable CPU reference (`tensor_reference.cpp`) and never opens the device; it takes no loader, engine or wake options and refuses the XRService adapters. Use it to develop and check clients away from a headset. It is slow (the EVPR graph takes about 0.8 s a job) and says nothing about DSP numerics or timing.
-- `--idle-close-ms` defaults to 2000. Idle close can release an ordinary tensor session. Adapter holds and persistent-state graphs keep it open. A disconnect drops that client's queued work and streams. Fatal device errors trigger restoration and leave the daemon refusing further work. [Failure handling](operations.md#failure-handling)
+- `--idle-close-ms` defaults to 2000. An idle daemon closes the device session, which lets eye tracking resume. Adapter holds keep it open, and so does saved state while a client still uses the graph it belongs to. A disconnect drops that client's queued work, streams and graphs.
+- The server never waits for one client. A client that stops half way through a message, or does not read its replies, delays only itself; it is disconnected once 256 MiB of replies are waiting. At most 64 clients can connect.
+- A second daemon on the same socket exits with an error and leaves the first one running.
+
+## Model slots
+
+One session holds at most eight graphs, all resident together. Their programs must fit in 15 MiB, their working memory in 16 MiB, and their weights plus saved state in 64 MiB, or more with [a larger device window](dynamic-memory.md). `tensor_capacity_problem()` checks this without a device.
+
+- Clients that register the same graph share one slot. Graphs with saved state are never shared.
+- A registered graph is in use until every client that registered it, or has a stream on it, has unregistered, closed or disconnected. Startup graphs are always in use.
+- Unused graphs stay loaded, so an app that restarts finds its model ready. They are replaced, least recently used first, when a new graph needs the room.
+- A graph that does not fit beside those in use is refused with `ErrorCode::capacity`, and nothing else changes. One that could never fit gets `ErrorCode::model`.
+- Adding a graph closes the device session. The next job opens it again, which takes about 0.4 s on the Frame.
+
+## Failures
+
+A job that fails closes the device session, and closing verifies that the DSP is as the session found it. What happens next depends on that check:
+
+- **The DSP is in order.** The client gets `ErrorCode::device`, and the next job opens a new session. A graph that fails three times in a row is refused until a client registers it again, so one bad model cannot keep interrupting the others.
+- **The DSP could not be verified, or its firmware is stuck.** The daemon refuses all further work with `ErrorCode::device_lost`. It never reopens the device by itself, and restarting the daemon does not repair it. [Recover it by hand](operations.md#failure-handling), usually with a reboot.
+
+`Session` reports the second case by throwing `DeviceLost`.
 
 ## Q16P sessions
 
@@ -18,7 +39,9 @@ When the constants exceed the low DDR region, build [the QNN16 engine](../../hex
 
 ## Persistent state
 
-The session stores KV and causal convolution history in a dedicated DDR region. Compatible tensors may share storage by nonzero name hash. Routine wake rotation retains the mapped lease. A forced release records state loss and subsequent runs require a fresh state reset. `Client::reset_state()` is global to the daemon and clears all resident state; a fatal transport error also requires recovery of the failed daemon/session. Server stats include per-graph `state_bytes`. [Tensor state contract](tensor-backend.md#persistent-state-and-decode)
+The session stores KV and causal convolution history in a dedicated DDR region. Compatible tensors may share storage by nonzero name hash. Because of that, only one client at a time can use graphs with saved state; a second one is refused with `ErrorCode::capacity`.
+
+Routine wake rotation retains the mapped lease. Closing the session loses the state: a forced release, a failed job, or another client adding a graph. Runs of the graphs it belonged to then fail with `ErrorCode::state_lost` until `Client::reset_state()`; other graphs are unaffected. `reset_state()` clears the state of every graph, and does nothing for a client that uses no graph with state. Server stats include per-graph `state_bytes`. [Tensor state contract](tensor-backend.md#persistent-state-and-decode)
 
 ## Recorded measurements and wake policy
 

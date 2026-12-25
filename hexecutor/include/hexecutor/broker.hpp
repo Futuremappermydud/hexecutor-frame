@@ -31,36 +31,62 @@ struct StreamSpec {
     bool latest_only = true;  // a newer submit replaces this stream's queued job
 };
 
+// Why a request failed, where a client can act on the difference. Sent beside the message.
+enum class ErrorCode : uint32_t {
+    general = 0,
+    model,        // this daemon cannot run the model
+    capacity,     // other clients' models leave no room; may work once they unload
+    device,       // the job failed, and the DSP was put back in order; later jobs may work
+    device_lost,  // the DSP needs recovery, usually a reboot; nothing runs until then
+    state_lost,   // the model's saved state is gone; reset_state() starts it afresh
+    disconnected, // set by Client: the connection has ended; connect again
+};
+struct Error : std::runtime_error {
+    Error(ErrorCode c, const std::string &what) : std::runtime_error(what), code(c) {}
+    ErrorCode code;
+};
+
 struct Result {
     Status status = Status::error;
     std::vector<Bytes> outputs;
     double queue_ms = 0, run_ms = 0, dsp_ms = 0;
     std::string error;
+    ErrorCode code = ErrorCode::general;
 };
 
 // What the broker runs. The daemon wraps a hexecutor::Session; tests inject fakes.
 struct GraphInfo {
     std::string name;
     std::vector<size_t> input_bytes, output_bytes;
-    size_t state_bytes = 0;
+    size_t state_bytes = 0; // saved between runs; 0 for most models
 };
+// Who still uses a slot. A graph given at startup is always in use by `others`.
+enum class Use : uint8_t { none, caller, others };
+// All calls come from the executor thread. Throw Error to give clients a code.
 class Backend {
   public:
     virtual ~Backend() = default;
+    // The startup graphs, in slots 0, 1, ...
     virtual std::vector<GraphInfo> graphs() const = 0;
-    // Runs one graph. dsp_ms is the device's own time when known, else 0.
-    virtual std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &inputs,
+    // Runs the graph in a slot. dsp_ms is the device's own time when known, else 0.
+    virtual std::vector<Bytes> run(size_t slot, const std::vector<Buffer> &inputs,
                                    double &dsp_ms) = 0;
-    // Called after the queue has been empty for the idle timeout: release the device.
-    virtual void idle() {}
-    // Forced release for a stock firmware job; unlike idle(), cannot be pinned.
-    virtual void release() { idle(); }
+    // Called after the queue has been empty for the idle timeout: release the device, or return
+    // false to keep it and be asked again after another timeout.
+    virtual bool idle(const std::vector<Use> &) { return true; }
+    // Forced release for a stock firmware job; unlike idle(), cannot be refused.
+    virtual void release() { idle({}); }
     // Reset any persistent state held by the backend (e.g. KV caches or accumulators).
-    // Note: reset_state is server-global across all active streams and clients on this broker.
+    // Every graph with state is reset; only clients that use such a graph can ask for it.
     virtual void reset_state() {}
     virtual size_t state_bytes() const { return 0; }
-    // Register an embedded tensor graph. Called on the executor thread, between jobs.
-    virtual GraphInfo register_graph(const Bytes &, const Bytes &) {
+    // Add a tensor graph sent by a client and say which slot it is in: a slot that already holds
+    // the same graph, a slot whose use is `none`, or the next new one.
+    struct Registered {
+        size_t slot;
+        GraphInfo info;
+    };
+    virtual Registered register_graph(const Bytes &, const Bytes &, const std::vector<Use> &) {
         throw std::runtime_error("dynamic graph registration is unsupported");
     }
 };
@@ -131,6 +157,7 @@ class Server {
     // work is queued. Safe from any thread; used when the device must be let go.
     void release_device();
     struct GraphStats {
+        std::string name;
         uint64_t runs = 0;
         double mean_run_ms = 0, mean_dsp_ms = 0;
         size_t state_bytes = 0;
@@ -142,6 +169,9 @@ class Server {
     std::unique_ptr<Impl> impl_;
 };
 
+// Raised when an old client and a new daemon, or the reverse, could misread each other.
+constexpr uint32_t protocol_version = 1;
+
 class Client {
   public:
     explicit Client(const std::filesystem::path &socket);
@@ -152,18 +182,34 @@ class Client {
         uint32_t id = 0;
         std::vector<size_t> input_bytes, output_bytes;
     };
+    struct Daemon {
+        uint32_t protocol = 0;
+        std::string version;
+    };
+    // Ask which protocol and version the daemon speaks. A daemon from before this message existed
+    // closes the connection instead, so the call throws and the client cannot be used afterwards.
+    Daemon hello();
     Stream open(const StreamSpec &);
+    // Send a graph and get the name to open streams with. The daemon keeps one copy of identical
+    // stateless graphs. The graph stays available until this client unregisters or disconnects.
     std::string register_graph(const Bytes &image, const Bytes &constants);
+    void unregister_graph(const std::string &name);
     void close(const Stream &);
     uint64_t submit(const Stream &, const std::vector<Buffer> &inputs);
     Result wait(uint64_t ticket);
     // submit + wait; throws unless the result is ok. Drop-in for Session::run.
     std::vector<Bytes> run(const Stream &, const std::vector<Buffer> &inputs);
-    // Request that the broker server reset any persistent state in the backend.
-    // Note: reset_state is server-global across all active streams on the broker.
+    // Reset the saved state of every graph on the broker. Does nothing when this client uses no
+    // graph that saves state.
     void reset_state();
 
   private:
+    struct Reply {
+        uint32_t stream;
+        uint64_t value;
+        std::vector<Bytes> parts;
+    };
+    Reply ask(uint32_t type, uint64_t value, const std::vector<Buffer> &parts, uint32_t expected);
     int fd_ = -1;
     uint64_t next_ticket_ = 1;
     std::map<uint64_t, Result> pending_;

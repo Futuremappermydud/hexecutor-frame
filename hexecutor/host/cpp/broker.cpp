@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // CDSP broker phase 1: scheduler, admission, Unix-socket server and client.
 #include "hexecutor/broker.hpp"
+#include "hexecutor/version.h"
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>
@@ -103,9 +104,13 @@ double Admission::utilization() const {
 // ---------------------------------------------------------------- wire format
 namespace {
 constexpr uint32_t magic = 0x31425848; // "HXB1"
-constexpr size_t max_payload = 64u << 20, max_count = 16;
+// A graph has at most 16 inputs and 16 outputs; a result adds its timing and message.
+constexpr size_t max_payload = 64u << 20, max_count = 18;
+constexpr size_t max_connections = 64;
+constexpr size_t max_unread = 256u << 20; // replies kept for one client before it is dropped
+constexpr size_t read_budget = 1u << 20;  // bytes taken from one client before the next has a turn
 enum Type : uint32_t { OPEN = 1, OPENED, ERROR, SUBMIT, RESULT, CLOSE, RESET, RESET_DONE,
-                       REGISTER, REGISTERED };
+                       REGISTER, REGISTERED, HELLO, WELCOME, UNREGISTER };
 struct Header {
     uint32_t magic, type, stream, count;
     uint64_t ticket, value;
@@ -116,86 +121,135 @@ struct Frame {
     std::vector<Bytes> parts;
 };
 
-bool read_all(int fd, void *p, size_t n) {
-    auto *b = static_cast<uint8_t *>(p);
-    size_t got = 0;
-    while (got < n) {
-        auto k = ::recv(fd, b + got, n - got, 0);
-        if (k < 0 && errno == EINTR)
-            continue;
-        if (k == 0 && got == 0)
-            return false;
-        if (k <= 0)
-            throw std::runtime_error("broker connection closed mid-frame");
-        got += size_t(k);
-    }
-    return true;
-}
-void send_all_iov(int fd, struct iovec *iov, int iovcnt) {
-    while (iovcnt > 0) {
-        struct msghdr msg{};
-        msg.msg_iov = iov;
-        msg.msg_iovlen = iovcnt;
-#ifdef MSG_NOSIGNAL
-        auto k = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
-#else
-        auto k = ::sendmsg(fd, &msg, 0);
-#endif
-        if (k < 0 && errno == EINTR)
-            continue;
-        if (k <= 0)
-            throw std::runtime_error("broker connection closed while sending");
-        size_t written = size_t(k);
-        while (iovcnt > 0 && written >= iov[0].iov_len) {
-            written -= iov[0].iov_len;
-            iov++;
-            iovcnt--;
-        }
-        if (written > 0 && iovcnt > 0) {
-            iov[0].iov_base = static_cast<char *>(iov[0].iov_base) + written;
-            iov[0].iov_len -= written;
-        }
-    }
-}
-void send_frame(int fd, Type type, uint32_t stream, uint64_t ticket, uint64_t value,
-                const Buffer *parts, size_t num_parts) {
-    if (num_parts > max_count)
-        throw std::runtime_error("too many frame parts");
-    Header h{magic, type, stream, uint32_t(num_parts), ticket, value};
-    struct iovec iov[1 + max_count * 2];
+// One frame as an iovec list. Points at itself and the caller's buffers: do not copy.
+struct Message {
+    Header h;
     uint64_t lengths[max_count];
-    int iovcnt = 0;
-    iov[iovcnt++] = {&h, sizeof h};
-    for (size_t i = 0; i < num_parts; i++) {
-        if (parts[i].bytes > max_payload)
-            throw std::runtime_error("frame part too large");
-        lengths[i] = parts[i].bytes;
-        iov[iovcnt++] = {&lengths[i], sizeof(uint64_t)};
-        if (parts[i].bytes)
-            iov[iovcnt++] = {const_cast<void *>(parts[i].data), parts[i].bytes};
+    iovec iov[1 + max_count * 2];
+    iovec *next = iov;
+    int left = 0;
+
+    Message(Type type, uint32_t stream, uint64_t ticket, uint64_t value,
+            const std::vector<Buffer> &parts)
+        : h{magic, type, stream, uint32_t(parts.size()), ticket, value} {
+        if (parts.size() > max_count)
+            throw std::runtime_error("too many frame parts");
+        iov[left++] = {&h, sizeof h};
+        for (size_t i = 0; i < parts.size(); i++) {
+            if (parts[i].bytes > max_payload)
+                throw std::runtime_error("frame part too large");
+            lengths[i] = parts[i].bytes;
+            iov[left++] = {&lengths[i], sizeof(uint64_t)};
+            if (parts[i].bytes)
+                iov[left++] = {const_cast<void *>(parts[i].data), parts[i].bytes};
+        }
     }
-    send_all_iov(fd, iov, iovcnt);
-}
+    Message(const Message &) = delete;
+    Message &operator=(const Message &) = delete;
+    // False when a non-blocking socket is full; `next` and `left` then describe what remains.
+    bool send(int fd) {
+        while (left > 0) {
+            msghdr msg{};
+            msg.msg_iov = next;
+            msg.msg_iovlen = decltype(msg.msg_iovlen)(left);
+            auto k = ::sendmsg(fd, &msg, no_signal);
+            if (k < 0 && errno == EINTR)
+                continue;
+            if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return false;
+            if (k <= 0)
+                throw Error(ErrorCode::disconnected, "broker connection closed while sending");
+            size_t written = size_t(k);
+            while (left > 0 && written >= next->iov_len) {
+                written -= next->iov_len;
+                next++;
+                left--;
+            }
+            if (written) {
+                next->iov_base = static_cast<char *>(next->iov_base) + written;
+                next->iov_len -= written;
+            }
+        }
+        return true;
+    }
+#ifdef MSG_NOSIGNAL
+    static constexpr int no_signal = MSG_NOSIGNAL;
+#else
+    static constexpr int no_signal = 0; // SO_NOSIGPIPE is set on the socket instead
+#endif
+};
+
+// Assembles frames from a socket. On a non-blocking socket it takes what has arrived and returns,
+// so a client that stops half way through a frame holds up nobody else.
+class FrameReader {
+  public:
+    enum class Progress { waiting, complete, closed };
+    Progress read(int fd, size_t budget) {
+        for (;;) {
+            char *to = reinterpret_cast<char *>(&frame_.h);
+            size_t want = sizeof frame_.h;
+            if (stage_ == Stage::length) {
+                to = reinterpret_cast<char *>(&length_);
+                want = sizeof length_;
+            } else if (stage_ == Stage::body) {
+                to = reinterpret_cast<char *>(frame_.parts[part_].data());
+                want = frame_.parts[part_].size();
+            }
+            while (got_ < want) {
+                if (!budget)
+                    return Progress::waiting;
+                auto k = ::recv(fd, to + got_, std::min(want - got_, budget), 0);
+                if (k < 0 && errno == EINTR)
+                    continue;
+                if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    return Progress::waiting;
+                if (k == 0 && stage_ == Stage::header && got_ == 0)
+                    return Progress::closed;
+                if (k <= 0)
+                    throw Error(ErrorCode::disconnected, "broker connection closed mid-frame");
+                got_ += size_t(k);
+                budget -= size_t(k);
+            }
+            got_ = 0;
+            if (stage_ == Stage::header) {
+                if (frame_.h.magic != magic || frame_.h.count > max_count)
+                    throw std::runtime_error("malformed broker frame");
+                frame_.parts.assign(frame_.h.count, {});
+                part_ = 0;
+            } else if (stage_ == Stage::length) {
+                if (length_ > max_payload)
+                    throw std::runtime_error("malformed broker frame part");
+                frame_.parts[part_].resize(size_t(length_));
+                stage_ = Stage::body;
+                continue;
+            } else {
+                part_++;
+            }
+            if (part_ == frame_.parts.size()) {
+                stage_ = Stage::header;
+                return Progress::complete;
+            }
+            stage_ = Stage::length;
+        }
+    }
+    Frame take() { return std::move(frame_); }
+
+  private:
+    enum class Stage { header, length, body };
+    Frame frame_;
+    Stage stage_ = Stage::header;
+    uint64_t length_ = 0;
+    size_t got_ = 0, part_ = 0;
+};
 void send_frame(int fd, Type type, uint32_t stream, uint64_t ticket, uint64_t value,
                 const std::vector<Buffer> &parts) {
-    send_frame(fd, type, stream, ticket, value, parts.data(), parts.size());
+    Message(type, stream, ticket, value, parts).send(fd);
 }
-std::optional<Frame> read_frame(int fd) {
-    Frame f;
-    if (!read_all(fd, &f.h, sizeof f.h))
-        return std::nullopt;
-    if (f.h.magic != magic || f.h.count > max_count)
-        throw std::runtime_error("malformed broker frame");
-    f.parts.resize(f.h.count);
-    for (auto &p : f.parts) {
-        uint64_t n = 0;
-        if (!read_all(fd, &n, sizeof n) || n > max_payload)
-            throw std::runtime_error("malformed broker frame part");
-        p.resize(size_t(n));
-        if (n && !read_all(fd, p.data(), p.size()))
-            throw std::runtime_error("broker connection closed mid-frame");
-    }
-    return f;
+Frame read_frame(int fd) {
+    FrameReader reader;
+    if (reader.read(fd, SIZE_MAX) != FrameReader::Progress::complete)
+        throw Error(ErrorCode::disconnected, "broker closed the connection");
+    return reader.take();
 }
 Buffer view(const Bytes &b) { return {b.data(), b.size()}; }
 Buffer view(const std::string &s) { return {s.data(), s.size()}; }
@@ -228,6 +282,7 @@ sockaddr_un address(const std::filesystem::path &path) {
     std::memcpy(a.sun_path, s.c_str(), s.size() + 1);
     return a;
 }
+void nonblocking(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 } // namespace
 
@@ -239,14 +294,26 @@ struct Server::Impl {
     };
     struct Conn {
         int fd = -1;
-        std::mutex send;
+        FrameReader reader; // I/O thread only
+        // Under Impl::mutex. `graphs` has one entry per registration, so a slot can repeat.
         std::map<uint32_t, Stream> streams;
+        std::vector<size_t> graphs;
         uint32_t next_stream = 1;
+        // Under `send`: what the socket would not take yet, for the I/O thread to finish.
+        std::mutex send;
+        std::deque<Bytes> unsent;
+        size_t unsent_at = 0, unsent_bytes = 0;
         bool dead = false;
+    };
+    struct Graph {
+        GraphInfo info;
+        GraphStats stats;
+        bool registered = false; // sent by a client; its slot can be reused once holds is 0
+        unsigned holds = 0;      // registrations and open streams
     };
     std::unique_ptr<Backend> backend;
     ServerOptions options;
-    std::vector<GraphInfo> graphs;
+    std::vector<Graph> graphs; // by slot
     int listen_fd = -1, wake[2] = {-1, -1};
     std::thread io, exec;
     mutable std::mutex mutex;
@@ -261,44 +328,108 @@ struct Server::Impl {
     std::vector<ResetRequest> pending_resets;
     struct Registration {
         std::shared_ptr<Conn> conn;
-        uint64_t ticket;
+        uint64_t client, ticket;
         Bytes image, constants;
     };
     std::deque<Registration> registrations;
     std::map<uint64_t, std::shared_ptr<Conn>> conns;
     uint64_t next_conn = 1;
-    std::vector<GraphStats> stats;
 
     Impl(std::unique_ptr<Backend> b, ServerOptions o)
         : backend(std::move(b)), options(std::move(o)), admission(options.utilization_limit) {
         if (!backend)
             throw std::runtime_error("broker needs a backend");
-        graphs = backend->graphs();
-        stats.resize(graphs.size());
-        for (size_t i = 0; i < graphs.size(); i++)
-            stats[i].state_bytes = graphs[i].state_bytes ? graphs[i].state_bytes : backend->state_bytes();
+        for (auto &info : backend->graphs()) {
+            Graph g;
+            g.info = std::move(info);
+            if (!g.info.state_bytes)
+                g.info.state_bytes = backend->state_bytes();
+            g.stats.name = g.info.name;
+            g.stats.state_bytes = g.info.state_bytes;
+            graphs.push_back(std::move(g));
+        }
     }
-    void reply(const std::shared_ptr<Conn> &c, const Job &job, Status status, const Result &r) {
+    void wake_io() {
+        char x = 0;
+        (void)!::write(wake[1], &x, 1); // a full pipe already means a wake is pending
+    }
+    // Under c.send. The I/O thread then sees the end of the stream and cleans up.
+    static void drop_client(Conn &c) {
+        c.dead = true;
+        ::shutdown(c.fd, SHUT_RDWR);
+    }
+    // Send without waiting for the client. What its socket cannot take now is finished by the I/O
+    // thread, so a client that reads slowly, or sits in a debugger, delays only itself.
+    void post(const std::shared_ptr<Conn> &c, Type type, uint32_t stream, uint64_t ticket,
+              uint64_t value, const std::vector<Buffer> &parts = {}) {
         std::lock_guard<std::mutex> g(c->send);
         if (c->dead)
             return;
+        try {
+            Message message(type, stream, ticket, value, parts);
+            if (c->unsent.empty() && message.send(c->fd))
+                return;
+            Bytes rest;
+            for (int i = 0; i < message.left; i++) {
+                auto *p = static_cast<const uint8_t *>(message.next[i].iov_base);
+                rest.insert(rest.end(), p, p + message.next[i].iov_len);
+            }
+            if (c->unsent_bytes + rest.size() > max_unread)
+                return drop_client(*c);
+            c->unsent_bytes += rest.size();
+            c->unsent.push_back(std::move(rest));
+            wake_io();
+        } catch (const std::exception &) {
+            drop_client(*c);
+        }
+    }
+    void send_rest(Conn &c) {
+        std::lock_guard<std::mutex> g(c.send);
+        while (!c.dead && !c.unsent.empty()) {
+            const auto &front = c.unsent.front();
+            auto k = ::send(c.fd, front.data() + c.unsent_at, front.size() - c.unsent_at,
+                            Message::no_signal);
+            if (k < 0 && errno == EINTR)
+                continue;
+            if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return;
+            if (k <= 0)
+                return drop_client(c);
+            c.unsent_at += size_t(k);
+            c.unsent_bytes -= size_t(k);
+            if (c.unsent_at == front.size()) {
+                c.unsent.pop_front();
+                c.unsent_at = 0;
+            }
+        }
+    }
+    // Under mutex: how each slot is used, as seen by one client (or by none).
+    std::vector<Use> uses(const Conn *client) const {
+        std::vector<Use> out;
+        for (size_t i = 0; i < graphs.size(); i++) {
+            unsigned own = 0;
+            if (client) {
+                own = unsigned(std::count(client->graphs.begin(), client->graphs.end(), i));
+                for (auto &[_, s] : client->streams)
+                    own += s.graph == i;
+            }
+            const auto &g = graphs[i];
+            out.push_back(!g.registered       ? Use::others
+                          : !g.holds          ? Use::none
+                          : own == g.holds    ? Use::caller
+                                              : Use::others);
+        }
+        return out;
+    }
+    void reply(const std::shared_ptr<Conn> &c, const Job &job, const Result &r) {
         struct {
             double queue_ms, run_ms, dsp_ms;
-        } timing{r.queue_ms, r.run_ms, r.dsp_ms};
-        Buffer parts[max_count];
-        parts[0] = {&timing, sizeof timing};
-        parts[1] = view(r.error);
-        size_t count = 2;
-        for (auto &o : r.outputs) {
-            if (count >= max_count)
-                throw std::runtime_error("too many frame parts in reply");
-            parts[count++] = view(o);
-        }
-        try {
-            send_frame(c->fd, RESULT, job.stream, job.ticket, uint64_t(status), parts, count);
-        } catch (const std::exception &) {
-            c->dead = true;
-        }
+            uint32_t code, reserved;
+        } head{r.queue_ms, r.run_ms, r.dsp_ms, uint32_t(r.code), 0};
+        std::vector<Buffer> parts{{&head, sizeof head}, view(r.error)};
+        for (auto &o : r.outputs)
+            parts.push_back(view(o));
+        post(c, RESULT, job.stream, job.ticket, uint64_t(r.status), parts);
     }
     void reply_status(const Job &job, Status status, const std::string &error = {}) {
         std::shared_ptr<Conn> c;
@@ -313,19 +444,11 @@ struct Server::Impl {
         r.status = status;
         r.error = error;
         r.queue_ms = ms(Clock::now() - job.submitted);
-        reply(c, job, status, r);
+        reply(c, job, r);
     }
-    void send_error(const std::shared_ptr<Conn> &c, uint32_t stream, uint64_t ticket,
-                    const std::string &text) {
-        std::lock_guard<std::mutex> g(c->send);
-        try {
-            send_frame(c->fd, ERROR, stream, ticket, 0, {view(text)});
-        } catch (const std::exception &) {
-            c->dead = true;
-        }
-    }
-    double graph_cost(size_t graph) const {
-        return stats[graph].runs ? stats[graph].mean_run_ms : -1;
+    void send_error(const std::shared_ptr<Conn> &c, uint64_t ticket, const std::string &text,
+                    ErrorCode code = ErrorCode::general) {
+        post(c, ERROR, 0, ticket, uint64_t(code), {view(text)});
     }
     void handle(uint64_t id, const std::shared_ptr<Conn> &c, Frame &f) {
         if (f.h.type == OPEN) {
@@ -340,45 +463,63 @@ struct Server::Impl {
             spec.deadline_ms = take<double>(f.parts[1], at);
             spec.cost_hint_ms = take<double>(f.parts[1], at);
             if (cls > uint32_t(Class::bulk) || !(spec.deadline_ms > 0) || !(spec.period_ms >= 0))
-                return send_error(c, 0, f.h.ticket, "invalid stream specification");
+                return send_error(c, f.h.ticket, "invalid stream specification");
             spec.cls = Class(cls);
-            size_t graph;
-            uint32_t sid;
+            uint32_t sid = 0;
             Bytes sizes;
+            std::string error;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                auto g = std::find_if(graphs.begin(), graphs.end(),
-                                      [&](const GraphInfo &x) { return x.name == spec.graph; });
-                if (g == graphs.end())
-                    return send_error(c, 0, f.h.ticket, "unknown graph " + spec.graph);
-                graph = size_t(g - graphs.begin());
-                sid = c->next_stream++;
-                double cost = graph_cost(graph);
-                if (cost < 0)
-                    cost = spec.cost_hint_ms;
-                if (!admission.admit((id << 32) | sid, spec.period_ms, cost))
-                    return send_error(c, 0, f.h.ticket,
-                                      "admission refused: utilization would exceed the limit");
-                c->streams[sid] = {spec, graph};
-                put(sizes, uint32_t(g->input_bytes.size()));
-                put(sizes, uint32_t(g->output_bytes.size()));
-                for (auto n : g->input_bytes)
-                    put(sizes, uint64_t(n));
-                for (auto n : g->output_bytes)
-                    put(sizes, uint64_t(n));
+                // A registered graph nobody holds is waiting to be replaced.
+                auto g = std::find_if(graphs.begin(), graphs.end(), [&](const Graph &x) {
+                    return x.info.name == spec.graph && (!x.registered || x.holds);
+                });
+                if (g == graphs.end()) {
+                    error = "unknown graph " + spec.graph;
+                } else {
+                    sid = c->next_stream++;
+                    const double cost = g->stats.runs ? g->stats.mean_run_ms : spec.cost_hint_ms;
+                    if (!admission.admit((id << 32) | sid, spec.period_ms, cost)) {
+                        error = "admission refused: utilization would exceed the limit";
+                    } else {
+                        c->streams[sid] = {spec, size_t(g - graphs.begin())};
+                        g->holds++;
+                        put(sizes, uint32_t(g->info.input_bytes.size()));
+                        put(sizes, uint32_t(g->info.output_bytes.size()));
+                        for (auto n : g->info.input_bytes)
+                            put(sizes, uint64_t(n));
+                        for (auto n : g->info.output_bytes)
+                            put(sizes, uint64_t(n));
+                    }
+                }
             }
-            std::lock_guard<std::mutex> lock(c->send);
-            Buffer part = view(sizes);
-            send_frame(c->fd, OPENED, sid, f.h.ticket, 0, &part, 1);
+            if (!error.empty())
+                return send_error(c, f.h.ticket, error);
+            post(c, OPENED, sid, f.h.ticket, 0, {view(sizes)});
+        } else if (f.h.type == HELLO) {
+            const std::string version = HX_VERSION_STRING;
+            post(c, WELCOME, 0, f.h.ticket, protocol_version, {view(version)});
         } else if (f.h.type == REGISTER) {
             if (f.parts.size() != 2)
-                return send_error(c, 0, f.h.ticket, "REGISTER needs image and constants");
+                return send_error(c, f.h.ticket, "REGISTER needs image and constants");
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                registrations.push_back({c, f.h.ticket, std::move(f.parts[0]),
+                registrations.push_back({c, id, f.h.ticket, std::move(f.parts[0]),
                                          std::move(f.parts[1])});
             }
             changed.notify_one();
+        } else if (f.h.type == UNREGISTER) {
+            const std::string name = f.parts.empty()
+                                         ? std::string()
+                                         : std::string(f.parts[0].begin(), f.parts[0].end());
+            std::lock_guard<std::mutex> lock(mutex);
+            auto held = std::find_if(c->graphs.begin(), c->graphs.end(), [&](size_t slot) {
+                return graphs[slot].info.name == name;
+            });
+            if (held != c->graphs.end()) {
+                graphs[*held].holds--;
+                c->graphs.erase(held);
+            }
         } else if (f.h.type == SUBMIT) {
             Job job;
             job.client = id;
@@ -395,7 +536,7 @@ struct Server::Impl {
                 if (s == c->streams.end())
                     error = "unknown stream";
                 else {
-                    auto &info = graphs[s->second.graph];
+                    auto &info = graphs[s->second.graph].info;
                     bool ok = f.parts.size() == info.input_bytes.size();
                     for (size_t i = 0; ok && i < f.parts.size(); i++)
                         ok = f.parts[i].size() == info.input_bytes[i];
@@ -419,7 +560,7 @@ struct Server::Impl {
                 Result r;
                 r.status = Status::error;
                 r.error = error;
-                reply(c, job, Status::error, r);
+                reply(c, job, r);
                 return;
             }
             changed.notify_one();
@@ -429,20 +570,36 @@ struct Server::Impl {
             std::vector<Job> dropped;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                c->streams.erase(f.h.stream);
+                auto s = c->streams.find(f.h.stream);
+                if (s != c->streams.end()) {
+                    graphs[s->second.graph].holds--;
+                    c->streams.erase(s);
+                }
                 admission.release((id << 32) | f.h.stream);
                 dropped = scheduler.drop(id, f.h.stream);
             }
             for (auto &j : dropped)
                 reply_status(j, Status::error, "stream closed");
         } else if (f.h.type == RESET) {
+            bool uses_state = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                pending_resets.push_back({c, id, f.h.ticket});
+                const auto use = uses(c.get());
+                for (size_t i = 0; i < graphs.size(); i++)
+                    uses_state = uses_state || (graphs[i].info.state_bytes &&
+                                                (use[i] == Use::caller || streams_on(*c, i)));
+                if (uses_state)
+                    pending_resets.push_back({c, id, f.h.ticket});
             }
+            if (!uses_state) // nothing of this client's to reset, and other clients keep theirs
+                return post(c, RESET_DONE, 0, f.h.ticket, 0);
             changed.notify_one();
         } else
             throw std::runtime_error("unexpected frame type from client");
+    }
+    static bool streams_on(const Conn &c, size_t slot) {
+        return std::any_of(c.streams.begin(), c.streams.end(),
+                           [&](const auto &s) { return s.second.graph == slot; });
     }
     void disconnect(uint64_t id) {
         std::vector<Job> dropped;
@@ -453,8 +610,12 @@ struct Server::Impl {
             if (it == conns.end())
                 return;
             c = it->second;
-            for (auto &[sid, _] : c->streams)
+            for (auto &[sid, s] : c->streams) {
                 admission.release((id << 32) | sid);
+                graphs[s.graph].holds--;
+            }
+            for (size_t slot : c->graphs)
+                graphs[slot].holds--;
             dropped = scheduler.drop(id);
             registrations.erase(std::remove_if(registrations.begin(), registrations.end(),
                                                [&](const Registration &r) { return r.conn == c; }),
@@ -482,7 +643,8 @@ struct Server::Impl {
                 if (stopping)
                     return;
                 for (auto &[id, c] : conns) {
-                    fds.push_back({c->fd, POLLIN, 0});
+                    std::lock_guard<std::mutex> g(c->send);
+                    fds.push_back({c->fd, short(c->unsent.empty() ? POLLIN : POLLIN | POLLOUT), 0});
                     order.emplace_back(id, c);
                 }
             }
@@ -491,12 +653,17 @@ struct Server::Impl {
                     continue;
                 return;
             }
+            char ignored[64];
             if (fds[0].revents)
-                return;
+                while (::read(wake[0], ignored, sizeof ignored) > 0) {
+                }
             if (fds[1].revents & POLLIN) {
                 int fd = ::accept(listen_fd, nullptr, nullptr);
-                if (fd >= 0) {
+                if (fd >= 0 && order.size() >= max_connections) {
+                    ::close(fd);
+                } else if (fd >= 0) {
                     no_sigpipe(fd);
+                    nonblocking(fd);
                     auto c = std::make_shared<Conn>();
                     c->fd = fd;
                     std::lock_guard<std::mutex> lock(mutex);
@@ -507,31 +674,66 @@ struct Server::Impl {
                 if (!fds[i].revents)
                     continue;
                 auto [id, c] = order[i - 2];
+                if (fds[i].revents & POLLOUT)
+                    send_rest(*c);
+                if (!(fds[i].revents & ~POLLOUT))
+                    continue;
                 try {
-                    auto f = read_frame(c->fd);
-                    if (!f) {
+                    const auto progress = c->reader.read(c->fd, read_budget);
+                    if (progress == FrameReader::Progress::closed) {
                         disconnect(id);
-                        continue;
+                    } else if (progress == FrameReader::Progress::complete) {
+                        auto f = c->reader.take();
+                        handle(id, c, f);
                     }
-                    handle(id, c, *f);
                 } catch (const std::exception &) {
                     disconnect(id);
                 }
             }
         }
     }
-    void reply_reset(const ResetRequest &r, const std::string &err) {
-        try {
-            std::lock_guard<std::mutex> lock(r.conn->send);
-            if (r.conn->dead)
-                return;
-            if (!err.empty())
-                send_frame(r.conn->fd, ERROR, 0, r.ticket, 0, {view(err)});
-            else
-                send_frame(r.conn->fd, RESET_DONE, 0, r.ticket, 0, nullptr, 0);
-        } catch (const std::exception &) {
-            // client went away; nothing to answer
+    void reply_reset(const ResetRequest &r, const std::string &err,
+                     ErrorCode code = ErrorCode::general) {
+        if (err.empty())
+            post(r.conn, RESET_DONE, 0, r.ticket, 0);
+        else
+            send_error(r.conn, r.ticket, err, code);
+    }
+    void add_graph(const Registration &r) {
+        std::vector<Use> use;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            use = uses(r.conn.get());
         }
+        std::string name;
+        try {
+            // Only this thread fills slots, and a slot nobody holds cannot be opened, so `use` can
+            // only change from held to free while the backend works.
+            auto added = backend->register_graph(r.image, r.constants, use);
+            name = added.info.name;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (added.slot > graphs.size())
+                throw std::logic_error("backend skipped a graph slot");
+            if (added.slot == graphs.size())
+                graphs.emplace_back();
+            auto &g = graphs[added.slot];
+            if (g.info.name != name) {
+                g = {};
+                g.registered = true;
+                g.stats.name = name;
+                g.stats.state_bytes = added.info.state_bytes;
+                g.info = std::move(added.info);
+            }
+            if (conns.count(r.client)) { // it may have left in the meantime
+                r.conn->graphs.push_back(added.slot);
+                g.holds++;
+            }
+        } catch (const Error &e) {
+            return send_error(r.conn, r.ticket, e.what(), e.code);
+        } catch (const std::exception &e) {
+            return send_error(r.conn, r.ticket, e.what());
+        }
+        post(r.conn, REGISTERED, 0, r.ticket, 0, {view(name)});
     }
     void exec_loop() {
         auto last_work = Clock::now();
@@ -603,36 +805,20 @@ struct Server::Impl {
             }
             if (reset_req) {
                 std::string err;
+                ErrorCode code = ErrorCode::general;
                 try {
                     backend->reset_state();
+                } catch (const Error &e) {
+                    err = e.what();
+                    code = e.code;
                 } catch (const std::exception &e) {
                     err = e.what();
                 }
-                reply_reset(*reset_req, err);
+                reply_reset(*reset_req, err, code);
                 continue;
             }
             if (registration) {
-                std::string error, name;
-                try {
-                    GraphInfo info = backend->register_graph(registration->image,
-                                                             registration->constants);
-                    name = info.name;
-                    std::lock_guard<std::mutex> lock(mutex);
-                    graphs.push_back(std::move(info));
-                    stats.emplace_back();
-                    stats.back().state_bytes = graphs.back().state_bytes;
-                } catch (const std::exception &e) {
-                    error = e.what();
-                }
-                try {
-                    std::lock_guard<std::mutex> lock(registration->conn->send);
-                    if (!registration->conn->dead)
-                        send_frame(registration->conn->fd, error.empty() ? REGISTERED : ERROR,
-                                   0, registration->ticket, 0,
-                                   {view(error.empty() ? name : error)});
-                } catch (const std::exception &) {
-                    registration->conn->dead = true;
-                }
+                add_graph(*registration);
                 continue;
             }
             if (!job) {
@@ -640,11 +826,17 @@ struct Server::Impl {
                                        std::chrono::duration_cast<Clock::duration>(
                                            std::chrono::duration<double, std::milli>(
                                                options.idle_close_ms))) {
-                    try {
-                        backend->idle();
-                    } catch (const std::exception &) {
+                    std::vector<Use> use;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        use = uses(nullptr);
                     }
                     device_held = false;
+                    try {
+                        device_held = !backend->idle(use);
+                    } catch (const std::exception &) {
+                    }
+                    last_work = Clock::now();
                 }
                 continue;
             }
@@ -658,8 +850,10 @@ struct Server::Impl {
                 r.outputs = backend->run(job->graph, in, r.dsp_ms);
                 r.status = Status::ok;
                 device_held = true;
+            } catch (const Error &e) {
+                r.error = e.what();
+                r.code = e.code;
             } catch (const std::exception &e) {
-                r.status = Status::error;
                 r.error = e.what();
             }
             auto t1 = Clock::now();
@@ -670,7 +864,7 @@ struct Server::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 scheduler.ran(job->graph);
                 if (r.status == Status::ok) {
-                    auto &s = stats[job->graph];
+                    auto &s = graphs[job->graph].stats;
                     double a = s.runs ? 0.1 : 1.0;
                     s.mean_run_ms += a * (r.run_ms - s.mean_run_ms);
                     s.mean_dsp_ms += a * (r.dsp_ms - s.mean_dsp_ms);
@@ -685,7 +879,7 @@ struct Server::Impl {
                 }
             }
             if (c)
-                reply(c, *job, r.status, r);
+                reply(c, *job, r);
         }
     }
     bool stopping_now() {
@@ -709,8 +903,16 @@ void Server::start() {
         throw std::runtime_error("broker already started");
     auto a = address(m.options.socket);
     std::error_code ec;
-    if (std::filesystem::is_socket(m.options.socket, ec))
+    if (std::filesystem::is_socket(m.options.socket, ec)) {
+        // Left behind by a daemon that was killed, unless something still answers on it.
+        int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        const bool answered = ::connect(probe, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0;
+        ::close(probe);
+        if (answered)
+            throw std::runtime_error("another daemon is already serving " +
+                                     m.options.socket.string());
         std::filesystem::remove(m.options.socket, ec);
+    }
     m.listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (m.listen_fd < 0)
         throw std::runtime_error("cannot create broker socket");
@@ -725,6 +927,8 @@ void Server::start() {
     }
     if (::pipe(m.wake) < 0)
         throw std::runtime_error("cannot create broker wake pipe");
+    nonblocking(m.wake[0]);
+    nonblocking(m.wake[1]);
     m.started = true;
     m.io = std::thread([&m] { m.io_loop(); });
     m.exec = std::thread([&m] { m.exec_loop(); });
@@ -748,14 +952,13 @@ void Server::stop() {
     for (auto &j : pending)
         m.reply_status(j, Status::error, "broker stopping");
     m.changed.notify_all();
-    char x = 0;
-    (void)!::write(m.wake[1], &x, 1);
+    m.wake_io();
     if (m.io.joinable())
         m.io.join();
     if (m.exec.joinable())
         m.exec.join();
     try {
-        m.backend->idle();
+        m.backend->idle({});
     } catch (const std::exception &) {
     }
     for (auto &[_, c] : m.conns)
@@ -776,7 +979,10 @@ void Server::release_device() {
 }
 std::vector<Server::GraphStats> Server::stats() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->stats;
+    std::vector<GraphStats> out;
+    for (auto &g : impl_->graphs)
+        out.push_back(g.stats);
+    return out;
 }
 
 // ---------------------------------------------------------------- client
@@ -806,6 +1012,8 @@ Result decode_result(Frame &f) {
     r.queue_ms = take<double>(f.parts[0], at);
     r.run_ms = take<double>(f.parts[0], at);
     r.dsp_ms = take<double>(f.parts[0], at);
+    if (at + sizeof(uint32_t) <= f.parts[0].size()) // absent from daemons before v0.1
+        r.code = ErrorCode(take<uint32_t>(f.parts[0], at));
     r.error.assign(f.parts[1].begin(), f.parts[1].end());
     r.outputs.reserve(f.parts.size() - 2);
     for (size_t i = 2; i < f.parts.size(); i++)
@@ -813,72 +1021,69 @@ Result decode_result(Frame &f) {
     return r;
 }
 } // namespace
+Client::Reply Client::ask(uint32_t type, uint64_t value, const std::vector<Buffer> &parts,
+                          uint32_t expected) {
+    const uint64_t request = next_ticket_++;
+    send_frame(fd_, Type(type), 0, request, value, parts);
+    for (;;) {
+        auto f = read_frame(fd_);
+        if (f.h.type == RESULT) { // a job submitted earlier has finished
+            pending_[f.h.ticket] = decode_result(f);
+            continue;
+        }
+        if (f.h.ticket != request)
+            throw std::runtime_error("unexpected broker reply");
+        if (f.h.type == ERROR)
+            throw Error(ErrorCode(uint32_t(f.h.value)),
+                        "broker: " + (f.parts.empty() ? std::string()
+                                                      : std::string(f.parts[0].begin(),
+                                                                    f.parts[0].end())));
+        if (f.h.type != expected)
+            throw std::runtime_error("unexpected broker reply type");
+        return {f.h.stream, f.h.value, std::move(f.parts)};
+    }
+}
+Client::Daemon Client::hello() {
+    const auto r = ask(HELLO, protocol_version, {}, WELCOME);
+    Daemon d;
+    d.protocol = uint32_t(r.value);
+    if (!r.parts.empty())
+        d.version.assign(r.parts[0].begin(), r.parts[0].end());
+    return d;
+}
 Client::Stream Client::open(const StreamSpec &spec) {
     Bytes record;
-    record.reserve(sizeof(uint32_t) * 2 + sizeof(double) * 3);
     put(record, uint32_t(spec.cls));
     put(record, uint32_t(spec.latest_only));
     put(record, spec.period_ms);
     put(record, spec.deadline_ms);
     put(record, spec.cost_hint_ms);
-    uint64_t request = next_ticket_++;
-    Buffer parts[2] = {view(spec.graph), view(record)};
-    send_frame(fd_, OPEN, 0, request, 0, parts, 2);
-    for (;;) {
-        auto f = read_frame(fd_);
-        if (!f)
-            throw std::runtime_error("broker closed the connection");
-        if (f->h.type == RESULT) {
-            pending_[f->h.ticket] = decode_result(*f);
-            continue;
-        }
-        if (f->h.ticket != request)
-            throw std::runtime_error("unexpected broker reply");
-        if (f->h.type == ERROR)
-            throw std::runtime_error(
-                "broker: " + std::string(f->parts.empty() ? "" : std::string(f->parts[0].begin(),
-                                                                             f->parts[0].end())));
-        if (f->h.type != OPENED || f->parts.size() != 1)
-            throw std::runtime_error("malformed broker OPENED");
-        Stream s;
-        s.id = f->h.stream;
-        size_t at = 0;
-        auto nin = take<uint32_t>(f->parts[0], at), nout = take<uint32_t>(f->parts[0], at);
-        s.input_bytes.reserve(nin);
-        s.output_bytes.reserve(nout);
-        for (uint32_t i = 0; i < nin; i++)
-            s.input_bytes.push_back(size_t(take<uint64_t>(f->parts[0], at)));
-        for (uint32_t i = 0; i < nout; i++)
-            s.output_bytes.push_back(size_t(take<uint64_t>(f->parts[0], at)));
-        return s;
-    }
+    const auto r = ask(OPEN, 0, {view(spec.graph), view(record)}, OPENED);
+    if (r.parts.size() != 1)
+        throw std::runtime_error("malformed broker OPENED");
+    Stream s;
+    s.id = r.stream;
+    size_t at = 0;
+    auto nin = take<uint32_t>(r.parts[0], at), nout = take<uint32_t>(r.parts[0], at);
+    for (uint32_t i = 0; i < nin; i++)
+        s.input_bytes.push_back(size_t(take<uint64_t>(r.parts[0], at)));
+    for (uint32_t i = 0; i < nout; i++)
+        s.output_bytes.push_back(size_t(take<uint64_t>(r.parts[0], at)));
+    return s;
 }
 std::string Client::register_graph(const Bytes &image, const Bytes &constants) {
-    uint64_t request = next_ticket_++;
-    Buffer parts[2] = {view(image), view(constants)};
-    send_frame(fd_, REGISTER, 0, request, 0, parts, 2);
-    for (;;) {
-        auto f = read_frame(fd_);
-        if (!f)
-            throw std::runtime_error("broker closed the connection");
-        if (f->h.type == RESULT) {
-            pending_[f->h.ticket] = decode_result(*f);
-            continue;
-        }
-        if (f->h.ticket != request || f->parts.size() != 1)
-            throw std::runtime_error("unexpected broker registration reply");
-        std::string value(f->parts[0].begin(), f->parts[0].end());
-        if (f->h.type == ERROR)
-            throw std::runtime_error("broker: " + value);
-        if (f->h.type != REGISTERED)
-            throw std::runtime_error("malformed broker registration reply");
-        return value;
-    }
+    const auto r = ask(REGISTER, 0, {view(image), view(constants)}, REGISTERED);
+    if (r.parts.size() != 1)
+        throw std::runtime_error("malformed broker registration reply");
+    return {r.parts[0].begin(), r.parts[0].end()};
+}
+void Client::unregister_graph(const std::string &name) {
+    send_frame(fd_, UNREGISTER, 0, 0, 0, {view(name)});
 }
 void Client::close(const Stream &s) { send_frame(fd_, CLOSE, s.id, 0, 0, {}); }
 uint64_t Client::submit(const Stream &s, const std::vector<Buffer> &inputs) {
     uint64_t t = next_ticket_++;
-    send_frame(fd_, SUBMIT, s.id, t, 0, inputs.data(), inputs.size());
+    send_frame(fd_, SUBMIT, s.id, t, 0, inputs);
     return t;
 }
 Result Client::wait(uint64_t ticket) {
@@ -890,42 +1095,19 @@ Result Client::wait(uint64_t ticket) {
     }
     for (;;) {
         auto f = read_frame(fd_);
-        if (!f)
-            throw std::runtime_error("broker closed the connection");
-        if (f->h.type != RESULT)
+        if (f.h.type != RESULT)
             throw std::runtime_error("unexpected broker frame while waiting");
-        if (f->h.ticket == ticket)
-            return decode_result(*f);
-        pending_[f->h.ticket] = decode_result(*f);
+        if (f.h.ticket == ticket)
+            return decode_result(f);
+        pending_[f.h.ticket] = decode_result(f);
     }
 }
 std::vector<Bytes> Client::run(const Stream &s, const std::vector<Buffer> &inputs) {
     auto r = wait(submit(s, inputs));
     if (r.status != Status::ok)
-        throw std::runtime_error(std::string("broker job ") + to_string(r.status) +
-                                 (r.error.empty() ? "" : ": " + r.error));
+        throw Error(r.code, std::string("broker job ") + to_string(r.status) +
+                                (r.error.empty() ? "" : ": " + r.error));
     return std::move(r.outputs);
 }
-void Client::reset_state() {
-    uint64_t request = next_ticket_++;
-    send_frame(fd_, RESET, 0, request, 0, nullptr, 0);
-    for (;;) {
-        auto f = read_frame(fd_);
-        if (!f)
-            throw std::runtime_error("broker closed the connection");
-        if (f->h.type == RESULT) {
-            pending_[f->h.ticket] = decode_result(*f);
-            continue;
-        }
-        if (f->h.ticket != request)
-            throw std::runtime_error("unexpected broker reply");
-        if (f->h.type == ERROR)
-            throw std::runtime_error(
-                "broker: " + std::string(f->parts.empty() ? "" : std::string(f->parts[0].begin(),
-                                                                             f->parts[0].end())));
-        if (f->h.type == RESET_DONE)
-            return;
-        throw std::runtime_error("unexpected broker reply to reset_state");
-    }
-}
+void Client::reset_state() { ask(RESET, 0, {}, RESET_DONE); }
 } // namespace hexecutor::broker
