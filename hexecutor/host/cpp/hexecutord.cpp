@@ -25,6 +25,8 @@
 
 using namespace hexecutor;
 
+std::vector<Bytes> tensor_reference(const Program &, const std::vector<Buffer> &);
+
 namespace {
 struct NamedProgram {
     std::string name;
@@ -128,8 +130,15 @@ class SessionBackend : public broker::Backend {
     // session uses the one-second wake rotation.
     void trip() { tripped_ = true; }
     void hold_session(bool hold) { hold_ = hold; }
+    // --reference: run every job on the portable CPU reference and never open the device,
+    // so clients can be developed and checked away from a headset.
+    void use_reference() { reference_ = true; }
     std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &inputs,
                            double &dsp_ms) override {
+        if (reference_) {
+            dsp_ms = 0;
+            return tensor_reference(programs_.at(graph), inputs);
+        }
         if (!failed_.empty())
             throw std::runtime_error("device session failed earlier: " + failed_);
         if (state_lost_)
@@ -195,6 +204,7 @@ class SessionBackend : public broker::Backend {
     std::unique_ptr<Session> session_;
     std::string failed_;
     std::atomic<bool> tripped_{false}, hold_{false}, state_lost_{false};
+    bool reference_ = false;
 };
 
 // Long wakes are only safe while XRService keeps controller FeatureNN off the
@@ -282,7 +292,8 @@ void watch_xrservice(std::atomic<bool> &stop, const std::function<void(const std
            "         [--idle-close-ms 2000] [--utilization 0.7] [--max-wake-seconds 1]\n"
            "         [--long-wake SECONDS]  (without the adapter, only if XRService keeps\n"
            "                                 FeatureNN off the CDSP; journal tripwire armed)\n"
-           "         [--precise] [--f32]\n";
+           "         [--precise] [--f32]\n"
+           "   or: hexecutord --socket PATH --reference [--graph ...]  (portable CPU reference, no device)\n";
     std::exit(code);
 }
 double positive(const std::string &v, const char *what) {
@@ -301,6 +312,7 @@ int main(int argc, char **argv) {
         std::vector<NamedProgram> graphs;
         xrservice::AdapterOptions adapter_options;
         double long_wake = 0;
+        bool reference = false;
         for (int i = 1; i < argc; i++) {
             std::string arg = argv[i];
             auto value = [&]() -> std::string {
@@ -356,13 +368,16 @@ int main(int argc, char **argv) {
                 artifacts.tensor_hmx = false;
             else if (arg == "--f32")
                 artifacts.tensor_fp16 = false;
+            else if (arg == "--reference")
+                reference = true;
             else if (arg == "--help")
                 usage(0);
             else
                 throw std::runtime_error("unknown option " + arg);
         }
-        if (options.socket.empty() || artifacts.loader.empty() || artifacts.engine.empty() ||
-            artifacts.bootstrap.empty() || artifacts.chunk_probe.empty())
+        if (options.socket.empty() ||
+            (!reference && (artifacts.loader.empty() || artifacts.engine.empty() ||
+                            artifacts.bootstrap.empty() || artifacts.chunk_probe.empty())))
             usage(2);
         if (graphs.size() > 8)
             throw std::runtime_error("at most eight graphs share one tensor session");
@@ -420,6 +435,12 @@ int main(int argc, char **argv) {
         auto backend_owner = std::make_unique<SessionBackend>(std::move(graphs), artifacts);
         SessionBackend *backend = backend_owner.get();
         backend->hold_session(adapting);
+        if (reference) {
+            if (adapting || long_wake > 0)
+                throw std::runtime_error("--reference serves no stock jobs and takes no wake options");
+            backend->use_reference();
+            std::cerr << "[hexecutord] portable CPU reference: the device is never opened\n";
+        }
         broker::Server server(std::move(backend_owner), options);
         server.start();
         std::unique_ptr<xrservice::Adapter> stock_adapter;

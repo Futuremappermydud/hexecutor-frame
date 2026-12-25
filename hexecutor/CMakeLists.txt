@@ -43,11 +43,12 @@ target_link_libraries(xrservice_broker_shim PRIVATE hexecutor_host ${CMAKE_DL_LI
 set_target_properties(xrservice_broker_shim PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_executable(hexecutord host/cpp/hexecutord.cpp)
+add_executable(hexecutord host/cpp/hexecutord.cpp host/cpp/tensor_reference.cpp)
 add_executable(hexecutor_broker_bench host/cpp/broker_bench.cpp)
 target_link_libraries(hexecutor_broker_bench PRIVATE hexecutor_host)
 set_target_properties(hexecutor_broker_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_link_libraries(hexecutord PRIVATE hexecutor_host)
+target_include_directories(hexecutord PRIVATE native)
 set_target_properties(hexecutord PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 install(TARGETS hexecutord xrservice_broker_shim
     RUNTIME DESTINATION bin
