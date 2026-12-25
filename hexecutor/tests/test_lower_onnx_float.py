@@ -910,7 +910,9 @@ class FloatOnnxTests(unittest.TestCase):
         for build, text in [
             (layer_norm_axis, "axis 1"), (layer_norm_mean_used, "Mean and InvStdDev"),
             (layer_norm_spatial_scale, "constant over the spatial axes"),
-            (group_norm_divisor, "must divide"), (group_norm_size, "per group"),
+            # Newer onnx (seen with 1.24) rejects these two during shape inference.
+            (group_norm_divisor, "must divide|GroupNormalization.*mismatch"),
+            (group_norm_size, "per group|GroupNormalization.*mismatch"),
             (instance_norm_rank2, "rank-4"), (norm_scale_not_constant, "must be constant"),
         ]:
             with self.subTest(text), tempfile.TemporaryDirectory() as tmp:
@@ -1630,7 +1632,8 @@ class TransformerLoweringTests(unittest.TestCase):
             self.assertIn(hx.ADD, k_list)
             got = list(run_reference(tmp, x))
             want_hwc = want[0][0].transpose(1, 2, 0).reshape(-1)
-            np.testing.assert_allclose(got[0], want_hwc, atol=1e-4)
+            # Sums of 4,608 products reach about 50, so allow for the order they are added in.
+            np.testing.assert_allclose(got[0], want_hwc, rtol=1e-5, atol=1e-4)
 
     @unittest.skipUnless(onnxruntime and RUNNER.exists(), "needs onnxruntime and the runner")
     def test_full_size_constant_add_sub_mul_div_matches_onnxruntime(self):

@@ -32,4 +32,4 @@
 | Hands | [MediaPipe RGB](model-development/hand-tracking.md), [Mercury stereo](model-development/mercury-hand-tracking.md), [stereo NIR](model-development/nir-hand-tracking.md) |
 | Controllers | [XRService FeatureNN](model-development/controller-featurenn.md) |
 
-Keep active working notes in the ignored root `research/` and `research_notes/` directories. The tracked [temporal-fusion report](../reports/Temporal%20depth%20fusion%20for%20Frame.md) and [executor fusion handoff](../hexecutor/frame/handoffs/HANDOFF_FUSION.md) are preserved project records.
+Keep active working notes in the ignored root `research/` and `research_notes/` directories.
