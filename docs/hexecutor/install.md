@@ -47,6 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/m
 | `does not support this SteamVR version's DSP firmware` | SteamVR has different DSP firmware from the one this release was tested with. Wait for a newer Hexecutor release. Nothing was changed. |
 | `the system partition may be read-only` | The installer writes to `/opt` and `/etc`. Make them writable, then try again. |
 | The service is stopped | Run `journalctl -u hexecutord.service -b` to see why. |
+| Apps or the journal say the DSP needs recovery, or to restart the headset | Restart the headset. Restarting only the service does not help. |
 | Hexecutor is missing after a system update | Run the install command again. |
 
 ## For app developers
@@ -86,9 +87,9 @@ GitHub cannot build the DSP images, because they need the Hexagon SDK. A maintai
    ```
 
 4. Run the `gh release create ... --draft` command it prints. Keep the release inputs in the draft. Never publish the draft.
-5. Commit `hexecutor/packaging/guest-dsp.lock`, then push the version tag.
+5. Set the version in [version.h](../../hexecutor/include/hexecutor/version.h), commit it with `hexecutor/packaging/guest-dsp.lock`, then push the matching tag. Version `0.1.0` covers `v0.1.0` and `v0.1.0-beta.1`.
 
-Publishing stops if the lock or draft is missing, a checksum differs, an ELF header has the wrong architecture, or the DSP sources changed after the images were packed. The workflow uploads the release assets to a separate draft before publishing. If that step fails, inspect the draft before retrying. Existing drafts and published versions are never overwritten. To approve each release by hand, add required reviewers to the `release` environment in the repository settings.
+Publishing stops if the tag does not match the version, the lock or draft is missing, a checksum differs, an ELF header has the wrong architecture, or the DSP sources changed after the images were packed. The workflow uploads the release assets to a separate draft before publishing. If that step fails, inspect the draft before retrying. Existing drafts and published versions are never overwritten. To approve each release by hand, add required reviewers to the `release` environment in the repository settings.
 
 Each release has the versioned bundle that `install.sh` downloads, the same bundle under the fixed name that `get.sh --guest` uses, their `.sha256` files, and `install.sh`.
 

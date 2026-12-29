@@ -12,6 +12,9 @@ lock_value() { sed -n "s/^$1=//p" "$lock"; }
 # Prints the draft release that holds the DSP images, after checking the tag and the lock.
 check() {
     [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "tag $1 is not vX.Y.Z or vX.Y.Z-suffix"
+    local header=hexecutor/include/hexecutor/version.h version
+    version=$(sed -n 's/^#define HX_VERSION_STRING "\(.*\)"$/\1/p' "$root/$header")
+    [[ ${1%%-*} == "v$version" ]] || die "tag $1 is not version $version, which the daemon reports; edit $header"
     [[ -f $lock ]] || die "no guest-dsp.lock; run hexecutor/packaging/pack_guest_dsp.sh first"
     [[ $(lock_value release) =~ ^guest-dsp-[0-9a-f]{12}$ && $(lock_value sha256) =~ ^[0-9a-f]{64}$ ]] ||
         die "guest-dsp.lock is malformed"

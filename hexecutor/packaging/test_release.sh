@@ -37,6 +37,8 @@ echo firmware > "$firmware"
 firmware_sha=$(sha256sum < "$firmware" | cut -d' ' -f1)
 sed -E "s/[0-9a-f]{64}/$firmware_sha/" "$src/hexecutor/include/hexecutor/executor.hpp" \
     > "$repo/hexecutor/include/hexecutor/executor.hpp"
+source_version() { sed -E "s/[0-9]+\.[0-9]+\.[0-9]+/$1/" "$src/hexecutor/include/hexecutor/version.h" > "$repo/hexecutor/include/hexecutor/version.h"; }
+source_version 0.1.0
 commit() { git -C "$repo" add -A && git -C "$repo" -c user.name=test -c user.email=test@localhost -c commit.gpgsign=false commit -qm test; }
 git -C "$repo" init -q
 commit
@@ -66,10 +68,14 @@ pack "$t/loader" > /dev/null
 commit
 [[ $(prepare --check v0.1.0) == guest-dsp-* ]] || fail "no draft release name"
 refuses "a bad tag" "is not vX.Y.Z" prepare --check v1
+refuses "a tag for another version" "is not version 0.1.0" prepare --check v0.2.0-beta.1
 refuses "a placeholder daemon" "not an AArch64 program" prepare v0.1.0 "$t/loader-license" "$(inputs)" "$t/none"
 refuses "the wrong DSP archive" "do not match guest-dsp.lock" prepare v0.1.0 "$t/daemon" "$t/loader" "$t/none"
 [[ ! -e $t/none ]] || fail "a blocked release left files"
-for tag in v0.1.0 v0.2.0-beta.1; do prepare "$tag" "$t/daemon" "$(inputs)" "$t/releases/$tag" > /dev/null; done
+prepare v0.1.0 "$t/daemon" "$(inputs)" "$t/releases/v0.1.0" > /dev/null
+source_version 0.2.0
+prepare v0.2.0-beta.1 "$t/daemon" "$(inputs)" "$t/releases/v0.2.0-beta.1" > /dev/null
+source_version 0.3.0
 pack "$t/loader-license" > /dev/null
 refuses "a placeholder loader" "not a Hexagon program" prepare v0.3.0 "$t/daemon" "$(inputs)" "$t/none"
 elf 01 a4 "new loader" > "$t/loader2"
@@ -77,7 +83,7 @@ pack "$t/loader2" > /dev/null
 prepare v0.3.0 "$t/daemon" "$(inputs)" "$t/releases/v0.3.0" > /dev/null
 echo '// later edit' >> "$repo/hexecutor/native/engine.c"
 commit
-refuses "stale DSP images" "DSP sources changed" prepare --check v0.4.0
+refuses "stale DSP images" "DSP sources changed" prepare --check v0.3.0
 for file in hexecutord-guest-v0.1.0-linux-aarch64.tar.gz hexecutord-guest-linux-aarch64.tar.gz; do
     (cd "$t/releases/v0.1.0" && sha256sum -c "$file.sha256" > /dev/null) || fail "bad checksum for $file"
 done

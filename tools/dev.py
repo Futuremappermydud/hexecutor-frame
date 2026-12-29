@@ -2,6 +2,7 @@
 """Root development commands, with explicit package and resource locations."""
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,12 +20,13 @@ def source_files():
     paths=subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','-z'],cwd=ROOT).decode().split('\0')
     return {ROOT/p for p in paths if p and (ROOT/p).is_file()}
 def check_docs():
-    failures=[];count=0
-    for p in (ROOT/'docs').rglob('*.md'):
+    # Resolve against files Git knows about: a folder of ignored local files must not satisfy a link.
+    failures=[];count=0;files=source_files();known=files|{d for f in files for d in f.parents}
+    for p in sorted(f for f in files if f.suffix=='.md' and not f.is_symlink()):
         for label,url in re.findall(r'\[([^\]]+)\]\(([^)]+)\)',p.read_text()):
             if re.match(r'^[a-z]+:',url):continue
             name=unquote(url.split('#')[0]).strip('<>')
-            if name and not (p.parent/name).exists():failures.append((str(p.relative_to(ROOT)),name))
+            if name and Path(os.path.normpath(p.parent/name)) not in known:failures.append((str(p.relative_to(ROOT)),name))
             count+=1
     if failures:raise RuntimeError(f'Broken documentation links: {failures}')
     print(f'Documentation links checked: {count}',flush=True)
@@ -77,7 +79,11 @@ def main():
     elif command=='check-layout':check_layout()
     elif command=='check-model':check_model()
     elif command=='check':
-        check_layout();check_docs();run(sys.executable,'-m','unittest','discover','-s','hexecutor/tests','-p','test_qnn_inspect.py');run(sys.executable,'-m','unittest','discover','-s','hexecutor/tests','-p','test_lower_onnx.py');run(sys.executable,'tools/test_model_artifact_policy.py');run(sys.executable,'tools/model_artifact_policy.py','--history')
+        check_layout();check_docs()
+        converter=('test_lower_onnx_float','test_lower_onnx_general','test_lower_onnx_lfm','test_hxfg_writer_state') if importlib.util.find_spec('onnx') else ()
+        if not converter:print('onnx is not installed: skipping the ONNX converter tests',flush=True)
+        for name in ('test_qnn_inspect','test_lower_onnx',*converter):run(sys.executable,'-m','unittest','discover','-s','hexecutor/tests','-p',name+'.py')
+        run(sys.executable,'tools/test_model_artifact_policy.py');run(sys.executable,'tools/model_artifact_policy.py','--history')
         run('c++','-O2','-std=c++17','-Idepth-runtime/include','depth-runtime/tools/test_model_depth_geometry.cpp','-o','build/test_geometry');run('build/test_geometry')
         run('c++','-O2','-std=c++17','-Idepth-runtime/include','depth-runtime/tools/test_model_temporal.cpp','depth-runtime/src/model_temporal.cpp','-o','build/test_temporal');run('build/test_temporal')
     elif command=='run':

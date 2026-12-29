@@ -545,14 +545,13 @@ struct Transport::Impl {
         const auto deadline = Clock::now() + std::chrono::seconds(5);
         while (!(idle() && load(work + 24) == 0)) {
             if (Clock::now() >= deadline) {
-                const bool stuck = load(ctrl) == 2 && load(ctrl + 4) == 0;
-                throw std::runtime_error(
-                    std::string(stuck ? "CDSP firmware is stuck" : "CDSP is not idle") +
-                    " at control " + control_text() +
-                    (stuck ? ". An earlier session held one wake too long; only a headset "
-                             "reboot clears this, and XRService's own DSP work (eye "
-                             "tracking, stereo features) is failing until then."
-                           : ". Another DSP client may own it; retry after it exits."));
+                if (load(ctrl) == 2 && load(ctrl + 4) == 0)
+                    throw DeviceLost("CDSP firmware is stuck at control " + control_text() +
+                                     ". An earlier session held one wake too long; only a headset "
+                                     "reboot clears this, and XRService's own DSP work (eye "
+                                     "tracking, stereo features) is failing until then.");
+                throw std::runtime_error("CDSP is not idle at control " + control_text() +
+                                         ". Another DSP client may own it; retry after it exits.");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -782,7 +781,19 @@ struct Transport::Impl {
 Transport::Transport(const Artifacts &a, const std::filesystem::path &payload, bool fourth)
     : impl_(std::make_unique<Impl>(a, payload, fourth)) {
 #ifdef __linux__
-    impl_->open();
+    try {
+        impl_->open();
+    } catch (const DeviceLost &) {
+        throw;
+    } catch (const std::exception &e) {
+        const std::string why = e.what();
+        try {
+            impl_->close();
+        } catch (const std::exception &after) {
+            throw DeviceLost(why + "; then " + after.what());
+        }
+        throw;
+    }
 #else
     throw std::runtime_error("Frame transport requires Linux");
 #endif
@@ -1006,13 +1017,125 @@ struct GuestTransport::Impl {
                 return false;
         return true;
     }
+    // Whether the firmware took the job up: it resets the command word when it is done with it.
+    bool started() const { return load(ctrl) != 1 || load(ctrl + 8) != 4; }
     bool any_errors() const {
         for (unsigned tid = 0; tid < 3; tid++)
             if (marker(tid, 1) != 0)
                 return true;
         return false;
     }
+    static Clock::duration from_ms(double v) {
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double, std::milli>(v));
+    }
+    static double ms_since(Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    }
+    static void yield() {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    // The DSP may still be using our memory, so nothing is restored and no session may follow.
+    [[noreturn]] void lose(const std::string &why) {
+        retained = why;
+        throw DeviceLost(why);
+    }
+    // Take Valve's control lock while the firmware is idle; false if there was no chance to by then.
+    bool claim(Clock::time_point until) {
+        const auto idle = [&] {
+            return load(ctrl) == 1 && load(ctrl + 8) == 1 && load(work + 24) == 0;
+        };
+        for (;;) {
+            if (idle() && cas(ctrl + 4, 0, 1)) {
+                if (idle())
+                    return true;
+                store(ctrl + 4, 0);
+            }
+            if (Clock::now() >= until)
+                return false;
+            yield();
+        }
+    }
+    // Give the DSP back once none of our workers is running. The callback goes first: Valve's next
+    // job must never jump into it. The firmware then needs a moment to go idle, unless another
+    // client has already taken the lock.
+    void hand_back() {
+        store(work + 24, 0);
+        fence();
+        store(ctrl + 8, 1);
+        store(ctrl + 4, 0);
+        const auto deadline = Clock::now() + std::chrono::seconds(1);
+        while (load(ctrl) != 1 && load(ctrl + 4) == 0) {
+            if (Clock::now() >= deadline)
+                lose("the DSP firmware did not go idle after a job");
+            yield();
+        }
+    }
 #ifdef __linux__
+    // Signals wait while a job is on the DSP.
+    struct SignalBlock {
+        sigset_t previous;
+        SignalBlock() {
+            sigset_t blocked;
+            sigemptyset(&blocked);
+            sigaddset(&blocked, SIGTERM);
+            sigaddset(&blocked, SIGINT);
+            require(pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0,
+                    "cannot mask signals for guest turn");
+        }
+        ~SignalBlock() { pthread_sigmask(SIG_SETMASK, &previous, nullptr); }
+        SignalBlock(const SignalBlock &) = delete;
+        SignalBlock &operator=(const SignalBlock &) = delete;
+    };
+    // dsp_service reports every job to every client. Discard that; false once it has gone away.
+    bool drain() {
+        pollfd p{sock_fd, POLLIN, 0};
+        while (poll(&p, 1, 0) > 0) {
+            char ignored[256];
+            const auto n = recv(sock_fd, ignored, sizeof ignored, MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+                return false;
+            if (n < 0)
+                break;
+        }
+        return true;
+    }
+    // Wait for the workers of the job just sent. One that passes its limit is told to stop, and
+    // then given time to: until its workers leave, the DSP's memory is theirs. Only their exit
+    // markers say that they have. The control word does not: the firmware counts a worker as done
+    // before it calls our code, and 50 ms later reports itself idle (docs/hexecutor/operations.md).
+    // Returns why the job failed, or nothing.
+    std::string wait_for_workers(const std::function<void()> &cancel, double limit_ms,
+                                 double stop_ms) {
+        std::string failure;
+        const auto limit = Clock::now() + from_ms(limit_ms), last = limit + from_ms(stop_ms);
+        bool stopping = false, connected = true;
+        for (unsigned i = 0; !(exited_all() && (load(ctrl) == 3 || load(ctrl) == 1)); i++) {
+            const auto now = Clock::now();
+            if (!stopping && now >= limit) {
+                stopping = true;
+                std::ostringstream text;
+                text << "the job passed its " << limit_ms << " ms limit and was stopped";
+                failure = text.str();
+                if (cancel)
+                    cancel();
+            }
+            if (now >= last) {
+                if (!started())
+                    return "the DSP never started the job";
+                lose("a job did not stop when told to");
+            }
+            if ((i & 255u) == 0 && connected && !drain()) {
+                connected = false;
+                failure = "dsp_service disconnected during the job";
+            }
+            yield();
+        }
+        fence();
+        return failure;
+    }
     static void send_all(int fd, const void *data, size_t size) {
         auto *p = static_cast<const uint8_t *>(data);
         while (size) {
@@ -1099,18 +1222,26 @@ struct GuestTransport::Impl {
         require(get<uint64_t>(memory, 0xa90000) == 0x1614df651d03f542 &&
                     get<uint64_t>(memory, 0xa90008) == 9,
                 "CDSP protocol header mismatch");
-        require(!(load(ctrl) == 2 && load(ctrl + 4) == 0),
-                "CDSP firmware is stuck at control (2,0,*); reboot required");
-        require(load(work + 24) == 0, "DSP callback is already occupied");
+        const auto unstuck_by = Clock::now() + std::chrono::seconds(5);
+        while (load(ctrl) == 2 && load(ctrl + 4) == 0) {
+            if (Clock::now() >= unstuck_by)
+                throw DeviceLost("the DSP firmware is stuck at control (2,0,*)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const auto require_unused = [](bool unused, const char *what) {
+            require(unused, std::string(what) + " is in use, by another DSP session or one that was "
+                                                "killed. If none is running, restart the headset");
+        };
+        require_unused(load(work + 24) == 0, "the DSP callback");
         saved_code.assign(memory + code_offset, memory + code_offset + code_bytes);
         saved_payload.assign(memory + payload_offset, memory + payload_offset + payload_bytes);
         auto zero = [](const uint8_t *b, size_t n) {
             return std::all_of(b, b + n, [](uint8_t x) { return x == 0; });
         };
-        require(zero(saved_code.data(), saved_code.size()) || saved_code == code,
-                "callback code page is occupied");
-        require(zero(saved_payload.data(), saved_payload.size()), "payload region is occupied");
-        require(zero(arena(), guest_arena_bytes), "guest arena region is occupied");
+        require_unused(zero(saved_code.data(), saved_code.size()) || saved_code == code,
+                       "the callback code page");
+        require_unused(zero(saved_payload.data(), saved_payload.size()), "the payload region");
+        require_unused(zero(arena(), guest_arena_bytes), "the guest memory region");
         history(sha256(read_file(artifacts.loader)));
         std::copy(payload.begin(), payload.end(), memory + payload_offset);
         std::copy(code.begin(), code.end(), memory + code_offset);
@@ -1118,159 +1249,64 @@ struct GuestTransport::Impl {
         installed = true;
     }
     GuestTurnTiming run_turn(const std::function<void(uint32_t)> &prepare,
-                             const std::function<void()> &collect, bool clear_featurenn_flag,
-                             double max_wait_ms, double job_timeout_ms) {
+                             const std::function<void()> &collect,
+                             const std::function<void()> &cancel, bool clear_featurenn_flag,
+                             const GuestLimits &limits) {
         require(installed && memory && retained.empty(),
-                retained.empty() ? "guest transport not open" : ("guest retained: " + retained));
+                retained.empty() ? "guest transport not open" : "guest retained: " + retained);
         require(sequence != UINT32_MAX, "guest sequence exhausted");
-
-        sigset_t blocked, previous;
-        sigemptyset(&blocked);
-        sigaddset(&blocked, SIGTERM);
-        sigaddset(&blocked, SIGINT);
-        require(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0,
-                "cannot mask signals for guest turn");
-
+        const SignalBlock uninterrupted;
         GuestTurnTiming timing;
-        bool claimed = false;
-        bool callback_set = false;
-        bool sent = false;
+        const auto waiting = Clock::now();
+        timing.busy = !claim(waiting + from_ms(limits.wait_ms));
+        timing.wait_busy_ms = ms_since(waiting);
+        if (timing.busy)
+            return timing;
+
+        const auto turn = Clock::now();
         try {
-            const auto t_wait0 = Clock::now();
-            const auto wait_deadline =
-                t_wait0 + std::chrono::duration_cast<Clock::duration>(
-                              std::chrono::duration<double, std::milli>(max_wait_ms));
-            for (;;) {
-                if (load(ctrl) == 1 && load(ctrl + 8) == 1 && load(work + 24) == 0 &&
-                    cas(ctrl + 4, 0, 1)) {
-                    if (load(ctrl) == 1 && load(ctrl + 8) == 1 && load(work + 24) == 0) {
-                        claimed = true;
-                        break;
-                    }
-                    store(ctrl + 4, 0);
-                }
-                if (Clock::now() >= wait_deadline) {
-                    timing.wait_busy_ms =
-                        std::chrono::duration<double, std::milli>(Clock::now() - t_wait0).count();
-                    timing.busy = true;
-                    sigprocmask(SIG_SETMASK, &previous, nullptr);
-                    return timing;
-                }
-#if defined(__aarch64__)
-                __asm__ volatile("yield");
-#endif
-            }
-            const auto t_turn0 = Clock::now();
-            timing.wait_busy_ms =
-                std::chrono::duration<double, std::milli>(t_turn0 - t_wait0).count();
-
-            // Drain any stale notifications on dsp_service socket before dispatching.
-            {
-                pollfd p{sock_fd, POLLIN, 0};
-                while (poll(&p, 1, 0) > 0) {
-                    char buf[256];
-                    auto n = recv(sock_fd, buf, sizeof buf, MSG_DONTWAIT);
-                    require(n != 0, "dsp_service disconnected");
-                    if (n < 0) {
-                        require(errno == EAGAIN || errno == EINTR, "dsp_service recv failed");
-                        break;
-                    }
-                    p.revents = 0;
-                }
-            }
-
+            require(drain(), "dsp_service disconnected");
             std::memset(arena() + 128, 0, 48);
             prepare(++sequence);
             if (clear_featurenn_flag)
                 store(featurenn_loaded_flag, 0);
             store(work + 24, code_base);
-            callback_set = true;
             fence();
             store(ctrl + 8, 4);
             fence();
-            sent = true;
             send_all(sock_fd, "work", 4);
-
-            const auto job_deadline =
-                Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                                   std::chrono::duration<double, std::milli>(job_timeout_ms));
-            for (unsigned iter = 0;; iter++) {
-                if (exited_all() && (load(ctrl) == 3 || load(ctrl) == 1))
-                    break;
-                if (Clock::now() >= job_deadline) {
-                    retained = "guest job timed out before worker exit";
-                    throw std::runtime_error(retained);
-                }
-                if ((iter & 255u) == 0) {
-                    pollfd p{sock_fd, POLLIN, 0};
-                    while (poll(&p, 1, 0) > 0) {
-                        char buf[256];
-                        auto n = recv(sock_fd, buf, sizeof buf, MSG_DONTWAIT);
-                        require(n != 0, "dsp_service disconnected during guest job");
-                        if (n < 0)
-                            break;
-                        p.revents = 0;
-                    }
-                }
-#if defined(__aarch64__)
-                __asm__ volatile("yield");
-#endif
-            }
-            fence();
-            require(!any_errors(), "guest payload worker reported error");
-            collect();
-
-            // Clear callback pointer BEFORE releasing Valve's control lock so subsequent
-            // Valve FeatureNN/op jobs never jump into our callback.
-            store(work + 24, 0);
-            callback_set = false;
-            fence();
-            store(ctrl + 8, 1);
-            store(ctrl + 4, 0);
-            claimed = false;
-
-            const auto rel_deadline = Clock::now() + std::chrono::milliseconds(50);
-            while (load(ctrl) != 1) {
-                if (Clock::now() >= rel_deadline) {
-                    retained = "CDSP did not return to idle state 1 after guest release";
-                    throw std::runtime_error(retained);
-                }
-#if defined(__aarch64__)
-                __asm__ volatile("yield");
-#endif
-            }
-            timing.turn_ms =
-                std::chrono::duration<double, std::milli>(Clock::now() - t_turn0).count();
         } catch (...) {
-            if (!sent) {
-                if (callback_set)
-                    store(work + 24, 0);
-                if (claimed)
-                    store(ctrl + 4, 0);
-            } else if (retained.empty()) {
-                // Job was dispatched and exited; make sure callback & lock are released.
-                if (callback_set)
-                    store(work + 24, 0);
-                if (claimed) {
-                    store(ctrl + 8, 1);
-                    store(ctrl + 4, 0);
-                }
-            }
-            sigprocmask(SIG_SETMASK, &previous, nullptr);
+            hand_back(); // the job was never sent
             throw;
         }
-        sigprocmask(SIG_SETMASK, &previous, nullptr);
+        const auto failure = wait_for_workers(cancel, limits.job_ms, limits.stop_ms);
+        std::exception_ptr bad_result;
+        if (failure.empty()) {
+            try {
+                require(!any_errors(), "guest payload worker reported error");
+                collect();
+            } catch (...) {
+                bad_result = std::current_exception();
+            }
+        }
+        hand_back(); // whatever the job's result: only this job failed
+        timing.turn_ms = ms_since(turn);
+        require(failure.empty(), failure);
+        if (bad_result)
+            std::rethrow_exception(bad_result);
         return timing;
     }
     void close() {
         if (closed)
             return;
         if (memory && installed && retained.empty()) {
-            if (load(work + 24) == 0 && load(ctrl) == 1 && load(ctrl + 4) == 0) {
+            // Every job of ours has been handed back, but Valve may be running one of its own.
+            if (claim(Clock::now() + std::chrono::seconds(2))) {
                 std::copy(saved_code.begin(), saved_code.end(), memory + code_offset);
                 std::copy(saved_payload.begin(), saved_payload.end(), memory + payload_offset);
                 std::memset(arena(), 0, guest_arena_bytes);
                 fence();
+                store(ctrl + 4, 0);
             } else {
                 retained = "CDSP not idle on guest transport close";
             }
@@ -1296,8 +1332,8 @@ struct GuestTransport::Impl {
     }
 #else
     void open() { throw std::runtime_error("Frame guest transport requires Linux"); }
-    GuestTurnTiming run_turn(const std::function<void(uint32_t)> &,
-                             const std::function<void()> &, bool, double, double) {
+    GuestTurnTiming run_turn(const std::function<void(uint32_t)> &, const std::function<void()> &,
+                             const std::function<void()> &, bool, const GuestLimits &) {
         throw std::runtime_error("Frame guest transport requires Linux");
     }
     void close() { closed = true; }
@@ -1324,9 +1360,9 @@ uint8_t *GuestTransport::arena() const { return impl_->arena(); }
 uint32_t GuestTransport::sequence() const { return impl_->sequence; }
 GuestTurnTiming GuestTransport::run_turn(const std::function<void(uint32_t)> &prepare,
                                          const std::function<void()> &collect,
-                                         bool clear_featurenn_flag, double max_wait_ms,
-                                         double job_timeout_ms) {
-    return impl_->run_turn(prepare, collect, clear_featurenn_flag, max_wait_ms, job_timeout_ms);
+                                         const std::function<void()> &cancel,
+                                         bool clear_featurenn_flag, const GuestLimits &limits) {
+    return impl_->run_turn(prepare, collect, cancel, clear_featurenn_flag, limits);
 }
 void GuestTransport::close() { impl_->close(); }
 } // namespace hexecutor::detail

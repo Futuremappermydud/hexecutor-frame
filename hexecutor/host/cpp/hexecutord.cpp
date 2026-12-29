@@ -3,8 +3,9 @@
 // One process owns the device session; clients submit tensor-graph jobs over a
 // Unix socket. The optional stock-job adapter also uses this socket; it keeps
 // the session warm and yields to stock firmware for requests it does not serve.
-#include "hexecutor/broker.hpp"
+#include "hexecutor/version.h"
 #include "hexecutor/xrservice_featurenn.hpp"
+#include "session_backend.hpp"
 #include <algorithm>
 #include <atomic>
 #include <csignal>
@@ -14,7 +15,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <mutex>
 #include <pthread.h>
 #include <regex>
 #include <sstream>
@@ -26,357 +26,7 @@
 
 using namespace hexecutor;
 
-std::vector<Bytes> tensor_reference(const Program &, const std::vector<Buffer> &);
-
 namespace {
-struct NamedProgram {
-    std::string name;
-    Program program;
-};
-
-// Wraps one Session over every registered graph. After an unrecovered device
-// fault the backend refuses further work (docs/hexecutor/operations.md);
-// isolated per-job errors where Session::close() verifies a clean device only
-// fail that job instead of bricking every other client.
-class SessionBackend : public broker::Backend {
-  public:
-    SessionBackend(std::vector<NamedProgram> graphs, Artifacts artifacts)
-        : artifacts_(std::move(artifacts)) {
-        for (auto &g : graphs) {
-            Slot s;
-            s.occupied = true;
-            s.dynamic = false;
-            s.name = std::move(g.name);
-            s.program = std::move(g.program);
-            slots_.push_back(std::move(s));
-        }
-    }
-    ~SessionBackend() override {
-        close_session("shutdown");
-        for (auto &s : slots_) {
-            if (!s.dir.empty()) {
-                std::error_code ignored;
-                std::filesystem::remove_all(s.dir, ignored);
-            }
-        }
-    }
-    std::vector<broker::GraphInfo> graphs() const override {
-        std::vector<broker::GraphInfo> out;
-        out.reserve(slots_.size());
-        for (const auto &s : slots_) {
-            if (!s.occupied) {
-                out.emplace_back();
-                continue;
-            }
-            out.push_back(make_graph_info(s));
-        }
-        return out;
-    }
-    bool has_persistent_state() const {
-        if (session_)
-            return session_->state_bytes() > 0;
-        return artifacts_.persistent_state_bytes > 0;
-    }
-    size_t state_bytes() const override {
-        return session_ ? session_->state_bytes() : artifacts_.persistent_state_bytes;
-    }
-    broker::Mode mode() const override {
-        if (reference_)
-            return broker::Mode::reference;
-        return artifacts_.guest_mode ? broker::Mode::guest : broker::Mode::exclusive;
-    }
-    bool available(std::string &reason) const override {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        reason = failed_;
-        return failed_.empty();
-    }
-    broker::GraphInfo register_graph(const Bytes &image, const Bytes &constants) override {
-        {
-            std::string why;
-            if (!available(why))
-                throw std::runtime_error("device session failed earlier: " + why);
-        }
-        for (const auto &s : slots_)
-            if (s.occupied && s.program.backend == hexecutor::Backend::qnn16_f16)
-                throw std::runtime_error("dynamic HXFG registration is unavailable in a Q16P session");
-
-        const std::string digest = sha256(image) + ":" + sha256(constants);
-        for (const auto &s : slots_) {
-            if (s.occupied && s.dynamic && s.digest == digest)
-                return make_graph_info(s);
-        }
-
-        size_t slot_idx = slots_.size();
-        for (size_t i = 0; i < slots_.size(); i++) {
-            if (!slots_[i].occupied) {
-                slot_idx = i;
-                break;
-            }
-        }
-        if (slot_idx >= 8)
-            throw std::runtime_error("at most eight graphs share one tensor session");
-
-        char dir[] = "/tmp/hexecutord-graph-XXXXXX";
-        if (!mkdtemp(dir))
-            throw std::runtime_error("cannot create private graph directory");
-        std::filesystem::path path(dir);
-        try {
-            auto write = [&](const char *name, const Bytes &bytes) {
-                std::ofstream out(path / name, std::ios::binary);
-                out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-                if (!out)
-                    throw std::runtime_error("cannot write registered graph");
-            };
-            write("program.hxfg", image);
-            write("constants.bin", constants);
-            Program program = load_tensor_program(path / "program.hxfg", path / "constants.bin");
-            if (program.backend != hexecutor::Backend::tensor_f32)
-                throw std::runtime_error("registered graph is not tensor_f32");
-            std::string name = "app-" + std::to_string(slot_idx);
-            auto name_taken = [&](const std::string &candidate) {
-                return std::any_of(slots_.begin(), slots_.end(), [&](const Slot &s) {
-                    return s.occupied && s.name == candidate;
-                });
-            };
-            if (name_taken(name))
-                name = "app-" + digest.substr(0, 8);
-            if (name_taken(name))
-                throw std::runtime_error("registered graph name conflicts with an active graph");
-            // One session holds every graph: refuse one that does not fit beside the others now,
-            // or the next job of any client would fail to open the session.
-            check_programs(&program);
-            if (session_)
-                close_session("graph registration");
-            {
-                std::string why;
-                if (!available(why))
-                    throw std::runtime_error("cannot restore session for graph registration: " +
-                                             why);
-            }
-            if (slot_idx == slots_.size())
-                slots_.emplace_back();
-            Slot &slot = slots_[slot_idx];
-            slot.occupied = true;
-            slot.dynamic = true;
-            slot.name = name;
-            slot.digest = digest;
-            slot.program = std::move(program);
-            slot.dir = path;
-            return make_graph_info(slot);
-        } catch (...) {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-            throw;
-        }
-    }
-    bool unregister_graph(const std::string &name) override {
-        for (auto &s : slots_) {
-            if (!s.occupied || !s.dynamic || s.name != name)
-                continue;
-            if (!s.dir.empty()) {
-                std::error_code ignored;
-                std::filesystem::remove_all(s.dir, ignored);
-            }
-            s = Slot{};
-            return true;
-        }
-        return false;
-    }
-    // Checks every registered graph, and `extra`, as one session without touching the device.
-    void check_programs(const Program *extra = nullptr) const {
-        std::vector<Program> all;
-        for (const auto &s : slots_)
-            if (s.occupied)
-                all.push_back(s.program);
-        if (extra)
-            all.push_back(*extra);
-        if (all.empty())
-            return;
-        if (!reference_)
-            Session::preflight(all, artifacts_);
-        else if (artifacts_.guest_mode)
-            check_guest_programs(all);
-    }
-    // Reset persistent backend state across all streams.
-    // With no open session there is nothing resident to clear; still acknowledge.
-    void reset_state() override {
-        if (session_)
-            session_->reset_state();
-        state_lost_ = false;
-    }
-    // Called from the tripwire thread. The executor thread applies it: the open
-    // session (if any) is closed by Server::release_device(), and every later
-    // session uses the one-second wake rotation.
-    void trip() { tripped_ = true; }
-    void hold_session(bool hold) { hold_ = hold; }
-    // --reference: run every job on the portable CPU reference and never open the device,
-    // so clients can be developed and checked away from a headset.
-    void use_reference() { reference_ = true; }
-    std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &inputs,
-                           double &dsp_ms) override {
-        double ignored_setup = 0;
-        return run_timed(graph, inputs, dsp_ms, ignored_setup);
-    }
-    std::vector<Bytes> run_timed(size_t graph, const std::vector<Buffer> &inputs, double &dsp_ms,
-                                 double &setup_ms) override {
-        setup_ms = 0;
-        if (graph >= slots_.size() || !slots_[graph].occupied)
-            throw std::runtime_error("graph slot is not active");
-        if (reference_) {
-            dsp_ms = 0;
-            return tensor_reference(slots_[graph].program, inputs);
-        }
-        {
-            std::string why;
-            if (!available(why))
-                throw std::runtime_error("device session failed earlier: " + why);
-        }
-        if (state_lost_)
-            throw std::runtime_error(
-                "persistent state was lost: session was released or failed; reset required");
-        if (tripped_ && artifacts_.max_wake_seconds > 1.0) {
-            if (session_)
-                release();
-            artifacts_.max_wake_seconds = 1.0;
-            std::cerr << "[hexecutord] tripwire: wake rotation back to 1 s\n";
-        }
-        if (!session_) {
-            try {
-                auto t_open = broker::Clock::now();
-                open_session();
-                setup_ms = std::chrono::duration<double, std::milli>(broker::Clock::now() - t_open)
-                               .count();
-                std::cerr << "[hexecutord] device session opened (" << setup_ms << " ms)\n";
-            } catch (const std::exception &e) {
-                if (is_fatal_device_error(e.what()))
-                    fail(e.what());
-                throw;
-            }
-        }
-        try {
-            if (graph >= slot_to_session_.size() || slot_to_session_[graph] == npos)
-                throw std::runtime_error("graph slot missing from open session");
-            auto out = session_->run(inputs, slot_to_session_[graph]);
-            dsp_ms = double(session_->profile().timer_ticks) / 19200.0;
-            return out;
-        } catch (const broker::BusyError &) {
-            // Guest turn found Valve holding the CDSP; keep session healthy and report busy.
-            throw;
-        } catch (const std::exception &e) {
-            const std::string what = e.what();
-            if (is_fatal_device_error(what)) {
-                fail(what);
-                throw;
-            }
-            // Isolated job/model failure: verify the device closes cleanly before deciding
-            // whether the daemon must refuse further work.
-            try {
-                if (session_) {
-                    session_->close();
-                    session_.reset();
-                    slot_to_session_.clear();
-                    if (has_persistent_state())
-                        state_lost_ = true;
-                }
-            } catch (const std::exception &close_err) {
-                fail(what + "; close failed: " + close_err.what());
-            }
-            throw;
-        }
-    }
-    void idle() override {
-        if (!hold_ && !has_persistent_state())
-            close_session("idle");
-    }
-    void release() override {
-        close_session("release");
-        if (has_persistent_state())
-            state_lost_ = true;
-    }
-
-  private:
-    static constexpr size_t npos = size_t(-1);
-    struct Slot {
-        bool occupied = false;
-        bool dynamic = false;
-        std::string name;
-        std::string digest;
-        Program program;
-        std::filesystem::path dir;
-    };
-    static bool is_fatal_device_error(const std::string &what) {
-        static const char *const needles[] = {
-            "retained",      "stuck",       "timed out",     "callback disappeared",
-            "restoration",   "JTLB",        "fingerprint",   "guard",
-            "constant pool", "dsp_service", "clock/power",   "exited before",
-            "eye client",    "eye tracking",
-        };
-        for (const char *needle : needles)
-            if (what.find(needle) != std::string::npos)
-                return true;
-        return false;
-    }
-    broker::GraphInfo make_graph_info(const Slot &s) const {
-        broker::GraphInfo info{s.name, {}, {}};
-        for (const auto &t : s.program.inputs)
-            info.input_bytes.push_back(t.bytes());
-        for (const auto &t : s.program.outputs)
-            info.output_bytes.push_back(t.bytes());
-        info.state_bytes = state_bytes();
-        return info;
-    }
-    void open_session() {
-        std::vector<Program> active;
-        slot_to_session_.assign(slots_.size(), npos);
-        for (size_t i = 0; i < slots_.size(); i++) {
-            if (!slots_[i].occupied)
-                continue;
-            slot_to_session_[i] = active.size();
-            active.push_back(slots_[i].program);
-        }
-        if (active.empty())
-            throw std::runtime_error("no graphs registered");
-        session_ = std::make_unique<Session>(std::move(active), artifacts_);
-    }
-    void close_session(const char *reason) {
-        if (!session_)
-            return;
-        try {
-            session_->close();
-            std::cerr << "[hexecutord] " << reason << ": device session closed and restored\n";
-        } catch (const std::exception &e) {
-            fail(e.what());
-        }
-        session_.reset();
-        slot_to_session_.clear();
-    }
-    void fail(const std::string &what) {
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            failed_ = what;
-        }
-        state_lost_ = true;
-        std::cerr << "[hexecutord] device failure, refusing further work: " << what << '\n';
-        if (session_) {
-            try {
-                session_->close();
-            } catch (const std::exception &e) {
-                std::cerr << "[hexecutord] close after failure: " << e.what() << '\n';
-            }
-            session_.reset();
-            slot_to_session_.clear();
-        }
-    }
-    std::vector<Slot> slots_;
-    std::vector<size_t> slot_to_session_;
-    Artifacts artifacts_;
-    std::unique_ptr<Session> session_;
-    mutable std::mutex state_mutex_;
-    std::string failed_;
-    std::atomic<bool> tripped_{false}, hold_{false}, state_lost_{false};
-    bool reference_ = false;
-};
-
 // Long wakes are only safe while XRService keeps controller FeatureNN off the
 // CDSP (docs/hexecutor/operations.md). Require the setting, and require that
 // the running XRService started after the settings file was last written.
@@ -460,13 +110,14 @@ void watch_xrservice(std::atomic<bool> &stop, const std::function<void(const std
            "         [--xrservice-gazenet GRAPH]  (serve stock Gazenet image evaluation)\n"
            "         [--xrservice-gazenet-vector GRAPH]  (serve stock Gazenet float vectors)\n"
            "         [--idle-close-ms 2000] [--utilization 0.7] [--max-wake-seconds 1]\n"
-           "         [--guest]  (short single-job turns in Valve's safe DMA tail; no cdsp_mem,\n"
-           "                     no --chunk-probe, eye tracking stays running)\n"
+           "         [--guest]  (short turns beside Valve's own DSP work: eye tracking stays on, no\n"
+           "                     kernel module or --chunk-probe; HXFG graphs only)\n"
            "         [--long-wake SECONDS]  (without the adapter, only if XRService keeps\n"
            "                                 FeatureNN off the CDSP; journal tripwire armed)\n"
            "         [--precise] [--f32]\n"
            "   or: hexecutord --socket PATH --reference [--guest] [--graph ...]  (portable CPU reference,\n"
-           "         no device; --guest applies guest mode's size limits to every graph)\n";
+           "         no device; --guest applies guest mode's size limits)\n"
+           "   or: hexecutord --version\n";
     std::exit(code);
 }
 double positive(const std::string &v, const char *what) {
@@ -547,15 +198,19 @@ int main(int argc, char **argv) {
                 reference = true;
             else if (arg == "--help")
                 usage(0);
+            else if (arg == "--version") {
+                std::cout << "hexecutord " HX_VERSION_STRING "\n";
+                return 0;
+            }
             else
                 throw std::runtime_error("unknown option " + arg);
         }
         if (options.socket.empty() ||
             (!reference && (artifacts.loader.empty() || artifacts.engine.empty() ||
                             artifacts.bootstrap.empty() ||
-                            (!artifacts.guest_mode && artifacts.chunk_probe.empty()))))
+                            (artifacts.chunk_probe.empty() && !artifacts.guest_mode))))
             usage(2);
-        if (graphs.size() > 8)
+        if (graphs.size() > SessionBackend::max_slots)
             throw std::runtime_error("at most eight graphs share one tensor session");
         auto require_registered = [&](const std::string &name, const char *what) {
             if (!name.empty() && std::none_of(graphs.begin(), graphs.end(),
@@ -577,13 +232,10 @@ int main(int argc, char **argv) {
             throw std::runtime_error("XRService adapters require an HXFG session");
         if (artifacts.guest_mode) {
             if (adapting || long_wake > 0)
-                throw std::runtime_error(
-                    "--guest cannot be combined with --long-wake or XRService adapters");
-            if (!graphs.empty() && graphs.front().program.backend != hexecutor::Backend::tensor_f32)
-                throw std::runtime_error("--guest requires HXFG (tensor_f32) graphs");
-            if (!reference)
-                std::cerr << "[hexecutord] guest mode: short single-job turns, no cdsp_mem, eye "
-                             "tracking stays running\n";
+                throw std::runtime_error("--guest serves no stock jobs and takes no --long-wake");
+            for (auto &g : graphs)
+                if (g.program.backend != hexecutor::Backend::tensor_f32)
+                    throw std::runtime_error("--guest serves HXFG graphs only");
         }
         artifacts.keep_eye_running = artifacts.guest_mode ||
                                      !adapter_options.gazenet_graph.empty() ||
@@ -600,9 +252,6 @@ int main(int argc, char **argv) {
         sigaddset(&signals, SIGTERM);
         pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-        std::vector<std::string> names;
-        for (auto &g : graphs)
-            names.push_back(g.name);
         bool watching = false;
         if (long_wake > 0) {
             std::string why;
@@ -619,18 +268,21 @@ int main(int argc, char **argv) {
                 std::cerr << "[hexecutord] long wakes refused (" << why
                           << "); keeping " << artifacts.max_wake_seconds << " s rotation\n";
         }
-        auto backend_owner = std::make_unique<SessionBackend>(std::move(graphs), artifacts);
-        SessionBackend *backend = backend_owner.get();
-        backend->hold_session(adapting);
         if (reference) {
             if (adapting || long_wake > 0)
                 throw std::runtime_error("--reference serves no stock jobs and takes no wake options");
-            backend->use_reference();
-            std::cerr << "[hexecutord] portable CPU reference: the device is never opened"
-                      << (artifacts.guest_mode ? "; guest limits apply\n" : "\n");
+            for (auto &g : graphs)
+                if (g.program.backend != hexecutor::Backend::tensor_f32)
+                    throw std::runtime_error("--reference serves HXFG graphs only");
         }
-        if (artifacts.guest_mode)
-            backend->check_programs();
+        const auto mode = reference              ? broker::Mode::reference
+                          : artifacts.guest_mode ? broker::Mode::guest
+                                                 : broker::Mode::exclusive;
+        auto backend_owner = std::make_unique<SessionBackend>(
+            std::move(graphs), artifacts, reference ? open_reference_session : open_device_session,
+            mode);
+        SessionBackend *backend = backend_owner.get();
+        backend->hold_session(adapting);
         broker::Server server(std::move(backend_owner), options);
         server.start();
         std::unique_ptr<xrservice::Adapter> stock_adapter;
@@ -650,9 +302,14 @@ int main(int argc, char **argv) {
                     server.release_device();
                 });
             });
-        std::cerr << "[hexecutord] listening on " << options.socket.string() << " with graphs";
-        for (auto &n : names)
-            std::cerr << ' ' << n;
+        if (reference)
+            std::cerr << "[hexecutord] portable CPU reference: the device is never opened"
+                      << (artifacts.guest_mode ? "; guest limits apply\n" : "\n");
+        else if (artifacts.guest_mode)
+            std::cerr << "[hexecutord] guest mode: short turns, eye tracking stays on\n";
+        std::cerr << "[hexecutord] " HX_VERSION_STRING " listening on " << options.socket.string();
+        for (auto &g : server.stats())
+            std::cerr << ' ' << g.name;
         std::cerr << '\n';
         int sig = 0;
         sigwait(&signals, &sig);
@@ -668,10 +325,9 @@ int main(int argc, char **argv) {
             std::system("pkill -f 'journalctl -f -n 0 -o cat -t XRService' >/dev/null 2>&1");
             watcher.join();
         }
-        for (size_t i = 0; i < stats.size(); i++)
-            std::cerr << "[hexecutord] " << (i < names.size() ? names[i] : "app-" + std::to_string(i))
-                      << ": runs " << stats[i].runs << " mean run "
-                      << stats[i].mean_run_ms << " ms, dsp " << stats[i].mean_dsp_ms << " ms\n";
+        for (auto &g : stats)
+            std::cerr << "[hexecutord] " << g.name << ": runs " << g.runs << " mean run "
+                      << g.mean_run_ms << " ms, dsp " << g.mean_dsp_ms << " ms\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "hexecutord: " << e.what() << '\n';

@@ -73,6 +73,11 @@ struct GuestTurnTiming {
     double turn_ms = 0;
     bool busy = false;
 };
+struct GuestLimits {
+    double wait_ms = 2;    // for Valve's own jobs to finish; after that the turn reports busy
+    double job_ms = 40;    // for the job; after that it is told to stop
+    double stop_ms = 5000; // for it to stop; after that the DSP counts as lost
+};
 
 // Short-turn guest transport: shares the CDSP with Valve's eye and controller
 // tracking without pausing eyetracking or requiring cdsp_mem.
@@ -83,11 +88,12 @@ class GuestTransport {
     uint8_t *arena() const;
     size_t arena_size() const { return guest_arena_bytes; }
     uint32_t sequence() const;
+    // Runs one job. `cancel`, if given, asks the payload to finish early. Throws DeviceLost when the
+    // DSP did not come back; after any other exception it is idle again and the next turn can run.
     GuestTurnTiming run_turn(const std::function<void(uint32_t)> &prepare,
                              const std::function<void()> &collect,
-                             bool clear_featurenn_flag = true,
-                             double max_wait_ms = 2.0,
-                             double job_timeout_ms = 40.0);
+                             const std::function<void()> &cancel = {},
+                             bool clear_featurenn_flag = true, const GuestLimits &limits = {});
     void close();
 
   private:

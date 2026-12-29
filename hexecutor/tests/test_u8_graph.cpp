@@ -5,6 +5,7 @@
 // usage: test_u8_graph HEXECUTORD   (the daemon is only started with --reference)
 #include "hexecutor/broker.hpp"
 #include "hexecutor/executor.hpp"
+#include "session_backend.hpp"
 #include "tensor/graph.h"
 #include <algorithm>
 #include <chrono>
@@ -386,46 +387,6 @@ void guest_limit_tests(const Directory &dir) {
     check_refused(check_guest_programs({save(dir, "pool", pool)}), "5.34 MiB shared DMA window");
 }
 
-struct GuestFake : broker::Backend {
-    Directory dir;
-    std::vector<Program> programs;
-    std::vector<std::unique_ptr<TensorReference>> references;
-    std::vector<broker::GraphInfo> graphs() const override {
-        std::vector<broker::GraphInfo> out;
-        for (size_t i = 0; i < programs.size(); i++)
-            out.push_back(info(i));
-        return out;
-    }
-    broker::GraphInfo info(size_t i) const {
-        broker::GraphInfo g;
-        g.name = "app-" + std::to_string(i);
-        for (const auto &t : programs[i].inputs)
-            g.input_bytes.push_back(t.bytes());
-        for (const auto &t : programs[i].outputs)
-            g.output_bytes.push_back(t.bytes());
-        return g;
-    }
-    broker::Mode mode() const override { return broker::Mode::guest; }
-    broker::GraphInfo register_graph(const Bytes &image, const Bytes &constants) override {
-        const auto base = dir.path / std::to_string(programs.size());
-        const std::string paths[2] = {base.string() + ".hxfg", base.string() + ".bin"};
-        const Bytes *data[2] = {&image, &constants};
-        for (int i = 0; i < 2; i++) {
-            std::ofstream f(paths[i], std::ios::binary);
-            f.write(reinterpret_cast<const char *>(data[i]->data()), std::streamsize(data[i]->size()));
-        }
-        auto all = programs;
-        all.push_back(load_tensor_program(paths[0], paths[1]));
-        check_guest_programs(all);
-        references.push_back(std::make_unique<TensorReference>(all.back()));
-        programs = std::move(all);
-        return info(programs.size() - 1);
-    }
-    std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &in, double &dsp_ms) override {
-        dsp_ms = 0;
-        return references.at(graph)->run(in);
-    }
-};
 // What a client does, against any server; the graphs' outputs must match a local reference.
 void client_test(const std::filesystem::path &socket, broker::Mode mode, bool guest_limits,
                  const Directory &dir) {
@@ -473,7 +434,12 @@ void client_test(const std::filesystem::path &socket, broker::Mode mode, bool gu
 void broker_tests(const Directory &dir) {
     broker::ServerOptions options;
     options.socket = dir.path / "guest.sock";
-    broker::Server server(std::make_unique<GuestFake>(), options);
+    Artifacts guest;
+    guest.guest_mode = true;
+    broker::Server server(std::make_unique<SessionBackend>(std::vector<NamedProgram>{}, guest,
+                                                           open_reference_session,
+                                                           broker::Mode::guest),
+                          options);
     server.start();
     client_test(options.socket, broker::Mode::guest, true, dir);
     server.stop();

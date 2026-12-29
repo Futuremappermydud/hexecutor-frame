@@ -46,7 +46,9 @@ Pool 1 covers all of VTCM, including the range the stock eye-tracking code uses.
 
 So while a Hexecutor session holds VTCM, a job 2 or 4 posted to that block makes the stock eye code read tables we have overwritten and write over our activations. Ordinary sessions avoid this only by pausing the `eyetracking` process. VTCM restoration at exit puts the eye tables back for later.
 
-Open: the broker treats `0x1522000` as the XRService FeatureNN block (job 8) and `0x445000` as the Gazenet block ([broker](xrservice-broker-bridge.md#gazenet)). But the firmware's thread-3 handler serves jobs 2/4 at `0x1522000`, with Gazenet's input (+0x100) and output (+0x20100, 64 floats) layout. Which client posts jobs 2/4 to `0x1522000`, and whether the firmware ever reads `0x445000`, have not been checked on device. A search of the disassembly finds no immediate operand for `0x445000` (cached `0x87445000` or uncached `0xf0445000`).
+Checked on a worn Frame with eye tracking running, 2026-12-29: job 4 is posted to `0x1522000` 90 times a second. `0x445000`, which the broker's [Gazenet adapter](xrservice-broker-bridge.md#gazenet) treats as the Gazenet control block, held the same float data throughout, and a search of the disassembly finds no immediate operand for it (cached `0x87445000` or uncached `0xf0445000`). It is not a control block in this firmware.
+
+[Guest mode](broker.md#guest-mode) avoids the conflict: its activations and workspace stay below `0x31700000`, its workers use hardware threads 0–2, and eye tracking ran beside it in that test.
 
 Other firmware-owned VTCM, from FrameNPU `docs/VTCM_MAP.md`: FeatureNN worker scratch at `0x31000000 + HTID*0xf0000` (960 KiB each, reset per request), and the FeatureNN model blob at `0x311e0000–0x316eea80` (copied by op 7 and persistent after it). The only ranges nothing references are `0x316eea80–0x31700000` and `~0x317d4600–0x31800000`.
 

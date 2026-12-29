@@ -43,7 +43,7 @@ target_link_libraries(xrservice_broker_shim PRIVATE hexecutor_host ${CMAKE_DL_LI
 set_target_properties(xrservice_broker_shim PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_executable(hexecutord host/cpp/hexecutord.cpp host/cpp/tensor_reference.cpp)
+add_executable(hexecutord host/cpp/hexecutord.cpp host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
 add_executable(hexecutor_broker_bench host/cpp/broker_bench.cpp)
 target_link_libraries(hexecutor_broker_bench PRIVATE hexecutor_host)
 set_target_properties(hexecutor_broker_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -112,6 +112,20 @@ if(FRAME_BUILD_TESTS)
     target_link_libraries(test_broker PRIVATE hexecutor_host)
     add_test(NAME broker COMMAND test_broker)
     set_tests_properties(broker PROPERTIES TIMEOUT 60)
+    add_executable(test_session_backend tests/test_session_backend.cpp
+        host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
+    target_include_directories(test_session_backend PRIVATE host/cpp native)
+    target_link_libraries(test_session_backend PRIVATE hexecutor_host)
+    add_test(NAME session_backend COMMAND test_session_backend)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_guest_session tests/test_guest_session.cpp
+            host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
+        target_include_directories(test_guest_session PRIVATE host/cpp native)
+        target_link_libraries(test_guest_session PRIVATE hexecutor_host)
+        add_test(NAME guest_session COMMAND test_guest_session)
+        set_tests_properties(guest_session PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        set_target_properties(test_guest_session PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    endif()
     add_executable(test_xrservice_featurenn tests/test_xrservice_featurenn.cpp)
     target_link_libraries(test_xrservice_featurenn PRIVATE hexecutor_host)
     add_test(NAME xrservice_featurenn COMMAND test_xrservice_featurenn)
@@ -131,8 +145,9 @@ if(FRAME_BUILD_TESTS)
     target_include_directories(test_tensor_graph PRIVATE native)
     target_link_libraries(test_tensor_graph PRIVATE hexecutor_host)
     add_test(NAME tensor_graph COMMAND test_tensor_graph)
-    add_executable(test_u8_graph tests/test_u8_graph.cpp host/cpp/tensor_reference.cpp)
-    target_include_directories(test_u8_graph PRIVATE native)
+    add_executable(test_u8_graph tests/test_u8_graph.cpp host/cpp/session_backend.cpp
+        host/cpp/tensor_reference.cpp)
+    target_include_directories(test_u8_graph PRIVATE host/cpp native)
     target_link_libraries(test_u8_graph PRIVATE hexecutor_host)
     add_test(NAME u8_graph COMMAND test_u8_graph $<TARGET_FILE:hexecutord>)
     add_executable(test_tensor_pack tests/test_tensor_pack.cpp)
@@ -141,7 +156,8 @@ if(FRAME_BUILD_TESTS)
 
     # Preserve the build-root test paths used by the broker gate and host scripts.
     set_target_properties(
-        test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_xrservice_featurenn
+        test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_session_backend
+        test_xrservice_featurenn
         test_xrservice_broker_shim test_dynamic_cdsp_mem test_cdsp_mem_core
         test_graph_entry test_tensor_graph test_tensor_pack
         PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

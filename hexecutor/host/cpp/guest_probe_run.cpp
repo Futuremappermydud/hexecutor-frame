@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
                     res_cycles = get<uint32_t>(arena, 28);
                     std::memcpy(output.data(), arena + 0x20000, count * sizeof(float));
                 },
-                use_vtcm /* clear_featurenn_flag */);
+                {}, use_vtcm /* clear_featurenn_flag */);
             if (timing.busy) {
                 busy_count++;
                 continue;

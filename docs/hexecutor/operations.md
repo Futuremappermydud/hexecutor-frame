@@ -52,6 +52,15 @@ Read-only disassembly of the pinned `cdsp_sm8650.mbn` (SHA-256 `4f9fd567eb582c24
 
 A read-only snapshot on this date found `(2,0,8)` with exit sequence 132, all four worker `EXITED` markers at that sequence and zero worker errors, VTCM lease phase 2, cleared JTLB and clock markers, and the callback still registered. Thus the custom workers had published their exit before the firmware published state 3. The journal shows wakes at 03:27:26.947, 03:27:27.225, 03:27:27.331, and 03:27:28.300 before the stuck state; the final two are 0.969 s apart, consistent with wake rotation, although the exact binary and runtime wake setting for that run have not been established. The snapshot does not identify the exact firmware instruction where it stopped; a DSP PC trace would be required to distinguish the completion-count wait, cache maintenance, and transaction synchronization.
 
+Further reading of the same image, 2026-12-29, gives the whole sequence for command 4:
+
+1. The handler sleeps until `dsp_service` signals it, and goes back to sleep while the command word is 1. Otherwise it sets control 2.
+2. It waits up to 50 ms for the ownership word to be 1. If that never happens it logs `Timeout reached while waiting for the CPU to provide input data`, sets control and command to 1, and runs nothing.
+3. It resumes hardware threads 0–2. Each runs a benchmark loop of a million iterations, adds itself to the completion count, and only then calls the callback (`0x87000f0c`). The handler runs the same loop and waits for three completions (`0x870038e8`).
+4. It sets control 3 and waits up to 50 ms for the ownership word to be 0, logging `Timeout reached while waiting for the CPU to read the results` if it is not. Either way it then sets control and command to 1.
+
+So **neither control 3 nor control 1 means that custom workers have returned**. Only their own exit markers do. Guest jobs on a worn headset spent about 3.4 ms at `(2,1,4)`, which is the benchmark loop, and the rest of their time at `(3,1,4)`. A job that lasts more than 50 ms after that reads `(1,1,1)` while it still runs.
+
 For long host sessions, keep the host memory and package resident but end each firmware wake with the normal `EXIT` packet, wait for the firmware completion state, acknowledge it, verify worker/JTLB/VTCM/clock restoration, and issue a new wake before further commands. The one-second rotation in the transport implements this pattern for idle gaps and between commands. It cannot interrupt a command or host operation while the session mutex is held, so it is not a hard one-second limit. Do not schedule a command whose measured worst-case duration can consume the remaining wake budget. The 2026-11-09 incident means this rotation is not yet a demonstrated reliable solution: identify the deployed binary and capture per-wake exit duration, control transitions, and firmware PC before changing the wake limit or relying on long sessions.
 
 ### Re-wake traffic

@@ -11,7 +11,13 @@
 
 namespace hexecutor {
 using Bytes = std::vector<uint8_t>;
-// Thrown when the device is temporarily held by Valve's firmware in guest mode.
+// The DSP is stuck, or a session could not show that it left the DSP as it found it. Do not open
+// another session: recover by hand first, usually with a reboot (docs/hexecutor/operations.md).
+// Any other exception from Session means the DSP was not touched or was verifiably restored.
+struct DeviceLost : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+// Guest mode only: Valve's firmware held the DSP, so the job did not run. The session is unaffected.
 struct BusyError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -61,8 +67,9 @@ struct Artifacts {
     // (0x1a22000..0x2000000) and VTCM < 0x31700000; needs no cdsp_mem and
     // never pauses eyetracking.
     bool guest_mode = false;
-    double guest_max_wait_ms = 2.0;
-    double guest_job_timeout_ms = 40.0;
+    double guest_max_wait_ms = 2.0;        // for Valve's jobs to finish, else BusyError
+    double guest_job_timeout_ms = 40.0;    // for one job; a longer one is stopped and fails
+    double guest_stop_timeout_ms = 5000.0; // for it to stop, else DeviceLost
 };
 // Read and preflight an HXFG image; the external I/O is compact float32 or int32, or uint8 for an
 // integer graph (HX_CONV_U8 in native/tensor/graph.h).
@@ -79,6 +86,10 @@ Program load_qnn16_program(const std::filesystem::path &image,
 constexpr uint32_t guest_vtcm_bytes = 0x600000; // 6 MiB, below eye tracking's VTCM
 constexpr uint32_t guest_pool_bytes = 0x558000; // 5.34 MiB, shared by every graph of the session
 size_t check_guest_programs(const std::vector<Program> &programs);
+
+// Why these HXFG programs cannot share one session, or an empty string when their images, arenas,
+// constants and state fit where Session::open places them. Does not touch the device.
+std::string tensor_capacity_problem(const std::vector<Program> &programs);
 Bytes read_file(const std::filesystem::path &path);
 // Bytes of persistent state (conv rings, KV caches) an HXFG image needs: the end of its furthest
 // persistent tensor, zero when it has none. Bounds-checks the image's tensor table; throws on a
@@ -120,6 +131,9 @@ class Session {
   public:
     // Everything the constructor checks about programs and artifacts, without touching the device.
     static void preflight(const std::vector<Program> &programs, const Artifacts &artifacts);
+
+    // Constructors, run() and close() throw DeviceLost when the DSP needs recovery. After any other
+    // exception from run(), call close(): it verifies the DSP and throws if that fails.
     Session(Program program, Artifacts artifacts);
     Session(std::vector<Program> programs, Artifacts artifacts);
     ~Session();

@@ -2,6 +2,7 @@
 // Portable broker tests: scheduling order, admission, and client/server over a
 // real Unix socket with an injected backend (no device).
 #include "hexecutor/broker.hpp"
+#include "hexecutor/version.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -103,10 +104,11 @@ struct Fake : broker::Backend {
     std::vector<GraphInfo> graphs() const override {
         return {{"twice", {8}, {8}}, {"sum", {8}, {4}}};
     }
-    GraphInfo register_graph(const Bytes &image, const Bytes &constants) override {
+    Registered register_graph(const Bytes &image, const Bytes &constants,
+                              const std::vector<Use> &use) override {
         if (image != Bytes{1, 2} || constants != Bytes{3})
-            throw std::runtime_error("bad graph payload");
-        return {"registered", {8}, {4}};
+            throw Error(ErrorCode::model, "bad graph payload");
+        return {use.size(), {"registered", {8}, {4}}};
     }
     std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &in, double &dsp_ms) override {
         entered++;
@@ -125,7 +127,10 @@ struct Fake : broker::Backend {
         float y = x[0] + x[1];
         return {Bytes(reinterpret_cast<uint8_t *>(&y), reinterpret_cast<uint8_t *>(&y) + 4)};
     }
-    void idle() override { idles++; }
+    bool idle(const std::vector<Use> &) override {
+        idles++;
+        return true;
+    }
     void set_hold(bool h) {
         {
             std::lock_guard<std::mutex> l(m);
@@ -258,7 +263,7 @@ static void server_tests() {
 
 struct PinnedFake : Fake {
     std::atomic<int> releases{0};
-    void idle() override {}
+    bool idle(const std::vector<Use> &) override { return false; }
     void release() override { releases++; }
 };
 
@@ -454,6 +459,185 @@ static void persistent_state_broker_test() {
     ::rmdir(dir);
 }
 
+static ErrorCode code_of(const std::function<void()> &f) {
+    try {
+        f();
+    } catch (const Error &e) {
+        return e.code;
+    }
+    throw std::runtime_error("expected a broker error");
+}
+
+// Three slots for registered graphs, whose image is one byte: the factor it multiplies by.
+// Factors from 100 save state between runs; 99 has 16 outputs.
+struct Shelf : broker::Backend {
+    static constexpr size_t reply_bytes = 1u << 20; // more than a socket buffer holds
+    struct Entry {
+        std::string name;
+        uint8_t factor = 0;
+        size_t state = 0;
+    };
+    std::vector<Entry> slots;
+    std::vector<Use> last_use;
+    int made = 0, resets = 0;
+    std::atomic<bool> open{false};
+    std::vector<GraphInfo> graphs() const override { return {}; }
+    std::vector<Bytes> run(size_t slot, const std::vector<Buffer> &in, double &) override {
+        const float y = slots.at(slot).factor * *static_cast<const float *>(in[0].data);
+        open = true;
+        Bytes out(reply_bytes);
+        std::memcpy(out.data(), &y, 4);
+        std::vector<Bytes> all(info(slot).output_bytes.size(), Bytes(4));
+        all[0] = std::move(out);
+        return all;
+    }
+    bool idle(const std::vector<Use> &use) override {
+        for (size_t i = 0; i < slots.size(); i++)
+            if (slots[i].state && use[i] != Use::none)
+                return false;
+        open = false;
+        return true;
+    }
+    void reset_state() override { resets++; }
+    Registered register_graph(const Bytes &image, const Bytes &, const std::vector<Use> &use) override {
+        last_use = use;
+        for (size_t i = 0; i < slots.size(); i++)
+            if (slots[i].factor == image[0])
+                return {i, info(i)};
+        size_t slot = 0;
+        while (slot < use.size() && use[slot] != Use::none)
+            slot++;
+        if (slot == 3)
+            throw Error(ErrorCode::capacity, "all three slots are in use");
+        if (slot == slots.size())
+            slots.emplace_back();
+        slots[slot] = {"g" + std::to_string(made++), image[0], image[0] >= 100 ? size_t(64) : 0};
+        return {slot, info(slot)};
+    }
+    GraphInfo info(size_t i) const {
+        std::vector<size_t> outputs(slots[i].factor == 99 ? 16 : 1, 4);
+        outputs[0] = reply_bytes;
+        return {slots[i].name, {4}, outputs, slots[i].state};
+    }
+};
+
+static void shared_use_tests() {
+    char dir[] = "/tmp/hxbrokerXXXXXX";
+    require(::mkdtemp(dir) != nullptr, "temp dir");
+    ServerOptions o;
+    o.socket = std::string(dir) + "/s.sock";
+    o.idle_close_ms = 20;
+    o.max_stream_queue = 0; // the slow client below queues more than the default
+    auto owner = std::make_unique<Shelf>();
+    Shelf &shelf = *owner;
+    Server server(std::move(owner), o);
+    server.start();
+    const float x = 1.5f;
+    const auto open = [&](Client &c, const std::string &name) {
+        StreamSpec spec;
+        spec.graph = name;
+        spec.latest_only = false;
+        spec.deadline_ms = 20000;
+        return c.open(spec);
+    };
+    {
+        Client a(o.socket), b(o.socket);
+        const auto daemon = a.hello();
+        require(daemon.protocol == protocol_version && daemon.version == HX_VERSION_STRING, "hello");
+
+        // Slots: filled, shared while in use, and reused once their clients are done.
+        const auto g2 = a.register_graph({2}, {}), g3 = a.register_graph({3}, {});
+        require(b.register_graph({2}, {}) == g2, "identical graphs share a slot");
+        require(shelf.last_use == std::vector<Use>{Use::others, Use::others}, "seen from b");
+        const auto g4 = b.register_graph({4}, {});
+        require(code_of([&] { b.register_graph({5}, {}); }) == ErrorCode::capacity, "full");
+        require(shelf.last_use == std::vector<Use>{Use::others, Use::others, Use::caller}, "full");
+        a.unregister_graph(g2);
+        require(first(b.run(open(b, g2), {{&x, 4}})[0]) == 3.0f, "b keeps the shared graph");
+        auto s3 = open(a, g3);
+        a.unregister_graph(g3);
+        require(first(a.run(s3, {{&x, 4}})[0]) == 4.5f, "an open stream keeps its graph");
+        a.close(s3);
+        require(code_of([&] { open(a, g3); }) == ErrorCode::general, "gone once nobody holds it");
+        const auto g5 = b.register_graph({5}, {});
+        require(g5 != g3 && first(b.run(open(b, g5), {{&x, 4}})[0]) == 7.5f, "slot reused");
+        { Client c(o.socket); require(c.register_graph({4}, {}) == g4, "c joins"); }
+
+        // Only a client that uses a graph with saved state can reset it.
+        a.reset_state();
+        require(shelf.resets == 0, "nothing of a's to reset");
+    }
+    for (int i = 0; i < 20; i++) { // an app that restarts, with a new model each time
+        Client c(o.socket);
+        std::string name;
+        const auto until = Clock::now() + 5s;
+        for (;;) { // the previous client's exit reaches the daemon a moment later
+            try {
+                name = c.register_graph({uint8_t(10 + i)}, {});
+                break;
+            } catch (const Error &e) {
+                require(e.code == ErrorCode::capacity && Clock::now() < until, "slots not freed");
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        require(first(c.run(open(c, name), {{&x, 4}})[0]) == (10 + i) * x, "restarted app");
+    }
+    {
+        Client c(o.socket);
+        auto s = open(c, c.register_graph({100}, {}));
+        c.reset_state();
+        require(shelf.resets == 1, "state reset");
+        c.run(s, {{&x, 4}});
+        std::this_thread::sleep_for(100ms);
+        require(shelf.open, "saved state keeps the session while its client is there");
+    }
+    wait_for([&] { return !shelf.open; }, "session not released after its client left");
+    {
+        Client c(o.socket);
+        require(c.run(open(c, c.register_graph({99}, {})), {{&x, 4}}).size() == 16, "16 outputs");
+    }
+
+    // A client that stops half way through a message, or never reads, delays only itself.
+    int half = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un at{};
+    at.sun_family = AF_UNIX;
+    std::strcpy(at.sun_path, o.socket.c_str());
+    require(::connect(half, reinterpret_cast<sockaddr *>(&at), sizeof at) == 0 &&
+                ::send(half, "HXB1....", 8, 0) == 8, "half a message");
+    Client slow(o.socket), quick(o.socket);
+    auto slow_stream = open(slow, slow.register_graph({7}, {}));
+    std::vector<uint64_t> tickets;
+    for (int i = 0; i < 12; i++) // 12 MiB of replies, not read yet
+        tickets.push_back(slow.submit(slow_stream, {{&x, 4}}));
+    auto quick_stream = open(quick, quick.register_graph({8}, {}));
+    for (int i = 0; i < 20; i++)
+        require(first(quick.run(quick_stream, {{&x, 4}})[0]) == 12.0f, "quick client");
+    for (auto ticket : tickets) {
+        auto r = slow.wait(ticket);
+        require(r.status == Status::ok && r.outputs[0].size() == Shelf::reply_bytes &&
+                    first(r.outputs[0]) == 10.5f, "slow client gets every reply");
+    }
+    ::close(half);
+
+    // A second daemon must not take over the socket.
+    bool refused = false;
+    try {
+        Server(std::make_unique<Shelf>(), o).start();
+    } catch (const std::runtime_error &e) {
+        refused = std::string(e.what()).find("already serving") != std::string::npos;
+    }
+    require(refused && quick.hello().protocol == protocol_version, "first daemon still serves");
+    server.stop();
+    bool ended = false;
+    try {
+        quick.hello();
+    } catch (const Error &e) {
+        ended = e.code == ErrorCode::disconnected;
+    }
+    require(ended, "disconnected after stop");
+    ::rmdir(dir);
+}
+
 static int raw_connect(const std::filesystem::path &sock) {
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     require(fd >= 0, "raw socket");
@@ -483,7 +667,8 @@ static void slow_reader_isolation_test() {
 
     {
         Client good(sock);
-        require(good.hello("good-client") == protocol_version, "hello while bad client stalled");
+        require(good.hello("good-client").protocol == protocol_version,
+                "hello while bad client stalled");
         StreamSpec spec;
         spec.graph = "twice";
         auto s = good.open(spec);
@@ -517,7 +702,7 @@ struct BigOutputFake : broker::Backend {
         std::memcpy(out.data(), in[0].data, 4);
         return {std::move(out)};
     }
-    void idle() override {}
+    bool idle(const std::vector<Use> &) override { return true; }
     void release() override { releases++; }
 };
 
@@ -591,7 +776,10 @@ struct ColdStartFake : broker::Backend {
         std::memcpy(out.data(), in[0].data, 4);
         return {std::move(out)};
     }
-    void idle() override { open = false; }
+    bool idle(const std::vector<Use> &) override {
+        open = false;
+        return true;
+    }
 };
 
 static void cold_start_admission_test() {
@@ -710,111 +898,7 @@ static void admission_hint_and_queue_cap_test() {
     ::rmdir(dir);
 }
 
-// 5. Dynamic graph deduplication & slot reclamation on disconnect (no 8-slot leak).
-struct SlottedFake : broker::Backend {
-    struct Slot {
-        bool occupied = false;
-        std::string name;
-        Bytes key;
-    };
-    std::vector<Slot> slots;
-    std::atomic<int> registers{0}, unregisters{0};
-
-    std::vector<GraphInfo> graphs() const override {
-        std::vector<GraphInfo> out;
-        for (const auto &s : slots) {
-            if (!s.occupied)
-                out.emplace_back();
-            else
-                out.push_back({s.name, {4}, {4}});
-        }
-        return out;
-    }
-    GraphInfo register_graph(const Bytes &image, const Bytes &constants) override {
-        Bytes key = image;
-        key.push_back(0xff);
-        key.insert(key.end(), constants.begin(), constants.end());
-        for (const auto &s : slots)
-            if (s.occupied && s.key == key)
-                return {s.name, {4}, {4}};
-        size_t idx = slots.size();
-        for (size_t i = 0; i < slots.size(); i++) {
-            if (!slots[i].occupied) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx >= 8)
-            throw std::runtime_error("at most eight graphs share one tensor session");
-        if (idx == slots.size())
-            slots.emplace_back();
-        slots[idx] = {true, "app-" + std::to_string(idx), std::move(key)};
-        registers++;
-        return {slots[idx].name, {4}, {4}};
-    }
-    bool unregister_graph(const std::string &name) override {
-        for (auto &s : slots) {
-            if (s.occupied && s.name == name) {
-                s = Slot{};
-                unregisters++;
-                return true;
-            }
-        }
-        return false;
-    }
-    std::vector<Bytes> run(size_t graph, const std::vector<Buffer> &in, double &dsp_ms) override {
-        require(graph < slots.size() && slots[graph].occupied, "slot active");
-        dsp_ms = 0.1;
-        Bytes out(4);
-        std::memcpy(out.data(), in[0].data, 4);
-        return {std::move(out)};
-    }
-};
-
-static void dynamic_graph_dedup_and_reclaim_test() {
-    char dir[] = "/tmp/hxbrokerXXXXXX";
-    require(::mkdtemp(dir) != nullptr, "temp dir");
-    std::filesystem::path sock = std::string(dir) + "/slots.sock";
-    auto owner = std::make_unique<SlottedFake>();
-    SlottedFake &fake = *owner;
-    ServerOptions o;
-    o.socket = sock;
-    Server server(std::move(owner), o);
-    server.start();
-
-    // Concurrent clients registering identical graph share one slot; disconnecting one keeps it.
-    {
-        Client c1(sock), c2(sock);
-        std::string n1 = c1.register_graph({1, 2, 3}, {4});
-        std::string n2 = c2.register_graph({1, 2, 3}, {4});
-        require(n1 == n2 && fake.registers.load() == 1, "identical graph deduplicated");
-        StreamSpec sp;
-        sp.graph = n2;
-        auto s2 = c2.open(sp);
-        float x = 7.0f;
-        require(first(c2.run(s2, {{&x, 4}})[0]) == 7.0f, "shared dynamic graph runs");
-    }
-    wait_for([&] { return fake.unregisters.load() == 1; },
-             "dynamic graph slot reclaimed after all owners disconnected");
-
-    // 16 sequential distinct app starts must never hit the 8-slot limit.
-    for (uint8_t i = 0; i < 16; i++) {
-        Client c(sock);
-        std::string name = c.register_graph({i, uint8_t(i + 1)}, {i});
-        StreamSpec sp;
-        sp.graph = name;
-        auto s = c.open(sp);
-        float x = float(i);
-        require(first(c.run(s, {{&x, 4}})[0]) == x, "reclaimed slot runs");
-    }
-    wait_for([&] { return fake.unregisters.load() == 17; },
-             "all sequential dynamic graph slots reclaimed");
-
-    server.stop();
-    ::rmdir(dir);
-}
-
-// 6. Multi-client reset_state guard, protocol HELLO/STATUS/wait_for, BusyError, and unavailable state.
+// 5. Multi-client reset_state guard, protocol HELLO/STATUS/wait_for, BusyError, and unavailable state.
 struct ProtocolFake : StatefulFake {
     std::atomic<bool> fail_busy{false};
     std::atomic<bool> is_avail{true};
@@ -878,7 +962,10 @@ static void protocol_and_multiclient_tests() {
 
     {
         Client c1(sock), c2(sock);
-        require(c1.hello("umeframe") == protocol_version, "hello returns version 1");
+        const auto daemon = c1.hello("umeframe");
+        require(daemon.protocol == protocol_version && daemon.mode == Mode::guest &&
+                    daemon.features == 7 && daemon.version == HX_VERSION_STRING,
+                "hello reports protocol, mode, features and version");
         auto st = c1.status();
         require(st.available && st.mode == Mode::guest && st.active_clients == 2 &&
                     st.graphs.size() == 2,
@@ -932,11 +1019,53 @@ static void protocol_and_multiclient_tests() {
         require(!down_st.available && down_st.error == "device faulted",
                 "status reflects unavailable backend");
         auto down_res = c1.wait(c1.submit(s1, {{&x, 4}}));
-        require(down_res.status == Status::error &&
+        require(down_res.status == Status::error && down_res.code == ErrorCode::device_lost &&
                     down_res.error.find("unavailable") != std::string::npos,
                 "submit reports unavailable backend");
+        require(code_of([&] { c2.open(sp); }) == ErrorCode::device_lost,
+                "open reports unavailable backend");
     }
 
+    server.stop();
+    ::rmdir(dir);
+}
+
+// A session that opened for a job the DSP was too busy to run is still released when idle.
+struct BusyFake : Fake {
+    std::atomic<bool> open{false};
+    std::vector<Bytes> run(size_t, const std::vector<Buffer> &, double &) override {
+        open = true;
+        throw BusyError("held by Valve's firmware");
+    }
+    bool holds_device() const override { return open; }
+    bool idle(const std::vector<Use> &) override {
+        open = false;
+        return true;
+    }
+};
+
+static void busy_session_release_test() {
+    char dir[] = "/tmp/hxbrokerXXXXXX";
+    require(::mkdtemp(dir) != nullptr, "temp dir");
+    ServerOptions o;
+    o.socket = std::string(dir) + "/busy.sock";
+    o.idle_close_ms = 50;
+    auto owner = std::make_unique<BusyFake>();
+    BusyFake &fake = *owner;
+    Server server(std::move(owner), o);
+    server.start();
+    {
+        Client c(o.socket);
+        StreamSpec spec;
+        spec.graph = "twice";
+        const float x[2] = {1, 2};
+        const auto s = c.open(spec);
+        require(!c.status().device_held, "no session before the first job");
+        require(c.wait(c.submit(s, {{x, 8}})).status == Status::busy, "busy job");
+        require(c.status().device_held, "session open after a busy job");
+        wait_for([&] { return !fake.open; }, "session of a busy job never released");
+        wait_for([&] { return !c.status().device_held; }, "status still reports a session");
+    }
     server.stop();
     ::rmdir(dir);
 }
@@ -948,12 +1077,13 @@ int main() {
         release_test();
         single_context_benchmark_test();
         persistent_state_broker_test();
+        shared_use_tests();
         slow_reader_isolation_test();
         unread_reply_isolation_test();
         cold_start_admission_test();
         admission_hint_and_queue_cap_test();
-        dynamic_graph_dedup_and_reclaim_test();
         protocol_and_multiclient_tests();
+        busy_session_release_test();
     } catch (const std::exception &e) {
         std::cerr << "test_broker: " << e.what() << '\n';
         return 1;

@@ -1,6 +1,6 @@
 import unittest
 
-from model_artifact_policy import embedded_model_array, generic_name, generic_text, is_artifact
+from model_artifact_policy import embedded_model_array, generic_name, generic_text, is_artifact, proprietary
 
 
 class ArtifactPolicyTests(unittest.TestCase):
@@ -27,6 +27,12 @@ class ArtifactPolicyTests(unittest.TestCase):
         data = b'static const uint8_t weights[5000] = {' + b'123,' * 5000 + b'};'
         self.assertTrue(embedded_model_array(data))
         self.assertFalse(embedded_model_array(b'static const uint8_t offsets[3]={1,2,3};'))
+
+    def test_vendor_confidential_marker(self):
+        words = ('Confidential', 'Proprietary')  # joined here so this file does not match itself
+        self.assertTrue(proprietary(f'//  {words[0]} and {words[1]} - Some Vendor'.encode()))
+        self.assertTrue(proprietary(f'{words[1].upper()}  AND\n{words[0].upper()}'.encode()))
+        self.assertFalse(proprietary(b'SPDX-License-Identifier: BSD-3-Clause-Clear'))
 
     def test_rename_preserves_unrelated_request_identifiers(self):
         source = 'Request request requests REQUEST requested requestSequence QuestDepthPipeline questPrepared QUEST_WIDTH FRAME_QUEST_MODEL quest-depth quest_depth.py'
