@@ -140,7 +140,7 @@ With the headset worn, Valve's eye tracker kept its 90 jobs a second throughout.
 
 A separate unworn run at `0d15c12` deliberately exceeded the 40 ms job limit nine times. A transpose job took up to 118.9 ms to stop. The daemon refused the graph after three consecutive failures. The second app got 249 of 249 correct results. Its longest wait rose from 5.5 ms to 365.9 ms during the test, including model loading, then fell to 6.2 ms. After shutdown the control words read `(1,0,1)`, the callback was clear and the checked regions were zero.
 
-Killing the daemon itself has only been tested in [simulation](validation.md#guest-recovery-tests). Stock controller tracking remains untested. XRService's controller FeatureNN was switched off for every run here, and [it shares the ownership lock](operations.md#xrservice-controller-featurenn-and-continuous-wakes).
+The [new guest runtime](validation.md#guest-runtime-on-frame) also recovered from idle and mid-job daemon kills on an unworn Frame. Stock controller tracking remains untested. XRService's controller FeatureNN was switched off for every run here, and [it shares the ownership lock](operations.md#xrservice-controller-featurenn-and-continuous-wakes).
 
 ## Q16P sessions
 
