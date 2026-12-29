@@ -2,6 +2,23 @@
 
 This repository contains **Hexecutor**, a reusable native execution engine for Qualcomm Hexagon DSPs, alongside a Steam Frame depth application and model development samples. Hexecutor provides host transport, DSP programs, kernels, memory management, and scheduling. Projects with supported Hexagon workloads can use its C++ API with their own model contracts, artifacts, inputs, and outputs.
 
+## Install on a Steam Frame
+
+Check [Releases](https://github.com/Futuremappermydud/hexecutor-frame/releases) for a compatible guest build. Once a stable release is available, run this in a terminal on the Frame.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/install.sh | bash
+```
+
+This installs the Hexecutor service that supported apps use. It adds no kernel module, and eye tracking keeps running. To update or remove it later:
+
+```sh
+/opt/hexecutor/install.sh update
+/opt/hexecutor/install.sh uninstall
+```
+
+See the [install guide](docs/hexecutor/install.md) for test releases, troubleshooting, and the kernel-module version.
+
 ## Components
 
 | Component | Role |

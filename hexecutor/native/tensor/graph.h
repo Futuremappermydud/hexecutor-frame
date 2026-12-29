@@ -6,7 +6,8 @@
 extern "C" {
 #endif
 /* HXFG v1: little-endian, static batch-one float32 NHWC tensors, channels
- * padded to 32 floats (compact RGB is allowed at convolution inputs). Offsets are relative to the
+ * padded to 32 floats (compact RGB is allowed at convolution inputs). Integer
+ * graphs store uint8 elements instead; see the HX_CONV_U8 note. Offsets are relative to the
  * private arena/constants. No model names, firmware addresses, pointers or embedded weights. */
 #define HXFG_MAGIC 0x47465848u
 #define HXFG_VERSION 1u
@@ -73,7 +74,8 @@ enum {
     HX_TOPK = 35,   /* top-k over channel axis; p[0] k, p[1] largest, p[2] sorted; z indices */
     HX_TILE = 36,   /* expand/tile repeating input over output */
     HX_CAST = 37,   /* element type conversion (float32, int32, bool) */
-    HX_ARGMIN = 38  /* argmin over channel axis; p[0] select_last, p[1] dtype */
+    HX_ARGMIN = 38, /* argmin over channel axis; p[0] select_last, p[1] dtype */
+    HX_CONV_U8 = 39 /* uint8 activations x int8 weights, 1x1 or 3x3; integer graphs only */
 };
 #define HX_TENSOR_PERSISTENT 1u
 
@@ -82,7 +84,8 @@ enum {
     HX_DTYPE_FLOAT32 = 0,
     HX_DTYPE_INT32 = 1,
     HX_DTYPE_BOOL = 2,
-    HX_DTYPE_COUNT = 3
+    HX_DTYPE_UINT8 = 3, /* one byte per element; integer graphs only */
+    HX_DTYPE_COUNT = 4
 };
 
 /* HX_ACT p[0] functions. */
@@ -173,7 +176,7 @@ typedef struct {
         struct {
             uint32_t flags;    /* bit 0: HX_TENSOR_PERSISTENT */
             uint32_t state_id; /* name hash or state id */
-            uint32_t dtype;    /* HX_DTYPE_* (0: float32, 1: int32, 2: bool) */
+            uint32_t dtype;    /* HX_DTYPE_* (0: float32, 1: int32, 2: bool, 3: uint8) */
         };
     };
 } HxTensor;
@@ -262,6 +265,25 @@ typedef struct {
  * p[2] optional bias offset, p[3] activation. State y is shifted and updated in-place.
  * QuantLinear (HX_LINEAR_Q, 25): x [1, 1, K], out [1, 1, N]. p[0] format (0 Q4_0, 1 Q8_0),
  * p[1] weights offset, p[2] bias offset or HXFG_NONE, p[3] K, p[4] N, p[5] activation.
+ * ConvU8 (HX_CONV_U8, 39): W8A8 convolution, bit-exact between the CPU reference and the V75 HMX.
+ * An image with any HX_DTYPE_UINT8 tensor is an integer graph: every tensor is uint8 and not persistent,
+ * and the only operators are ConvU8 and Concat on axis 2 (byte copy: x's channels are a multiple of 32
+ * and both operands share one scale and zero point). Tensors take h * w * stride bytes, rounded up to 128.
+ * p[0..3] kh, kw, sh, sw: 3x3 with stride 1 or 2, or 1x1 with stride 1; both axes equal.
+ * p[4], p[5] pad_top, pad_left: 0 or 1 (0 for 1x1). As in Conv, the output size sets the bottom/right pad.
+ * p[6] int8 weights, zero point 0: [N = out stride / 32][G = in stride / 32 (1 for compact input)][kh][kw]
+ *      tiles of 1024 bytes; output n * 32 + j, input g * 32 + i is byte (i / 4) * 128 + j * 4 + i % 4.
+ *      Weights of padding channels must be zero.
+ * p[7] requantization table: N blocks of 32 uint32 multipliers then 32 int32 biases, for every channel of
+ *      the stride. A multiplier's low 15 bits are a positive float16 m with exponent field 1..20, and
+ *      s_in * s_w / s_out = m / 512. Bit 31 adds half a mantissa step; bit 22 is ignored; others are zero.
+ *      The stored bias is bias / (s_in * s_w) - zp_in * sum(w) + zp_out * 512 / m, and
+ *      |bias| + 32640 * kh * kw * 32 G <= INT32_MAX.
+ * p[8] clamp: low byte minimum, next byte maximum (ReLU: zp_out | 255 << 8).
+ * p[9] input zero point, the code read outside the input. p[10], y and z are unused.
+ * With acc = sum(x * w) + bias, e and f the exponent and mantissa fields of m and h bit 31:
+ * q = acc >> (20 - e); out = clamp(((2q + 1) * (2 * (1024 + f) + h) + 32768) >> 16, p[8]).
+ * The arena plus the largest hx_u8_workspace() must fit HX_U8_VTCM_BYTES.
  * KVWrite (HX_KV_WRITE, 26): x token slice [1, Lin, C], out persistent KV cache [1, Lmax, C] or
  * [Lmax, 1, C]. y optional runtime pos scalar [1, 1, 1] (or HXFG_NONE with static pos in p[0]).
  * Writes x into out at pos along sequence axis. */
@@ -302,6 +324,14 @@ typedef struct {
     uint32_t state_bytes;
 } HxGraph;
 uint32_t hx_tensor_bytes(const HxTensor *t);
+uint32_t hx_dtype_bytes(uint32_t dtype); /* storage bytes of one element */
+/* Integer graphs (HX_CONV_U8). The limit is the eye-safe VTCM window in every engine, so an accepted
+ * image runs in all of them. */
+#define HX_U8_VTCM_BYTES 0x700000u
+int hx_graph_is_u8(const HxGraph *g);
+/* VTCM one operator needs besides the arena: staged weights and table, one 8x8 output tile of input
+ * windows and results, and the completion tile. */
+uint64_t hx_u8_workspace(const HxGraph *g, const HxOp *o);
 /* LINEAR_Q fmt 0/1 rows -> grouped fmt 2/3 in place (same size); k % 64 == 0, n % 32 == 0, scratch k * 34 bytes. */
 void hx_lq_group_layout(uint8_t *w, uint32_t fmt, uint32_t k, uint32_t n, uint8_t *scratch);
 uint32_t hx_tensor_elements(const HxTensor *t);
@@ -314,8 +344,8 @@ uint32_t hx_graph_open(HxGraph *, const void *image, uint32_t image_bytes, const
 void hx_execute_op(const HxGraph *, uint32_t op, uint32_t part, uint32_t parts);
 /* Scalar activation shared by every backend so semantics cannot diverge. */
 float hx_activation(uint32_t function, uint32_t alpha_bits, uint32_t beta_bits, float x);
-void hx_pack(float *dst, const float *src, const HxTensor *);
-void hx_unpack(float *dst, const float *src, const HxTensor *);
+void hx_pack(void *dst, const void *src, const HxTensor *);
+void hx_unpack(void *dst, const void *src, const HxTensor *);
 int hx_session_config_valid(const HxSessionConfig *);
 #ifdef __cplusplus
 }

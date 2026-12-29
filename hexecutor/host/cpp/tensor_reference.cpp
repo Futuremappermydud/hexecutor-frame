@@ -40,19 +40,17 @@ std::vector<Bytes> TensorReference::run(const std::vector<Buffer> &inputs) {
         throw std::runtime_error("reference input count mismatch");
     for (size_t i = 0; i < inputs.size(); i++) {
         const auto &t = g.tensors[g.io[i]];
-        if (inputs[i].bytes != size_t(hx_tensor_elements(&t)) * 4 || !inputs[i].data)
+        if (inputs[i].bytes != size_t(hx_tensor_elements(&t)) * hx_dtype_bytes(t.dtype) || !inputs[i].data)
             throw std::runtime_error("reference input size mismatch");
-        hx_pack(reinterpret_cast<float *>(impl_->arena.data() + t.offset),
-                static_cast<const float *>(inputs[i].data), &t);
+        hx_pack(impl_->arena.data() + t.offset, inputs[i].data, &t);
     }
     for (uint32_t i = 0; i < h->ops; i++)
         hx_execute_op(&g, i, 0, 1);
     std::vector<Bytes> out;
     for (uint32_t i = 0; i < h->outputs; i++) {
         const auto &t = g.tensors[g.io[h->inputs + i]];
-        out.emplace_back(size_t(hx_tensor_elements(&t)) * 4);
-        hx_unpack(reinterpret_cast<float *>(out.back().data()),
-                  reinterpret_cast<const float *>(impl_->arena.data() + t.offset), &t);
+        out.emplace_back(size_t(hx_tensor_elements(&t)) * hx_dtype_bytes(t.dtype));
+        hx_unpack(out.back().data(), impl_->arena.data() + t.offset, &t);
     }
     return out;
 }

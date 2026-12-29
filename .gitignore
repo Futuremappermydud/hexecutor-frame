@@ -98,3 +98,8 @@ space_to_depth_cases.h
 /research/
 /research_notes/
 build-*/
+
+# The guest DSP build and simulator scripts live in a source directory.
+!hexecutor/build-scripts/
+hexecutor/build-scripts/*
+!hexecutor/build-scripts/*.sh

@@ -5,11 +5,16 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace hexecutor {
 using Bytes = std::vector<uint8_t>;
+// Thrown when the device is temporarily held by Valve's firmware in guest mode.
+struct BusyError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 enum class ScalarType { u8, i8, u16, i16, i32, f32, f16 };
 struct TensorSpec {
     std::string name;
@@ -52,8 +57,15 @@ struct Artifacts {
     // Configurable persistent state region (0 = auto-allocated based on graph state tensors)
     size_t persistent_state_bytes = 0;
     uint32_t persistent_state_offset = 0;
+    // Guest mode: short single-job turn-taking inside Valve's safe DMA tail
+    // (0x1a22000..0x2000000) and VTCM < 0x31700000; needs no cdsp_mem and
+    // never pauses eyetracking.
+    bool guest_mode = false;
+    double guest_max_wait_ms = 2.0;
+    double guest_job_timeout_ms = 40.0;
 };
-// Read and preflight an HXFG image; the external I/O is compact float32.
+// Read and preflight an HXFG image; the external I/O is compact float32 or int32, or uint8 for an
+// integer graph (HX_CONV_U8 in native/tensor/graph.h).
 Program load_tensor_program(const std::filesystem::path &image,
                             const std::filesystem::path &constants);
 // Read and preflight a Q16P image (a lowered QNN FP16 run list) and its
@@ -61,6 +73,12 @@ Program load_tensor_program(const std::filesystem::path &image,
 // bootstrap with the qnn16 engine (Artifacts::engine).
 Program load_qnn16_program(const std::filesystem::path &image,
                            const std::filesystem::path &constants);
+// The limits of guest mode, checkable without a device or DSP artifacts: HXFG programs without
+// persistent state, at most guest_vtcm_bytes of activations each, and images, constants and packed I/O
+// that together fit guest_pool_bytes. Throws, naming the limit. Returns the pool bytes the set uses.
+constexpr uint32_t guest_vtcm_bytes = 0x600000; // 6 MiB, below eye tracking's VTCM
+constexpr uint32_t guest_pool_bytes = 0x558000; // 5.34 MiB, shared by every graph of the session
+size_t check_guest_programs(const std::vector<Program> &programs);
 Bytes read_file(const std::filesystem::path &path);
 // Bytes of persistent state (conv rings, KV caches) an HXFG image needs: the end of its furthest
 // persistent tensor, zero when it has none. Bounds-checks the image's tensor table; throws on a
@@ -100,6 +118,8 @@ struct ExecutionProfile {
 };
 class Session {
   public:
+    // Everything the constructor checks about programs and artifacts, without touching the device.
+    static void preflight(const std::vector<Program> &programs, const Artifacts &artifacts);
     Session(Program program, Artifacts artifacts);
     Session(std::vector<Program> programs, Artifacts artifacts);
     ~Session();

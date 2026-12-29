@@ -25,6 +25,10 @@ template <class T> void put(void *base, size_t offset, T value) {
 }
 constexpr uint32_t ctrl = 0xa91000, work = 0xb12000, arena_offset = 0x1800000;
 constexpr uint32_t arena_bytes = 0x800000, dma_bytes = 0x2000000;
+// Safe tail of the dsp_service DMA buffer past FeatureNN worker 2 (0x1522000..0x1a22000)
+// and eye tracking (0x1522000..0x1648000). 5.867 MiB available with no kernel module.
+constexpr uint32_t guest_arena_offset = 0x1a22000, guest_arena_bytes = dma_bytes - guest_arena_offset;
+constexpr uint32_t featurenn_loaded_flag = work + 0x14; // 0xf0b12014 on DSP
 constexpr uint32_t code_base = 0x87606000, payload_base = 0x87610000;
 constexpr uint32_t code_offset = code_base - 0x87000000, payload_offset = payload_base - 0x87000000;
 constexpr uint32_t code_bytes = 4096, payload_bytes = 0x8000, exited = 0x54495845;
@@ -63,4 +67,31 @@ class Transport {
 void verify_chunk_map(const Artifacts &, bool *restored = nullptr);
 std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &, bool fourth_worker,
                                                         bool &restored);
+
+struct GuestTurnTiming {
+    double wait_busy_ms = 0;
+    double turn_ms = 0;
+    bool busy = false;
+};
+
+// Short-turn guest transport: shares the CDSP with Valve's eye and controller
+// tracking without pausing eyetracking or requiring cdsp_mem.
+class GuestTransport {
+  public:
+    GuestTransport(const Artifacts &, const std::filesystem::path &payload);
+    ~GuestTransport();
+    uint8_t *arena() const;
+    size_t arena_size() const { return guest_arena_bytes; }
+    uint32_t sequence() const;
+    GuestTurnTiming run_turn(const std::function<void(uint32_t)> &prepare,
+                             const std::function<void()> &collect,
+                             bool clear_featurenn_flag = true,
+                             double max_wait_ms = 2.0,
+                             double job_timeout_ms = 40.0);
+    void close();
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 } // namespace hexecutor::detail

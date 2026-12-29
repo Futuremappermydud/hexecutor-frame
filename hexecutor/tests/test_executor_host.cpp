@@ -54,7 +54,11 @@ int main() {
                       {"world", ScalarType::f32, {21, 3}}};
     tensor.validate();
     auto wrong_type = tensor;
-    wrong_type.inputs[0].type = ScalarType::u8;
+    wrong_type.inputs[0].type = ScalarType::u16;
+    rejects([&] { wrong_type.validate(); });
+    wrong_type.inputs[0].type = ScalarType::u8; // integer graphs
+    wrong_type.validate();
+    wrong_type.backend = Backend::qnn16_f16;
     rejects([&] { wrong_type.validate(); });
     tensor.inputs.clear();
     rejects([&] { tensor.validate(); });

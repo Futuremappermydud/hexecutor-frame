@@ -1,20 +1,100 @@
-# Installing the Hexecutor broker on Frame
+# Installing Hexecutor on a Steam Frame
 
-The release installer downloads a kernel-specific ARM64 bundle, verifies its checksums, then asks for sudo once. It installs the native `hexecutord` broker, its four DSP support images, and the matching `cdsp_mem` kernel module with its source. It enables a systemd service; it does not install the spatial application, model files, Python, or ExecuTorch itself. Apps that link `HexecutorBackend` supply their own delegated `.pte` model and register its embedded graph through the broker socket.
+Hexecutor runs as a small background service, `hexecutord`, that supported apps send their DSP work to. Installing it does not add any models or change existing apps.
 
-Once this code is published and a bundle for the headset's `uname -r` has been uploaded as `hexecutord-linux-aarch64-<kernel>.tar.gz` with the adjacent `.sha256` file, run:
+Check [Releases](https://github.com/Futuremappermydud/hexecutor-frame/releases) for a compatible guest build first. If only prereleases are available, follow [Test releases](#test-releases).
+
+## Install
+
+To install the stable release, run this in a terminal on the Frame as the regular `steamos` user.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/frame-spatial-runtime/monorepo/hexecutor/hexecutor/packaging/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/install.sh | bash
 ```
 
-The installer currently targets the Steam Frame's `steamos` user and systemd. It places the daemon at `/opt/hexecutor/bin/hexecutord` and the owner-only socket at `/run/hexecutor/hexecutord.sock`. Apps running as `steamos` find that socket automatically. An app can set `HEXECUTORD_SOCKET` to an explicit path; when the socket is present the delegate sends the graph from its `.pte` blob to the daemon and dispatches each run over IPC. CPU reference mode remains explicit via `HEXECUTOR_ET_REFERENCE=1`. The existing direct-session path still works with explicit `HEXECUTOR_*` artifact paths when there is no broker socket.
+The installer downloads the newest stable release, checks it, and asks for your sudo password. If you have never set one, run `passwd` first. It installs [guest mode](broker.md#guest-mode), which adds no kernel module, does not require a kernel-specific build, and shares the DSP with eye tracking. The installer checks the installed SteamVR DSP firmware before making changes.
 
-To inspect the service, run `systemctl status hexecutord.service` or `journalctl -u hexecutord.service -b`. The daemon starts with no model and opens the CDSP only when an app submits a graph. The current tensor session supports eight registered graphs per daemon lifetime. The service must be restarted to clear those slots; running apps lose their connection on restart. ExecuTorch applications must link the Hexecutor delegate library; installing the daemon alone does not add the delegate to existing apps.
+If the new version does not start, the installer puts the previous one back.
 
-## Building a release bundle
+## Update, check, or uninstall
 
-The repo does not contain a redistributable verified loader, a built module for every Frame kernel, or release assets. A release maintainer must supply those explicitly, verify the loader's distribution terms, and test the complete bundle on the target kernel. The package builder refuses missing inputs and records every file's SHA-256 and the module's kernel vermagic:
+```sh
+/opt/hexecutor/install.sh update
+/opt/hexecutor/install.sh status
+/opt/hexecutor/install.sh uninstall
+```
+
+Close apps that use Hexecutor before updating because the service restarts. If the installer asks you to restart the headset, do that before opening those apps again.
+
+Uninstalling removes the service and the files the installer added.
+
+## Test releases
+
+Versions with a suffix, such as `v0.2.0-beta.1`, are test releases. The normal install command ignores them. To get the newest release of any kind, or a specific one:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/install.sh | bash -s -- --prerelease
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/install.sh | bash -s -- --version v0.2.0-beta.1
+```
+
+`update` keeps offering test releases while one is installed.
+
+## If something goes wrong
+
+| Message or symptom | What to do |
+| --- | --- |
+| `there is no stable release yet` | Only test releases exist so far. Add `--prerelease` to try one. |
+| `does not support this SteamVR version's DSP firmware` | SteamVR has different DSP firmware from the one this release was tested with. Wait for a newer Hexecutor release. Nothing was changed. |
+| `the system partition may be read-only` | The installer writes to `/opt` and `/etc`. Make them writable, then try again. |
+| The service is stopped | Run `journalctl -u hexecutord.service -b` to see why. |
+| Hexecutor is missing after a system update | Run the install command again. |
+
+## For app developers
+
+Apps running as `steamos` reach the service at `/run/hexecutor/hexecutord.sock`; set `HEXECUTORD_SOCKET` to use another path. The socket is the same in both modes, but guest mode has smaller [limits](broker.md#guest-mode) and runs only HXFG graphs.
+
+ExecuTorch apps must link the Hexecutor delegate library (`HexecutorBackend`) and supply their own `.pte` model. When the socket is present, the delegate registers the model's graph with the service. `HEXECUTOR_ET_REFERENCE=1` selects the CPU reference, and direct sessions still work with explicit `HEXECUTOR_*` artifact paths when there is no socket.
+
+The service starts with no graphs and opens the DSP when an app submits work. Up to eight graphs share one session. Identical graphs are stored once, and an app's graphs are released when it disconnects.
+
+## Kernel-module version
+
+The kernel-module version has larger limits. It takes the whole DSP while it works, pauses eye tracking, and needs a bundle built for the exact kernel that `uname -r` prints. The release workflow does not publish these bundles, so a maintainer has to upload one first. Then:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/hexecutor/packaging/get.sh | bash
+```
+
+It installs the `cdsp_mem` module with its source, and `/etc/udev/rules.d/99-cdsp-mem.rules`, which restricts `/dev/cdsp_mem` to `root:steamos` (`0660`). The service runs without `CAP_SYS_ADMIN`. Both versions use the same service name, so installing one replaces the other. `uninstall` leaves the module and its udev rule in place.
+
+`get.sh --guest` still installs the newest stable guest bundle.
+
+## Publishing a release
+
+The [workflow](../../.github/workflows/hexecutor.yml) builds and tests every push and pull request on Linux ARM64. Pushing a `vX.Y.Z` tag also publishes a release. A tag with a suffix, such as `v0.2.0-beta.1`, becomes a prerelease, which GitHub never offers as the latest release.
+
+GitHub cannot build the DSP images, because they need the Hexagon SDK. A maintainer builds them, and Git stores only their checksum:
+
+1. Commit the DSP sources, then build the images with [build_guest.sh](../../hexecutor/build-scripts/build_guest.sh). Test them on a Frame with the validated `qd_loader.elf`.
+2. Confirm that you may redistribute the loader and the Hexagon runtime libraries linked into the images ([license notes](../../hexecutor/LICENSE.md#dsp-programs)). Save the terms for each as a text file. The scripts check only that these files exist.
+3. Pack the images:
+
+   ```sh
+   bash hexecutor/packaging/pack_guest_dsp.sh dist /path/to/verified/qd_loader.elf \
+     hexecutor/native/build/guest/engine_guest.elf hexecutor/native/build/guest/bootstrap_guest.elf \
+     /path/to/loader-license.txt /path/to/hexagon-runtime-license.txt
+   ```
+
+4. Run the `gh release create ... --draft` command it prints. Keep the release inputs in the draft. Never publish the draft.
+5. Commit `hexecutor/packaging/guest-dsp.lock`, then push the version tag.
+
+Publishing stops if the lock or draft is missing, a checksum differs, an ELF header has the wrong architecture, or the DSP sources changed after the images were packed. The workflow uploads the release assets to a separate draft before publishing. If that step fails, inspect the draft before retrying. Existing drafts and published versions are never overwritten. To approve each release by hand, add required reviewers to the `release` environment in the repository settings.
+
+Each release has the versioned bundle that `install.sh` downloads, the same bundle under the fixed name that `get.sh --guest` uses, their `.sha256` files, and `install.sh`.
+
+### Building bundles by hand
+
+[build_guest_bundle.sh](../../hexecutor/packaging/build_guest_bundle.sh) builds a guest bundle from explicit files. For the kernel-module version, supply a module built for the target kernel and the images from [build_tensor.sh](../../hexecutor/build-scripts/build_tensor.sh) ([SDK settings](tensor-backend.md)):
 
 ```sh
 hexecutor/packaging/build_bundle.sh \
@@ -24,4 +104,13 @@ hexecutor/packaging/build_bundle.sh \
   /path/to/kernel-matched/cdsp_mem.ko /path/to/loader-license.txt
 ```
 
-The `engine.elf`, `bootstrap.elf`, and `chunk_probe.elf` may be built with `hexecutor/build-scripts/build_tensor.sh` and the explicit SDK/toolchain settings in [tensor backend](tensor-backend.md). The loader must be the validated artifact for this firmware. Upload the tarball and its `.sha256` sidecar to a GitHub Release before advertising the one-line command. Do not put model weights or captured arrays in the release.
+Test the complete bundle on the target kernel, then upload the tarball and its `.sha256` file to the newest stable release. Do not put model weights or captured arrays in a release.
+
+### Testing the installer
+
+`test_release.sh` runs without a container and changes nothing outside a temporary directory. `test_guest_install.sh` writes to `/opt` and `/etc`, so it runs only in a disposable container:
+
+```sh
+bash hexecutor/packaging/test_release.sh
+docker run --rm -v "$PWD:/repo:ro" debian:12 bash /repo/hexecutor/packaging/test_guest_install.sh
+```

@@ -9,7 +9,13 @@ Group=steamos
 RuntimeDirectory=hexecutor
 RuntimeDirectoryMode=0700
 ExecStartPre=+/usr/sbin/modprobe cdsp_mem
-AmbientCapabilities=CAP_SYS_ADMIN
+# Fixed-size cdsp_mem leases need no elevated capabilities. If a workload needs
+# dynamic leases above 128 MiB, configure size_mb= at module load time instead of
+# granting CAP_SYS_ADMIN to the broker daemon.
+NoNewPrivileges=yes
+# Keep KillMode=process so stopping hexecutord never terminates a restored
+# eyetracking process spawned during exclusive-mode cleanup.
+KillMode=process
 ExecStart=/opt/hexecutor/bin/hexecutord --socket /run/hexecutor/hexecutord.sock --loader /opt/hexecutor/dsp/qd_loader.elf --engine /opt/hexecutor/dsp/engine.elf --bootstrap /opt/hexecutor/dsp/bootstrap.elf --chunk-probe /opt/hexecutor/dsp/chunk_probe.elf
 Restart=on-failure
 RestartSec=2

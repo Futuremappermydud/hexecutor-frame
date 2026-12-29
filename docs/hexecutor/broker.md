@@ -4,11 +4,74 @@
 
 ## Client and scheduling contract
 
-- Clients connect on a Unix stream socket and send length-prefixed messages with inline input/output bytes. A client opens a `StreamSpec` against a registered graph and can use `submit`/`wait` or synchronous `run`. The public API is in [broker.hpp](../../hexecutor/include/hexecutor/broker.hpp).
-- The daemon preflights startup `--graph NAME=IMAGE,CONSTANTS` programs and supports HXFG runtime registration by image and constant identity. At most eight graphs fit one session. The device session opens on the first job and can be rebuilt when a graph is added. Verify stateful-client recovery across registration. [Daemon](../../hexecutor/host/cpp/hexecutord.cpp)
-- One executor runs jobs by earliest deadline, with tracking, interactive and bulk priority used as a tie-breaker. It expires queued jobs before dispatch and can replace an older queued job for a latest-only stream. Graphs run to completion. Admission uses measured in-process cost or the client's cost hint and the configured utilization limit (default 0.7). [Scheduler](../../hexecutor/host/cpp/broker.cpp)
+- Clients connect on a Unix stream socket and send length-prefixed messages with inline input/output bytes. A client can check protocol compatibility with `hello()`, inspect availability/mode/load with `status()`, open a `StreamSpec` against a registered graph, and use `submit`/`wait`/`wait_for` or synchronous `run`. The public API is in [broker.hpp](../../hexecutor/include/hexecutor/broker.hpp).
+- Server socket I/O is non-blocking with bounded per-connection outbound queues and read/write stall timeouts (`ServerOptions::client_io_timeout_ms`, `max_client_outbox_frames`, `max_client_outbox_bytes`), so a stalled or unreading client is dropped rather than blocking other clients or `release_device()`.
+- The daemon preflights startup `--graph NAME=IMAGE,CONSTANTS` programs and supports HXFG runtime registration. At most eight active graphs share one session. Dynamic registrations are deduplicated by SHA-256 of `(image, constants)` without closing an open session, and dynamic slots are reclaimed when the last owning/streaming client disconnects. [Daemon](../../hexecutor/host/cpp/hexecutord.cpp)
+- One executor runs jobs by earliest deadline, with tracking, interactive and bulk priority used as a tie-breaker. It expires queued jobs before dispatch and can replace an older queued job for a latest-only stream. Queue depth is bounded per stream, per client, and globally; overflow replies immediately with `Status::busy`.
+- Admission uses measured steady-state execution time (excluding one-off session-open setup time) or the client's `cost_hint_ms`, against the configured utilization limit (default `0.7`). Periodic streams (`period_ms > 0`) on an unmeasured graph require a positive `cost_hint_ms`. [Scheduler](../../hexecutor/host/cpp/broker.cpp)
 - `hexecutord --socket PATH --reference` serves every job from the portable CPU reference (`tensor_reference.cpp`) and never opens the device; it takes no loader, engine or wake options and refuses the XRService adapters. Use it to develop and check clients away from a headset. It is slow (the EVPR graph takes about 0.8 s a job) and says nothing about DSP numerics or timing.
-- `--idle-close-ms` defaults to 2000. Idle close can release an ordinary tensor session. Adapter holds and persistent-state graphs keep it open. A disconnect drops that client's queued work and streams. Fatal device errors trigger restoration and leave the daemon refusing further work. [Failure handling](operations.md#failure-handling)
+- `--idle-close-ms` defaults to 2000. Idle close can release an ordinary tensor session. Adapter holds and persistent-state graphs keep it open. A disconnect drops that client's queued work, streams, and dynamic graph ownership. Isolated per-job failures where `Session::close()` verifies a clean device restore fail only that job; unrecovered device/transport faults lock out the daemon until recovery and report `available = false` in `STATUS`. [Failure handling](operations.md#failure-handling)
+
+## Wire protocol (`HXB1`)
+
+Clients that do not link the C++ library can speak the Unix stream socket protocol directly. All integers and IEEE-754 `double` fields are little-endian. Every message is a 32-byte header followed by `count` length-prefixed parts (`count <= 16`, each part `<= 64 MiB`, total payload `<= 128 MiB`):
+
+```text
+Header (32 bytes):
+  uint32 magic   = 0x31425848 ("HXB1")
+  uint32 type    (message type below)
+  uint32 stream  (stream id, or 0 for connection-level messages)
+  uint32 count   (number of parts that follow)
+  uint64 ticket  (client-chosen request id echoed in replies)
+  uint64 value   (type-specific scalar value)
+
+Part[i] (repeated `count` times):
+  uint64 length
+  uint8  bytes[length]
+```
+
+| Type | ID | Direction | `stream` / `value` | Parts |
+| --- | ---: | --- | --- | --- |
+| `OPEN` | 1 | C → S | `0` / `0` | `[0]` UTF-8 graph name; `[1]` `uint32 cls`, `uint32 latest_only`, `double period_ms`, `double deadline_ms`, `double cost_hint_ms` |
+| `OPENED` | 2 | S → C | assigned `stream` / `0` | `[0]` `uint32 n_in`, `uint32 n_out`, `uint64 in_bytes[n_in]`, `uint64 out_bytes[n_out]` |
+| `ERROR` | 3 | S → C | `stream` or `0` / `0` | `[0]` UTF-8 error message |
+| `SUBMIT` | 4 | C → S | `stream` / `0` | `[0..n_in-1]` raw input tensor buffers |
+| `RESULT` | 5 | S → C | `stream` / `Status` (`0` ok, `1` replaced, `2` expired, `3` error, `4` busy) | `[0]` `double queue_ms`, `double run_ms`, `double dsp_ms`; `[1]` UTF-8 error text; `[2..]` raw output buffers |
+| `CLOSE` | 6 | C → S | `stream` / `0` | none |
+| `RESET` | 7 | C → S | `0` / `0` | none |
+| `RESET_DONE` | 8 | S → C | `0` / `0` | none |
+| `REGISTER` | 9 | C → S | `0` / `0` | `[0]` HXFG image bytes; `[1]` constants bytes |
+| `REGISTERED` | 10 | S → C | `0` / `0` | `[0]` assigned UTF-8 graph name |
+| `HELLO` | 11 | C → S | `0` / `protocol_version` (`1`) | optional `[0]` UTF-8 client name (max 128 bytes) |
+| `WELCOME` | 12 | S → C | `0` / server `protocol_version` (`1`) | `[0]` `uint32 protocol_version`, `uint32 mode` (`0` exclusive, `1` guest, `2` reference), `uint32 features` (`bit 0` status, `bit 1` busy) |
+| `STATUS` | 13 | C → S | `0` / `0` | none (answered immediately on the I/O thread without waiting for running jobs) |
+| `STATUS_REPLY` | 14 | S → C | `0` / `available` (`0`/`1`) | `[0]` `uint32 protocol_version`, `uint32 mode`, `uint32 flags` (`bit 0` available, `bit 1` device_held), `uint32 active_clients`, `uint32 active_streams`, `uint32 queued_jobs`, `double utilization`, `double utilization_limit`, `uint32 graph_count`; `[1]` UTF-8 error (empty when available); `[2]` `graph_count` × (`uint32 len` + UTF-8 name) |
+
+`RESULT` frames can arrive asynchronously while waiting for `OPENED`, `REGISTERED`, `RESET_DONE`, `WELCOME`, or `STATUS_REPLY`; clients should demultiplex replies by `type` and `ticket`.
+
+## Guest mode
+
+`hexecutord --guest` runs each job as one short turn inside the DSP buffer that Valve's service already shares. It needs no `cdsp_mem` module, and eye tracking stays running. The protocol is unchanged; `WELCOME` and `STATUS_REPLY` report mode 1.
+
+```sh
+hexecutord --guest --socket /run/hexecutor/hexecutord.sock \
+  --loader qd_loader.elf --engine engine_guest.elf --bootstrap bootstrap_guest.elf
+```
+
+`--socket` is required; the path above is the one the installed service uses. [Build the guest engine and bootstrap](../../hexecutor/build-scripts/build_guest.sh). `--guest` cannot be combined with `--long-wake` or the XRService adapters.
+
+Limits, checked by `check_guest_programs()` ([executor.hpp](../../hexecutor/include/hexecutor/executor.hpp)):
+
+| Resource | Limit |
+| --- | --- |
+| Programs | HXFG only, no persistent state, up to eight |
+| Activation arena in VTCM | 6 MiB (`0x600000`) per graph |
+| Images, constants and packed I/O | 5,603,328 bytes (`0x558000`, 5.34 MiB) for all registered graphs together, each part rounded up to 128 bytes |
+| One job | 40 ms on the DSP; exceeding it fails the daemon's session |
+
+Constants that several operators name are stored once. `REGISTER` checks the new graph beside every registered one and refuses it if they do not fit together, so a graph that is too large fails its own client only. `--reference --guest` applies the same limits on the CPU, away from a headset; that mode still reports 2.
+
+A model with more weights than the pool has to be split: keep the part with most of the arithmetic on the DSP and run the rest in the client. Several smaller graphs do not help, because they share the pool. [Integer graphs](tensor-backend.md#integer-graphs) take a quarter of the float32 bytes.
 
 ## Q16P sessions
 
@@ -18,7 +81,7 @@ When the constants exceed the low DDR region, build [the QNN16 engine](../../hex
 
 ## Persistent state
 
-The session stores KV and causal convolution history in a dedicated DDR region. Compatible tensors may share storage by nonzero name hash. Routine wake rotation retains the mapped lease. A forced release records state loss and subsequent runs require a fresh state reset. `Client::reset_state()` is global to the daemon and clears all resident state; a fatal transport error also requires recovery of the failed daemon/session. Server stats include per-graph `state_bytes`. [Tensor state contract](tensor-backend.md#persistent-state-and-decode)
+The session stores KV and causal convolution history in a dedicated DDR region. Compatible tensors may share storage by nonzero name hash. Routine wake rotation retains the mapped lease. A forced release records state loss and subsequent runs require a fresh state reset. On a shared-state backend, `Client::reset_state()` is refused while another client holds an active stream; a fatal transport error requires recovery of the failed daemon/session. Server stats include per-graph `state_bytes`. [Tensor state contract](tensor-backend.md#persistent-state-and-decode)
 
 ## Recorded measurements and wake policy
 

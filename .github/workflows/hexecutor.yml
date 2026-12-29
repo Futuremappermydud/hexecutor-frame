@@ -1,0 +1,103 @@
+name: Hexecutor
+
+# Every push and pull request builds and tests on Linux ARM64. A vX.Y.Z tag also publishes a guest-mode
+# release; vX.Y.Z-suffix publishes a prerelease. See docs/hexecutor/install.md.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hexecutor-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test:
+    name: Build and test (Linux ARM64)
+    if: github.event_name != 'push' || !github.event.deleted
+    # The older image keeps hexecutord's glibc requirement below the Frame's.
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check for model artifacts
+        run: python3 tools/model_artifact_policy.py
+      - name: Check documentation links
+        run: python3 tools/dev.py check-docs
+      - name: Build
+        run: |
+          cmake -S hexecutor -B build-hexecutor -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build-hexecutor --parallel
+      - name: Test
+        run: ctest --test-dir build-hexecutor --output-on-failure
+      - name: Check the scripts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh hexecutor/packaging/get.sh hexecutor/packaging/*guest*.sh \
+            hexecutor/packaging/test_release.sh
+      - name: Test release preparation and the installer
+        run: bash hexecutor/packaging/test_release.sh
+      - name: Test get.sh --guest in a container
+        run: >
+          docker run --rm --network none -v "$PWD:/repo:ro" debian:12
+          bash /repo/hexecutor/packaging/test_guest_install.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hexecutord-linux-aarch64
+          path: build-hexecutor/bin/hexecutord
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
+    # Add required reviewers to this environment in the repository settings to approve each release.
+    environment: release
+    permissions:
+      contents: write # publish the release, and read the draft that holds the DSP images
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hexecutord-linux-aarch64
+          path: input
+      - name: Prepare the release files
+        run: |
+          inputs=$(bash hexecutor/packaging/prepare_guest_release.sh --check "$TAG")
+          gh release download "$inputs" --pattern "$inputs.tar.gz" --dir input
+          bash hexecutor/packaging/prepare_guest_release.sh "$TAG" input/hexecutord "input/$inputs.tar.gz" release
+      - name: Publish
+        run: |
+          # Uploads go to a draft, so nobody can download a half-uploaded release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release or draft for $TAG already exists. Inspect it before retrying." >&2
+            exit 1
+          fi
+          prerelease=false latest=true
+          if [[ $TAG == *-* ]]; then prerelease=true latest=false; fi
+          cat > notes.md <<EOF
+          Run this on the Steam Frame:
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/$GH_REPO/$TAG/install.sh | bash -s -- --version $TAG
+          \`\`\`
+          EOF
+          gh release create "$TAG" release/* --draft --verify-tag --title "Hexecutor $TAG" \
+            --notes-file notes.md --generate-notes --prerelease=$prerelease
+          gh release edit "$TAG" --draft=false --prerelease=$prerelease --latest=$latest

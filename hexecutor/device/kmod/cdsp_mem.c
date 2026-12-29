@@ -330,7 +330,7 @@ static struct miscdevice cdsp_mem_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "cdsp_mem",
 	.fops = &cdsp_mem_fops,
-	.mode = 0666,
+	.mode = 0660,
 };
 
 static void cdsp_mem_free(void)

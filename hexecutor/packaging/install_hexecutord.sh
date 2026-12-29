@@ -47,20 +47,60 @@ cp -f "$SCRIPT_DIR/../include/hexecutor/xrservice_broker_shim.h" "$INSTALL_DIR/i
 cp -f "$SCRIPT_DIR/run_hexecutord.sh" "$INSTALL_DIR/bin/"
 chmod +x "$INSTALL_DIR/bin/run_hexecutord.sh" "$INSTALL_DIR/bin/hexecutord" 2>/dev/null || true
 
-# Generate systemd drop-in override for XRService
+# Detect the active XRService systemd unit (on Steam Frame, XRService is commonly
+# launched from the user's steamvr.service rather than a standalone xrservice.service)
+# and preserve any existing LD_PRELOAD entries (such as other apps' camera hooks).
+SHIM_SO="$INSTALL_DIR/lib/libxrservice_broker_shim.so"
+UNIT_SCOPE="system"
+UNIT_NAME="xrservice.service"
+DROPIN_DIR="/etc/systemd/system/xrservice.service.d"
+EXISTING_PRELOAD=""
+
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user cat steamvr.service >/dev/null 2>&1 && \
+       ! systemctl cat xrservice.service >/dev/null 2>&1; then
+        UNIT_SCOPE="user"
+        UNIT_NAME="steamvr.service"
+        DROPIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/steamvr.service.d"
+        EXISTING_PRELOAD="$(systemctl --user show -p Environment --value steamvr.service 2>/dev/null \
+            | tr ' ' '\n' | sed -n 's/^LD_PRELOAD=//p' | tail -n 1 || true)"
+    elif systemctl cat xrservice.service >/dev/null 2>&1; then
+        EXISTING_PRELOAD="$(systemctl show -p Environment --value xrservice.service 2>/dev/null \
+            | tr ' ' '\n' | sed -n 's/^LD_PRELOAD=//p' | tail -n 1 || true)"
+    fi
+fi
+
+MERGED_PRELOAD="$SHIM_SO"
+if [[ -n "$EXISTING_PRELOAD" ]]; then
+    case ":$EXISTING_PRELOAD:" in
+        *":$SHIM_SO:"*) MERGED_PRELOAD="$EXISTING_PRELOAD" ;;
+        *) MERGED_PRELOAD="$EXISTING_PRELOAD:$SHIM_SO" ;;
+    esac
+fi
+
+# Generate systemd drop-in override (preserving existing LD_PRELOAD entries if present)
 cat <<EOF > "$INSTALL_DIR/systemd/10-xrservice-broker.conf"
 [Service]
-Environment="LD_PRELOAD=$INSTALL_DIR/lib/libxrservice_broker_shim.so"
-Environment="HEXECUTORD_SOCKET=${HEXECUTORD_SOCKET:-/tmp/hexecutord.sock}"
+Environment="LD_PRELOAD=$MERGED_PRELOAD"
+Environment="HEXECUTORD_SOCKET=${HEXECUTORD_SOCKET:-/run/hexecutor/hexecutord.sock}"
 EOF
 
 echo "[hexecutor-install] Installation complete in $INSTALL_DIR"
 echo ""
-echo "To patch XRService via systemd drop-in override on SteamOS:"
-echo "  sudo mkdir -p /etc/systemd/system/xrservice.service.d"
-echo "  sudo cp \"$INSTALL_DIR/systemd/10-xrservice-broker.conf\" /etc/systemd/system/xrservice.service.d/"
-echo "  sudo systemctl daemon-reload"
-echo "  sudo systemctl restart xrservice"
+if [[ "$UNIT_SCOPE" == "user" ]]; then
+    echo "Detected user unit $UNIT_NAME. To enable the shim via systemd drop-in:"
+    echo "  mkdir -p \"$DROPIN_DIR\""
+    echo "  cp \"$INSTALL_DIR/systemd/10-xrservice-broker.conf\" \"$DROPIN_DIR/\""
+    echo "  systemctl --user daemon-reload"
+    echo "  systemctl --user restart $UNIT_NAME"
+else
+    echo "To enable the shim via systemd drop-in (verify whether your headset uses"
+    echo "xrservice.service or the user steamvr.service, and preserve any existing LD_PRELOAD):"
+    echo "  sudo mkdir -p \"$DROPIN_DIR\""
+    echo "  sudo cp \"$INSTALL_DIR/systemd/10-xrservice-broker.conf\" \"$DROPIN_DIR/\""
+    echo "  sudo systemctl daemon-reload"
+    echo "  sudo systemctl restart $UNIT_NAME"
+fi
 echo ""
-echo "Or run XRService manually with LD_PRELOAD:"
-echo "  LD_PRELOAD=\"$INSTALL_DIR/lib/libxrservice_broker_shim.so\" XRService"
+echo "Or run XRService manually while preserving any existing LD_PRELOAD:"
+echo "  LD_PRELOAD=\"\${LD_PRELOAD:+\$LD_PRELOAD:}$SHIM_SO\" XRService"

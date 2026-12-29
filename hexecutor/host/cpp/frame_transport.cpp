@@ -58,16 +58,23 @@ struct Transport::Impl {
     pid_t eye = 0;
     bool eye_stopped = false;
     std::vector<std::string> eye_command;
+    std::vector<std::string> eye_environ;
     std::filesystem::path eye_cwd;
     cpu_set_t eye_affinity{};
 #endif
     uint8_t *arena() const { return memory + arena_offset; }
     uint32_t load(size_t offset) const {
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        return *reinterpret_cast<volatile uint32_t *>(memory + offset);
+        return __atomic_load_n(reinterpret_cast<const volatile uint32_t *>(memory + offset),
+                               __ATOMIC_SEQ_CST);
     }
     void store(size_t offset, uint32_t value) {
-        *reinterpret_cast<volatile uint32_t *>(memory + offset) = value;
+        __atomic_store_n(reinterpret_cast<volatile uint32_t *>(memory + offset), value,
+                         __ATOMIC_SEQ_CST);
+    }
+    bool cas(size_t offset, uint32_t expected, uint32_t desired) {
+        return __atomic_compare_exchange_n(reinterpret_cast<volatile uint32_t *>(memory + offset),
+                                           &expected, desired, false, __ATOMIC_SEQ_CST,
+                                           __ATOMIC_SEQ_CST);
     }
     bool idle() const { return load(ctrl) == 1 && load(ctrl + 4) == 0 && load(ctrl + 8) == 1; }
     uint32_t marker(unsigned worker, unsigned field) const {
@@ -224,6 +231,10 @@ struct Transport::Impl {
             for (auto &word : eye_command)
                 argv.push_back(word.data());
             argv.push_back(nullptr);
+            std::vector<char *> envp;
+            for (auto &entry : eye_environ)
+                envp.push_back(entry.data());
+            envp.push_back(nullptr);
             pid_t child = fork();
             if (child < 0) {
                 ::close(log);
@@ -256,7 +267,10 @@ struct Transport::Impl {
                 long limit = sysconf(_SC_OPEN_MAX);
                 for (int fd = 3; fd < limit; fd++)
                     ::close(fd);
-                execv(argv[0], argv.data());
+                if (!eye_environ.empty())
+                    execve(argv[0], argv.data(), envp.data());
+                else
+                    execv(argv[0], argv.data());
                 _exit(127);
             }
             ::close(log);
@@ -369,6 +383,19 @@ struct Transport::Impl {
             require(!eye_command.empty(), "missing eye command line");
             eye_command[0] = std::filesystem::read_symlink(dir / "exe").string();
             eye_cwd = std::filesystem::read_symlink(dir / "cwd");
+            try {
+                auto raw_env = read_file(dir / "environ");
+                size_t estart = 0;
+                for (size_t i = 0; i < raw_env.size(); i++)
+                    if (!raw_env[i]) {
+                        if (i > estart)
+                            eye_environ.emplace_back(
+                                reinterpret_cast<char *>(raw_env.data() + estart), i - estart);
+                        estart = i + 1;
+                    }
+            } catch (const std::exception &) {
+                eye_environ.clear();
+            }
             require(sched_getaffinity(eye, sizeof(eye_affinity), &eye_affinity) == 0,
                     "cannot preserve eye CPU affinity");
             require(kill(eye, SIGSTOP) == 0, "cannot pause eye tracking");
@@ -395,7 +422,6 @@ struct Transport::Impl {
     }
     void register_callback() {
         require(installed && memory, "callback pages not installed");
-        require(idle(), "DSP not idle before callback dispatch");
         require(eye_paused(), "paused eye client changed state");
         require(load(work + 24) == (registered ? code_base : 0), "callback registration changed");
         require(std::equal(code.begin(), code.end(), memory + code_offset),
@@ -413,16 +439,27 @@ struct Transport::Impl {
         sigaddset(&blocked, SIGINT);
         require(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0,
                 "cannot guard callback publication");
+        bool claimed = false;
         try {
             fence();
+            require(installed && memory, "callback pages not installed");
+            require(load(ctrl) == 1 && load(ctrl + 8) == 1, "DSP not idle before callback dispatch");
+            // Claim Valve's active word atomically so a firmware job cannot slip in
+            // between the idle check and callback publication.
+            require(cas(ctrl + 4, 0, 1), "DSP busy: another client claimed the control word");
+            claimed = true;
+            require(load(ctrl) == 1 && load(ctrl + 8) == 1,
+                    "DSP state changed after claiming control word");
             register_callback();
-            store(ctrl + 4, 1);
             store(ctrl + 8, 4);
+            fence();
             active = true;
             send_all(socket, "work", 4);
             woke_at = Clock::now();
             ++generation;
         } catch (...) {
+            if (claimed && !active)
+                store(ctrl + 4, 0);
             sigprocmask(SIG_SETMASK, &previous, nullptr);
             throw;
         }
@@ -932,4 +969,364 @@ std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &artifa
     restored = true;
     return transport;
 }
+
+// ---------------------------------------------------------------- GuestTransport
+struct GuestTransport::Impl {
+    Artifacts artifacts;
+    Bytes code, payload, saved_code, saved_payload;
+    uint8_t *memory = nullptr;
+    int lock_fd = -1, sock_fd = -1;
+    std::vector<int> descriptors;
+    uint32_t sequence = 0;
+    bool installed = false, closed = false;
+    std::string retained;
+
+    uint8_t *arena() const { return memory + guest_arena_offset; }
+    uint32_t load(size_t offset) const {
+        return __atomic_load_n(reinterpret_cast<const volatile uint32_t *>(memory + offset),
+                               __ATOMIC_SEQ_CST);
+    }
+    void store(size_t offset, uint32_t value) {
+        __atomic_store_n(reinterpret_cast<volatile uint32_t *>(memory + offset), value,
+                         __ATOMIC_SEQ_CST);
+    }
+    bool cas(size_t offset, uint32_t expected, uint32_t desired) {
+        return __atomic_compare_exchange_n(reinterpret_cast<volatile uint32_t *>(memory + offset),
+                                           &expected, desired, false, __ATOMIC_SEQ_CST,
+                                           __ATOMIC_SEQ_CST);
+    }
+    uint32_t marker(unsigned worker, unsigned field) const {
+        return __atomic_load_n(
+            reinterpret_cast<const volatile uint32_t *>(arena() + 128 + worker * 16 + field * 4),
+            __ATOMIC_SEQ_CST);
+    }
+    bool exited_all() const {
+        for (unsigned tid = 0; tid < 3; tid++)
+            if (marker(tid, 0) != sequence || marker(tid, 3) != exited)
+                return false;
+        return true;
+    }
+    bool any_errors() const {
+        for (unsigned tid = 0; tid < 3; tid++)
+            if (marker(tid, 1) != 0)
+                return true;
+        return false;
+    }
+#ifdef __linux__
+    static void send_all(int fd, const void *data, size_t size) {
+        auto *p = static_cast<const uint8_t *>(data);
+        while (size) {
+            auto n = send(fd, p, size, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR)
+                continue;
+            require(n > 0, "dsp_service send failed");
+            p += n;
+            size -= size_t(n);
+        }
+    }
+    void history(const std::string &digest) {
+        const char *home = std::getenv("HOME");
+        require(home, "HOME required for code-page history");
+        auto path = std::filesystem::path(home) / ".cache/depth-model/code-pages.json";
+        std::string text = "{}";
+        if (std::filesystem::exists(path)) {
+            auto b = read_file(path);
+            text.assign(b.begin(), b.end());
+        }
+        std::string key = artifacts.firmware_sha256 + ":0x87606000";
+        auto at = text.find('"' + key + '"');
+        if (at != std::string::npos) {
+            auto colon = text.find(':', at + key.size() + 2), quote = text.find('"', colon + 1);
+            require(colon != std::string::npos && quote != std::string::npos &&
+                        text.substr(quote + 1, 64) == digest,
+                    "loader page previously ran a different image");
+            return;
+        }
+        auto end = text.rfind('}');
+        require(end != std::string::npos, "invalid code-page history");
+        bool empty = text.find('"') == std::string::npos;
+        text.insert(end,
+                    (empty ? "" : ",") + std::string("\n  \"") + key + "\": \"" + digest + "\"\n");
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path);
+        require(bool(out << text), "cannot save loader history");
+    }
+    void open() {
+        verify_file(artifacts.firmware, artifacts.firmware_sha256);
+        lock_fd = ::open("/tmp/depth-model-cdsp.lock", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+        require(lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) == 0,
+                "another CDSP session holds the lock");
+        sock_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        require(sock_fd >= 0, "cannot create CDSP socket");
+        timeval timeout{2, 0};
+        setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(sock_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path + 1, "dsp_service", 11);
+        require(connect(sock_fd, reinterpret_cast<sockaddr *>(&addr),
+                        offsetof(sockaddr_un, sun_path) + 12) == 0,
+                "cannot connect to dsp_service");
+        uint32_t request = 4;
+        send_all(sock_fd, &request, 4);
+        char response[64];
+        alignas(cmsghdr) char control[CMSG_SPACE(16)]{};
+        iovec iov{response, sizeof(response)};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        auto received = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
+        if (received >= 0)
+            for (auto *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                    auto count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                    auto *fds = reinterpret_cast<int *>(CMSG_DATA(c));
+                    for (size_t i = 0; i < count; i++)
+                        descriptors.push_back(fds[i]);
+                }
+        require(received == 4 && std::memcmp(response, "ADSP", 4) == 0 && descriptors.size() == 2 &&
+                    !(msg.msg_flags & MSG_CTRUNC),
+                "unexpected dsp_service handshake");
+        struct stat info{};
+        require(fstat(descriptors[1], &info) == 0 && info.st_size == dma_bytes,
+                "unexpected shared DMA size");
+        void *p = mmap(nullptr, dma_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptors[1],
+                       0x80000000);
+        require(p != MAP_FAILED, "cannot map CDSP DMA buffer");
+        memory = static_cast<uint8_t *>(p);
+        require(get<uint64_t>(memory, 0xa90000) == 0x1614df651d03f542 &&
+                    get<uint64_t>(memory, 0xa90008) == 9,
+                "CDSP protocol header mismatch");
+        require(!(load(ctrl) == 2 && load(ctrl + 4) == 0),
+                "CDSP firmware is stuck at control (2,0,*); reboot required");
+        require(load(work + 24) == 0, "DSP callback is already occupied");
+        saved_code.assign(memory + code_offset, memory + code_offset + code_bytes);
+        saved_payload.assign(memory + payload_offset, memory + payload_offset + payload_bytes);
+        auto zero = [](const uint8_t *b, size_t n) {
+            return std::all_of(b, b + n, [](uint8_t x) { return x == 0; });
+        };
+        require(zero(saved_code.data(), saved_code.size()) || saved_code == code,
+                "callback code page is occupied");
+        require(zero(saved_payload.data(), saved_payload.size()), "payload region is occupied");
+        require(zero(arena(), guest_arena_bytes), "guest arena region is occupied");
+        history(sha256(read_file(artifacts.loader)));
+        std::copy(payload.begin(), payload.end(), memory + payload_offset);
+        std::copy(code.begin(), code.end(), memory + code_offset);
+        fence();
+        installed = true;
+    }
+    GuestTurnTiming run_turn(const std::function<void(uint32_t)> &prepare,
+                             const std::function<void()> &collect, bool clear_featurenn_flag,
+                             double max_wait_ms, double job_timeout_ms) {
+        require(installed && memory && retained.empty(),
+                retained.empty() ? "guest transport not open" : ("guest retained: " + retained));
+        require(sequence != UINT32_MAX, "guest sequence exhausted");
+
+        sigset_t blocked, previous;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGTERM);
+        sigaddset(&blocked, SIGINT);
+        require(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0,
+                "cannot mask signals for guest turn");
+
+        GuestTurnTiming timing;
+        bool claimed = false;
+        bool callback_set = false;
+        bool sent = false;
+        try {
+            const auto t_wait0 = Clock::now();
+            const auto wait_deadline =
+                t_wait0 + std::chrono::duration_cast<Clock::duration>(
+                              std::chrono::duration<double, std::milli>(max_wait_ms));
+            for (;;) {
+                if (load(ctrl) == 1 && load(ctrl + 8) == 1 && load(work + 24) == 0 &&
+                    cas(ctrl + 4, 0, 1)) {
+                    if (load(ctrl) == 1 && load(ctrl + 8) == 1 && load(work + 24) == 0) {
+                        claimed = true;
+                        break;
+                    }
+                    store(ctrl + 4, 0);
+                }
+                if (Clock::now() >= wait_deadline) {
+                    timing.wait_busy_ms =
+                        std::chrono::duration<double, std::milli>(Clock::now() - t_wait0).count();
+                    timing.busy = true;
+                    sigprocmask(SIG_SETMASK, &previous, nullptr);
+                    return timing;
+                }
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+            const auto t_turn0 = Clock::now();
+            timing.wait_busy_ms =
+                std::chrono::duration<double, std::milli>(t_turn0 - t_wait0).count();
+
+            // Drain any stale notifications on dsp_service socket before dispatching.
+            {
+                pollfd p{sock_fd, POLLIN, 0};
+                while (poll(&p, 1, 0) > 0) {
+                    char buf[256];
+                    auto n = recv(sock_fd, buf, sizeof buf, MSG_DONTWAIT);
+                    require(n != 0, "dsp_service disconnected");
+                    if (n < 0) {
+                        require(errno == EAGAIN || errno == EINTR, "dsp_service recv failed");
+                        break;
+                    }
+                    p.revents = 0;
+                }
+            }
+
+            std::memset(arena() + 128, 0, 48);
+            prepare(++sequence);
+            if (clear_featurenn_flag)
+                store(featurenn_loaded_flag, 0);
+            store(work + 24, code_base);
+            callback_set = true;
+            fence();
+            store(ctrl + 8, 4);
+            fence();
+            sent = true;
+            send_all(sock_fd, "work", 4);
+
+            const auto job_deadline =
+                Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                   std::chrono::duration<double, std::milli>(job_timeout_ms));
+            for (unsigned iter = 0;; iter++) {
+                if (exited_all() && (load(ctrl) == 3 || load(ctrl) == 1))
+                    break;
+                if (Clock::now() >= job_deadline) {
+                    retained = "guest job timed out before worker exit";
+                    throw std::runtime_error(retained);
+                }
+                if ((iter & 255u) == 0) {
+                    pollfd p{sock_fd, POLLIN, 0};
+                    while (poll(&p, 1, 0) > 0) {
+                        char buf[256];
+                        auto n = recv(sock_fd, buf, sizeof buf, MSG_DONTWAIT);
+                        require(n != 0, "dsp_service disconnected during guest job");
+                        if (n < 0)
+                            break;
+                        p.revents = 0;
+                    }
+                }
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+            fence();
+            require(!any_errors(), "guest payload worker reported error");
+            collect();
+
+            // Clear callback pointer BEFORE releasing Valve's control lock so subsequent
+            // Valve FeatureNN/op jobs never jump into our callback.
+            store(work + 24, 0);
+            callback_set = false;
+            fence();
+            store(ctrl + 8, 1);
+            store(ctrl + 4, 0);
+            claimed = false;
+
+            const auto rel_deadline = Clock::now() + std::chrono::milliseconds(50);
+            while (load(ctrl) != 1) {
+                if (Clock::now() >= rel_deadline) {
+                    retained = "CDSP did not return to idle state 1 after guest release";
+                    throw std::runtime_error(retained);
+                }
+#if defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            }
+            timing.turn_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - t_turn0).count();
+        } catch (...) {
+            if (!sent) {
+                if (callback_set)
+                    store(work + 24, 0);
+                if (claimed)
+                    store(ctrl + 4, 0);
+            } else if (retained.empty()) {
+                // Job was dispatched and exited; make sure callback & lock are released.
+                if (callback_set)
+                    store(work + 24, 0);
+                if (claimed) {
+                    store(ctrl + 8, 1);
+                    store(ctrl + 4, 0);
+                }
+            }
+            sigprocmask(SIG_SETMASK, &previous, nullptr);
+            throw;
+        }
+        sigprocmask(SIG_SETMASK, &previous, nullptr);
+        return timing;
+    }
+    void close() {
+        if (closed)
+            return;
+        if (memory && installed && retained.empty()) {
+            if (load(work + 24) == 0 && load(ctrl) == 1 && load(ctrl + 4) == 0) {
+                std::copy(saved_code.begin(), saved_code.end(), memory + code_offset);
+                std::copy(saved_payload.begin(), saved_payload.end(), memory + payload_offset);
+                std::memset(arena(), 0, guest_arena_bytes);
+                fence();
+            } else {
+                retained = "CDSP not idle on guest transport close";
+            }
+            installed = false;
+        }
+        if (memory) {
+            munmap(memory, dma_bytes);
+            memory = nullptr;
+        }
+        if (sock_fd >= 0) {
+            ::close(sock_fd);
+            sock_fd = -1;
+        }
+        for (int fd : descriptors)
+            ::close(fd);
+        descriptors.clear();
+        if (lock_fd >= 0) {
+            ::close(lock_fd);
+            lock_fd = -1;
+        }
+        closed = true;
+        require(retained.empty(), "guest transport retained: " + retained);
+    }
+#else
+    void open() { throw std::runtime_error("Frame guest transport requires Linux"); }
+    GuestTurnTiming run_turn(const std::function<void(uint32_t)> &,
+                             const std::function<void()> &, bool, double, double) {
+        throw std::runtime_error("Frame guest transport requires Linux");
+    }
+    void close() { closed = true; }
+#endif
+    Impl(const Artifacts &a, const std::filesystem::path &image) : artifacts(a) {
+        code = load_elf(read_file(a.loader), code_base, code_bytes);
+        payload = load_elf(read_file(image), payload_base, payload_bytes);
+    }
+    ~Impl() {
+        try {
+            close();
+        } catch (const std::exception &e) {
+            std::cerr << "[Hexecutor guest] " << e.what() << '\n';
+        }
+    }
+};
+
+GuestTransport::GuestTransport(const Artifacts &a, const std::filesystem::path &payload)
+    : impl_(std::make_unique<Impl>(a, payload)) {
+    impl_->open();
+}
+GuestTransport::~GuestTransport() = default;
+uint8_t *GuestTransport::arena() const { return impl_->arena(); }
+uint32_t GuestTransport::sequence() const { return impl_->sequence; }
+GuestTurnTiming GuestTransport::run_turn(const std::function<void(uint32_t)> &prepare,
+                                         const std::function<void()> &collect,
+                                         bool clear_featurenn_flag, double max_wait_ms,
+                                         double job_timeout_ms) {
+    return impl_->run_turn(prepare, collect, clear_featurenn_flag, max_wait_ms, job_timeout_ms);
+}
+void GuestTransport::close() { impl_->close(); }
 } // namespace hexecutor::detail
