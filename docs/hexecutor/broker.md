@@ -6,11 +6,11 @@
 
 - Clients connect on a Unix stream socket and send [length-prefixed messages](#wire-protocol-hxb1) with inline input/output bytes. A client opens a `StreamSpec` against a registered graph and can use `submit` with `wait` or `wait_for`, or synchronous `run`. `hello()` returns the daemon's protocol, mode and version; `status()` returns its availability, load and graphs, even while a job runs. The public API is in [broker.hpp](../../hexecutor/include/hexecutor/broker.hpp).
 - The daemon preflights startup `--graph NAME=IMAGE,CONSTANTS` programs, and clients can register HXFG graphs while it runs. [Model slots](#model-slots), [daemon backend](../../hexecutor/host/cpp/session_backend.cpp)
-- One executor runs jobs by earliest deadline, with tracking, interactive and bulk priority used as a tie-breaker. It expires queued jobs before dispatch and can replace an older queued job for a latest-only stream. Graphs run to completion. [Scheduler](../../hexecutor/host/cpp/broker.cpp)
+- One executor runs jobs by earliest deadline, with tracking, interactive and bulk priority used as a tie-breaker. It expires queued jobs before dispatch and can replace an older queued job for a latest-only stream. A queue deadline does not interrupt a running job. Guest mode has a separate execution limit. [Scheduler](../../hexecutor/host/cpp/broker.cpp)
 - A submit is answered at once with `Status::busy` when 64 jobs are queued, 32 from the same client, or 8 on a stream without `latest_only`. A job also ends as `busy` in [guest mode](#guest-mode) when Valve's firmware holds the DSP. Either way it did not run and can be sent again.
 - Admission uses the graph's measured run time, without the time spent opening a session, or the client's `cost_hint_ms`, against the configured utilization limit (default 0.7). A stream with a `period_ms` needs a positive `cost_hint_ms` until its graph has been measured.
 - `hexecutord --socket PATH --reference` serves every job from the portable CPU reference (`tensor_reference.cpp`) and never opens the device; it takes no loader, engine or wake options and refuses the XRService adapters. Use it to develop and check clients away from a headset. It is slow (the EVPR graph takes about 0.8 s a job) and says nothing about DSP numerics or timing.
-- `--idle-close-ms` defaults to 2000. An idle daemon closes the device session, which lets eye tracking resume. Adapter holds keep it open, and so does saved state while a client still uses the graph it belongs to. A disconnect drops that client's queued work, streams and graphs.
+- `--idle-close-ms` defaults to 2000. An idle daemon closes the device session. In exclusive mode this lets eye tracking resume. Adapter holds keep it open, and so does saved state while a client still uses the graph it belongs to. A disconnect drops that client's queued work, streams and graphs.
 - The server never waits for one client. A client that stops half way through a message, or does not read its replies, delays only itself; it is disconnected once 256 MiB of replies are waiting. At most 64 clients can connect.
 - A second daemon on the same socket exits with an error and leaves the first one running.
 
@@ -29,7 +29,7 @@ One session holds at most eight graphs, all resident together. Their programs mu
 A job that fails closes the device session, and closing verifies that the DSP is as the session found it. What happens next depends on that check:
 
 - **The DSP is in order.** The client gets `ErrorCode::device`, and the next job opens a new session. A graph that fails three times in a row is refused until a client registers it again, so one bad model cannot keep interrupting the others.
-- **The DSP could not be verified, or its firmware is stuck.** The daemon refuses all further work with `ErrorCode::device_lost`, and `status()` reports `available = false` with the reason. It never reopens the device by itself, and restarting the daemon does not repair it. [Recover it by hand](operations.md#failure-handling), usually with a reboot.
+- **The DSP could not be verified, or its firmware is stuck.** The daemon refuses all further work with `ErrorCode::device_lost`, and `status()` reports `available = false` with the reason. That process never reopens the device. A new guest daemon can [recover an abandoned session](operations.md#guest-session-recovery) once the workers finish. Stuck firmware requires a headset restart.
 
 `Session` reports the second case by throwing `DeviceLost`, and a job that did not run because the DSP was busy by throwing `BusyError`. A busy job does not close the session or count as a failure.
 
@@ -110,17 +110,17 @@ A model with more weights than the pool has to be split: keep the part with most
 
 ### Sharing the DSP with Valve's firmware
 
-Guest jobs and the jobs XRService posts to the same mailbox take turns through one ownership lock. A job waits up to 2 ms for it (`Artifacts::guest_max_wait_ms`) and otherwise ends as `busy`. Every turn, including one that fails, ends by handing the DSP back idle. The eye tracker has [its own mailbox and hardware thread](memory-layout.md#stock-eye-tracking-thread-and-vtcm) and runs alongside.
+Guest jobs and the jobs XRService posts to the same mailbox take turns through one ownership lock. A job waits up to 2 ms for it (`Artifacts::guest_max_wait_ms`) and otherwise ends as `busy`. The host hands the DSP back after the workers exit, including after an operator error. The eye tracker has [its own mailbox and hardware thread](memory-layout.md#stock-eye-tracking-thread-and-vtcm) and runs alongside.
 
 About 3.4 ms of every job is [a benchmark loop in Valve's firmware](operations.md#firmware-dispatch-finding-2026-11-09) that runs before the engine does, so prefer one larger graph to several small ones.
 
-The engine looks for a stop request before every eighth operator, so a job past its limit ends at the next check. The lock is kept until every worker has left. The daemon reports `device_lost` only if they have not within 5 s of that request (`guest_stop_timeout_ms`), or if the firmware never goes idle. `test_guest_session` covers slow, failed and stuck jobs, `dsp_service` going away, and Valve's own jobs, against a simulated `dsp_service`. None of these faults has been provoked on a headset yet.
+At 40 ms (`guest_job_timeout_ms`) the host asks the engine to stop. The engine checks before every eighth operator. A single long operator can run past the limit. The host keeps the mailbox lock until all three workers exit, even when the firmware reports idle. If they take more than another 5 s (`guest_stop_timeout_ms`) or the firmware stays busy, the daemon reports `device_lost` and leaves the buffer in place.
 
-Killing the daemon with a session open leaves its code in the shared buffer. A new session then refuses to start and says so; restart the headset.
+If the daemon dies, the next guest daemon [checks for an abandoned session](operations.md#guest-session-recovery) before listening for clients. Reconnect, register the graphs again and open new streams. A service restart loses all previous registrations and model state.
 
 ### Frame results, 2026-12-29
 
-Measured with guest engine `9afb65b5…`. The worn run used a daemon from before it could stop slow jobs; the rest was repeated with the current one. Control was `(1,0,1)`, the callback clear and the buffer zero before and after each run. About 9,700 jobs ran and none failed.
+Measured with guest engine `9afb65b5…`. The worn run preceded the slow-job fix. The other checks in the first table used a daemon with that fix. Control was `(1,0,1)`, the callback clear and the buffer zero before and after each run. About 9,700 jobs ran and none failed.
 
 | Check | Result |
 | --- | --- |
@@ -138,7 +138,9 @@ With the headset worn, Valve's eye tracker kept its 90 jobs a second throughout.
 | 15 ms model at 30 Hz | 6.04 ms | 7.27 ms | 8.08 ms |
 | Both a 15 ms model at 30 Hz and a small one at 60 Hz | 6.67 ms | 7.33 ms | 8.56 ms |
 
-Not tested: controller tracking on its stock settings. XRService's controller FeatureNN was switched off for every run here, and [it shares the ownership lock](operations.md#xrservice-controller-featurenn-and-continuous-wakes).
+A separate unworn run at `0d15c12` deliberately exceeded the 40 ms job limit nine times. A transpose job took up to 118.9 ms to stop. The daemon refused the graph after three consecutive failures. The second app got 249 of 249 correct results. Its longest wait rose from 5.5 ms to 365.9 ms during the test, including model loading, then fell to 6.2 ms. After shutdown the control words read `(1,0,1)`, the callback was clear and the checked regions were zero.
+
+Killing the daemon itself has only been tested in [simulation](validation.md#guest-recovery-tests). Stock controller tracking remains untested. XRService's controller FeatureNN was switched off for every run here, and [it shares the ownership lock](operations.md#xrservice-controller-featurenn-and-continuous-wakes).
 
 ## Q16P sessions
 

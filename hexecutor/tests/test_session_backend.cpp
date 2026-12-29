@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // The daemon's model slots and failure policy, with a stand-in for the device.
+#include "detail.hpp"
 #include "session_backend.hpp"
 #include "small_models.hpp"
 #include <cstring>
@@ -308,6 +309,39 @@ void guest() {
     std::filesystem::remove_all(dir);
 }
 
+// The DSP may run one loader per start of the headset, and a restart always allows another.
+void loader_record() {
+    char dir[] = "/tmp/hxrecordXXXXXX";
+    check(mkdtemp(dir));
+    const std::filesystem::path file = std::filesystem::path(dir) / "cache/code-pages.json";
+    const std::string firmware(64, 'f'), a(64, 'a'), b(64, 'b');
+    const std::string entry = "\"" + firmware + ":0x87606000\": \"";
+    const auto refused = [&](const std::string &loader, const std::string &boot,
+                             const std::string &on = std::string(64, 'f')) {
+        try {
+            detail::record_loader(file, on, loader, boot);
+        } catch (const std::exception &e) {
+            check(std::string(e.what()).find("Restart the headset") != std::string::npos);
+            return true;
+        }
+        return false;
+    };
+    const auto text = [&] {
+        std::ifstream in(file);
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    check(!refused(a, "1") && !refused(a, "1") && refused(b, "1") && !refused(a, "1"));
+    check(!refused(b, "2") && refused(a, "2") && refused(a, "2") && !refused(a, "3"));
+    check(!refused(b, "3", std::string(64, 'e')) && refused(b, "3")); // each firmware has its own
+    check(text().find(entry + a + "\"") != std::string::npos);        // as older versions read it
+    // An older version's record does not say when it was made.
+    std::ofstream(file) << "{\n  " << entry << a << "\"\n}";
+    check(refused(b, "4") && refused(b, "4") && !refused(a, "4") && !refused(b, "5"));
+    std::ofstream(file) << "{\n  \"" << firmware; // damaged when the power went
+    check(!refused(a, "6") && refused(b, "6"));
+    std::filesystem::remove_all(dir);
+}
+
 void reference() {
     SessionBackend b({}, {}, open_reference_session);
     const auto slot = add(b, model(1, false, 128, 0, 3));
@@ -327,6 +361,7 @@ int main() {
         failures();
         saved_state();
         guest();
+        loader_record();
         reference();
     } catch (const std::exception &e) {
         std::cerr << "test_session_backend: " << e.what() << '\n';

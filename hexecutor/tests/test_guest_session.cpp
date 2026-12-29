@@ -7,14 +7,17 @@
 #include "session_backend.hpp"
 #include "small_models.hpp"
 #include <atomic>
+#include <csignal>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -25,9 +28,10 @@ using test::model;
 using Clock = std::chrono::steady_clock;
 
 // The service's buffer is mapped at device offset 2 GiB; the stand-in's starts at zero.
-extern "C" void *mmap(void *at, size_t size, int prot, int flags, int fd, off_t offset) noexcept {
-    return reinterpret_cast<void *>(
-        ::syscall(SYS_mmap, at, size, prot, flags, fd, offset == 0x80000000 ? 0 : offset));
+// Interpose only the transport's calls so sanitizers still see the real mappings.
+extern "C" void *__real_mmap(void *, size_t, int, int, int, off_t);
+extern "C" void *__wrap_mmap(void *at, size_t size, int prot, int flags, int fd, off_t offset) {
+    return __real_mmap(at, size, prot, flags, fd, offset == 0x80000000 ? 0 : offset);
 }
 
 namespace {
@@ -47,10 +51,10 @@ struct Behaviour {
 constexpr double never = 1e9;
 class FakeDsp {
   public:
-    std::atomic<int> jobs{0}, told_to_stop{0};
+    std::atomic<int> sent{0}, jobs{0}, told_to_stop{0};
 
     bool start() {
-        buffer_ = int(::syscall(SYS_memfd_create, "dma", 0));
+        buffer_ = int(::syscall(SYS_memfd_create, "dma", 1u /* close on exec */));
         check(buffer_ >= 0 && ::ftruncate(buffer_, dma_bytes) == 0);
         memory_ = static_cast<uint8_t *>(
             ::mmap(nullptr, dma_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buffer_, 0));
@@ -58,7 +62,7 @@ class FakeDsp {
         put<uint64_t>(memory_, 0xa90008, 9);
         store(ctrl, 1);
         store(ctrl + 8, 1);
-        listen_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        listen_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_un at{};
         at.sun_family = AF_UNIX;
         std::memcpy(at.sun_path + 1, "dsp_service", 11);
@@ -67,7 +71,7 @@ class FakeDsp {
             return false;
         check(::listen(listen_, 8) == 0);
         std::thread([this] {
-            for (int fd; (fd = ::accept(listen_, nullptr, nullptr)) >= 0;)
+            for (int fd; (fd = ::accept4(listen_, nullptr, nullptr, SOCK_CLOEXEC)) >= 0;)
                 std::thread([this, fd] { serve(fd); }).detach();
         }).detach();
         return true;
@@ -86,13 +90,18 @@ class FakeDsp {
         store(ctrl, 2);
         return std::thread([this, ms] {
             sleep_ms(ms);
+            if (load(ctrl) != 2 || load(ctrl + 4) != 1 || load(ctrl + 8) != 8)
+                let_go_early_ = true;
             store(ctrl, 1);
             store(ctrl + 8, 1);
             store(ctrl + 4, 0);
         });
     }
     // The DSP is as it was at the start, and was never let go of while a job's workers still ran.
-    bool untouched() const {
+    bool untouched() {
+        // The transport observes completion through a second mapping of the same memfd.
+        // Synchronize inspection of this mapping with every simulated worker's final writes.
+        std::lock_guard<std::mutex> guard(results_);
         const auto zero = [&](size_t at, size_t n) {
             return std::all_of(memory_ + at, memory_ + at + n, [](uint8_t v) { return !v; });
         };
@@ -100,15 +109,17 @@ class FakeDsp {
                load(work + 24) == 0 && zero(code_offset, code_bytes) &&
                zero(payload_offset, payload_bytes) && zero(guest_arena_offset, guest_arena_bytes);
     }
+    uint32_t load(size_t at) const { return __atomic_load_n(word(at), __ATOMIC_SEQ_CST); }
+    void store(size_t at, uint32_t v) { __atomic_store_n(word(at), v, __ATOMIC_SEQ_CST); }
 
   private:
     uint32_t *word(size_t at) const { return reinterpret_cast<uint32_t *>(memory_ + at); }
-    uint32_t load(size_t at) const { return __atomic_load_n(word(at), __ATOMIC_SEQ_CST); }
-    void store(size_t at, uint32_t v) { __atomic_store_n(word(at), v, __ATOMIC_SEQ_CST); }
     void serve(int fd) {
         uint32_t request = 0;
-        if (::recv(fd, &request, 4, MSG_WAITALL) != 4)
+        if (::recv(fd, &request, 4, MSG_WAITALL) != 4) {
+            ::close(fd);
             return;
+        }
         int fds[2] = {::open("/dev/null", O_RDWR), buffer_};
         alignas(cmsghdr) char control[CMSG_SPACE(sizeof fds)]{};
         char text[] = "ADSP";
@@ -124,6 +135,7 @@ class FakeDsp {
         c->cmsg_len = CMSG_LEN(sizeof fds);
         std::memcpy(CMSG_DATA(c), fds, sizeof fds);
         ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        ::close(fds[0]);
         while (::recv(fd, text, 4, MSG_WAITALL) == 4)
             if (load(work + 24) == code_base)
                 job(fd);
@@ -135,6 +147,7 @@ class FakeDsp {
             std::lock_guard<std::mutex> lock(mutex_);
             b = behaviour_;
         }
+        sent++;
         if (b.hang_up)
             ::shutdown(fd, SHUT_RDWR);
         if (!b.wakes)
@@ -157,6 +170,8 @@ class FakeDsp {
             store(ctrl, 1);
             store(ctrl + 8, 1);
         });
+        for (size_t t = 0; t < 3; t++)
+            store(service + 3616 + t * 4, sequence); // the workers sign in
         uint32_t error = b.error;
         for (double end = b.run_ms; elapsed() < end; sleep_ms(0.1)) {
             if (load(ctrl + 4) != 1 || load(work + 24) != code_base)
@@ -167,6 +182,7 @@ class FakeDsp {
                 end = std::min(end, elapsed() + b.stop_ms);
             }
         }
+        std::lock_guard<std::mutex> guard(results_);
         HxSessionConfig config;
         std::memcpy(&config, memory_ + service + 4096, sizeof config);
         const auto &g = config.graph[graph];
@@ -188,7 +204,7 @@ class FakeDsp {
     int buffer_ = -1, listen_ = -1;
     uint8_t *memory_ = nullptr;
     std::atomic<bool> let_go_early_{false};
-    std::mutex mutex_;
+    std::mutex mutex_, results_;
     Behaviour behaviour_;
 };
 
@@ -326,7 +342,8 @@ void valve_at_close(Daemon &d) {
     valve.join();
     check(d.available() && d.dsp.untouched());
 }
-// Only a job that cannot be stopped takes the DSP down with it.
+// Only a job that cannot be stopped takes the DSP down with it, and only until it does end and the
+// daemon is started again.
 void stuck_job(Daemon &d) {
     Behaviour b;
     b.run_ms = 400;
@@ -336,14 +353,197 @@ void stuck_job(Daemon &d) {
     check(d.good.fails("reboot") == ErrorCode::device_lost);
     sleep_ms(500);
 }
+// A daemon in a process of its own, killed when this goes out of scope. It has one app, which runs a
+// job when told to.
+class Victim {
+  public:
+    explicit Victim(const std::filesystem::path &dir) {
+        int ends[2];
+        check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) == 0);
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            ::dup2(ends[1], 0);
+            ::execl("/proc/self/exe", "test_guest_session", "victim", dir.c_str(), nullptr);
+            ::_exit(127);
+        }
+        ::close(ends[1]);
+        talk_ = ends[0];
+        char ready = 0;
+        check(pid_ > 0 && ::read(talk_, &ready, 1) == 1);
+    }
+    ~Victim() {
+        ::kill(pid_, SIGKILL);
+        ::waitpid(pid_, nullptr, 0);
+        ::close(talk_);
+    }
+    void send_job() { check(::write(talk_, "j", 1) == 1); }
+    static int run(Artifacts a) {
+        a.guest_job_timeout_ms = 10000; // whoever comes after it has to stop its job
+        SessionBackend backend({}, a, open_device_session, broker::Mode::guest);
+        const auto m = model(1);
+        App app{backend, backend.register_graph(m.image, m.constants, {broker::Use::others}).slot};
+        app.run();
+        for (char c = 'r'; ::write(0, &c, 1) == 1 && ::read(0, &c, 1) == 1;)
+            app.run();
+        return 0;
+    }
+
+  private:
+    pid_t pid_ = -1;
+    int talk_ = -1;
+};
+
+Artifacts artifacts(const std::filesystem::path &d) {
+    Artifacts a;
+    a.guest_mode = true;
+    a.guest_job_timeout_ms = 20;
+    a.guest_stop_timeout_ms = 100;
+    a.loader = a.firmware = d / "loader.elf";
+    a.bootstrap = d / "bootstrap.elf";
+    a.engine = d / "engine.elf";
+    a.firmware_sha256 = sha256(read_file(a.firmware));
+    return a;
+}
+
+std::vector<std::pair<const char *, std::function<void()>>>
+all_cases(FakeDsp &dsp, const Artifacts &a, const std::filesystem::path &dir) {
+    const auto daemon = [&](void (*run)(Daemon &)) {
+        return [&, run] {
+            Daemon d(dsp, a);
+            run(d);
+            d.carries_on();
+        };
+    };
+    // The daemon is killed while idle, or with a job on the DSP...
+    const auto kill_idle = [&] {
+        dsp.next({});
+        Victim v(dir);
+    };
+    const auto kill_during = [&](const Behaviour &b) {
+        dsp.next({});
+        Victim v(dir);
+        dsp.next(b);
+        const int before = dsp.sent;
+        v.send_job();
+        for (int i = 0; dsp.sent == before; i++, sleep_ms(0.1))
+            check(i < 50000);
+    };
+    // ...and the next one frees the DSP, cleans up and carries on, or says why it cannot.
+    const auto next_works = [&] { Daemon(dsp, a).carries_on(); };
+    const auto next_refuses = [&](const std::string &why) {
+        try {
+            Daemon d(dsp, a);
+        } catch (const std::exception &e) {
+            if (std::string(e.what()).find(why) == std::string::npos)
+                throw;
+            return;
+        }
+        throw std::runtime_error("the next daemon should have refused");
+    };
+    Behaviour unseen;
+    unseen.wakes = false;
+    return {
+        {"slow_job", daemon(slow_job)},
+        {"failed_job", daemon(failed_job)},
+        {"service_restart", daemon(service_restart)},
+        {"service_gone", daemon(service_gone)},
+        {"valve_busy", daemon(valve_busy)},
+        {"valve_at_close", daemon(valve_at_close)},
+        {"stuck_job",
+         [=, &dsp, &a] {
+             {
+                 Daemon d(dsp, a);
+                 stuck_job(d);
+             }
+             next_works();
+         }},
+        {"killed_idle", [=] { kill_idle(), next_works(); }},
+        {"killed_in_job", [=] { kill_during({300}), next_works(); }},
+        {"recover_before_first_client",
+         [=, &dsp, &a] {
+             kill_during({2000});
+             check(dsp.load(guest_lock_offset) == guest_lock_cookie);
+             GuestTransport::recover(a);
+             check(dsp.untouched());
+             GuestTransport::recover(a);
+             check(dsp.untouched());
+             next_works();
+         }},
+        // The firmware reports itself idle long before this one has stopped.
+        {"killed_in_slow_operator", [=] { kill_during({300, 120}), next_works(); }},
+        {"killed_in_stuck_job",
+         [=] {
+             kill_during({500, never});
+             next_refuses("still running");
+             sleep_ms(500);
+             next_works();
+         }},
+        {"killed_then_job_ends", [=] { kill_during({1}), sleep_ms(80), next_works(); }},
+        {"killed_before_dsp_woke", [=] { kill_during(unseen), next_works(); }},
+        {"killed_before_sending",
+         [=, &dsp] {
+             kill_idle();
+             dsp.store(ctrl + 4, 1);
+             dsp.store(work + 24, code_base);
+             next_works();
+         }},
+        {"killed_with_lock",
+         [=, &dsp] {
+             kill_idle();
+             dsp.store(ctrl + 4, 1);
+             dsp.store(guest_lock_offset, guest_lock_cookie);
+             next_works();
+         }},
+        {"unexpected_command",
+         [=, &dsp] {
+             kill_idle();
+             dsp.store(ctrl + 4, 1);
+             dsp.store(ctrl + 8, 8);
+             dsp.store(work + 24, code_base);
+             next_refuses("unexpected DSP ownership");
+             check(dsp.load(ctrl + 4) == 1 && dsp.load(ctrl + 8) == 8 &&
+                   dsp.load(work + 24) == code_base && dsp.load(guest_arena_offset + 3840) == 0);
+             dsp.store(work + 24, 0);
+             dsp.store(ctrl + 8, 1);
+             dsp.store(ctrl + 4, 0);
+             next_works();
+         }},
+        {"unknown_lock",
+         [=, &dsp] {
+             kill_idle();
+             dsp.store(ctrl + 4, 1);
+             next_refuses("DSP is busy");
+             check(dsp.load(ctrl + 4) == 1 && dsp.load(payload_offset) != 0);
+             dsp.store(ctrl + 4, 0);
+             next_works();
+         }},
+        {"killed_beside_valve",
+         [=, &dsp] {
+             kill_idle();
+             auto valve = dsp.valve_job(60);
+             next_works();
+             valve.join();
+         }},
+        {"other_leftovers", // not a guest session's, so they stay
+         [=, &dsp] {
+             dsp.store(payload_offset + 64, 1);
+             next_refuses("is in use");
+             check(dsp.load(payload_offset + 64) == 1);
+             dsp.store(payload_offset + 64, 0);
+             next_works();
+         }},
+    };
+}
 } // namespace
 
-// usage: test_guest_session [CASE]
+// usage: test_guest_session [CASE]. It starts itself as "test_guest_session victim DIR".
 int main(int argc, char **argv) {
+    if (argc == 3 && !std::strcmp(argv[1], "victim"))
+        return Victim::run(artifacts(argv[2]));
     char dir[] = "/tmp/hxguestXXXXXX";
     std::string current = "start";
     try {
-        FakeDsp dsp;
+        static FakeDsp dsp; // the service threads live until _exit
         if (!dsp.start()) {
             std::cout << "test_guest_session: skipped, dsp_service is already running\n";
             return 77;
@@ -351,29 +551,19 @@ int main(int argc, char **argv) {
         check(mkdtemp(dir));
         ::setenv("HOME", dir, 1);
         const std::filesystem::path d = dir;
-        Artifacts a;
-        a.guest_mode = true;
-        a.guest_job_timeout_ms = 20;
-        a.guest_stop_timeout_ms = 100;
-        a.loader = elf(d / "loader.elf", code_base, "loader");
-        a.bootstrap = elf(d / "bootstrap.elf", payload_base, "HXGBOOT1");
-        a.engine = elf(d / "engine.elf", 0x88a28000, "HXTENG01 HXGUEST1 HXTPART3");
-        a.firmware = a.loader;
-        a.firmware_sha256 = sha256(read_file(a.firmware));
-        const std::pair<const char *, void (*)(Daemon &)> cases[] = {
-            {"slow_job", slow_job},     {"failed_job", failed_job},
-            {"service_restart", service_restart}, {"service_gone", service_gone},
-            {"valve_busy", valve_busy}, {"valve_at_close", valve_at_close},
-            {"stuck_job", stuck_job}};
-        for (auto &[name, run] : cases) {
+        elf(d / "loader.elf", code_base, "loader");
+        elf(d / "bootstrap.elf", payload_base, "HXGBOOT1");
+        elf(d / "engine.elf", 0x88a28000, "HXTENG01 HXGUEST1 HXTPART3");
+        const auto a = artifacts(d);
+        bool ran = false;
+        for (auto &[name, run] : all_cases(dsp, a, d)) {
             if (argc > 1 && std::string(argv[1]) != name)
                 continue;
             current = name;
-            Daemon daemon(dsp, a);
-            run(daemon);
-            if (run != stuck_job) // last: it leaves the DSP as a real one would be, until a restart
-                daemon.carries_on();
+            run();
+            ran = true;
         }
+        require(ran, "unknown guest session test case");
         std::filesystem::remove_all(d);
     } catch (const std::exception &e) {
         std::cerr << "test_guest_session: " << current << ": " << e.what() << '\n';

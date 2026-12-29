@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -29,8 +30,64 @@
 namespace hexecutor::detail {
 using Clock = std::chrono::steady_clock;
 [[maybe_unused]] static void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+void record_loader(const std::filesystem::path &record, const std::string &firmware_sha256,
+                   const std::string &loader_sha256, const std::string &boot_id) {
+    // The offline tools share this flat JSON object of strings. A read error must not look like
+    // a first boot with an empty history.
+    std::string old;
+    if (std::filesystem::exists(record)) {
+        const auto bytes = read_file(record);
+        old.assign(bytes.begin(), bytes.end());
+    }
+    std::vector<std::string> strings;
+    for (size_t at = 0, end = 0; (at = old.find('"', at)) != std::string::npos &&
+                                 (end = old.find('"', at + 1)) != std::string::npos;
+         at = end + 1)
+        strings.push_back(old.substr(at + 1, end - at - 1));
+    std::map<std::string, std::string> entries;
+    for (size_t i = 0; i + 1 < strings.size(); i += 2)
+        entries[strings[i]] = strings[i + 1];
+
+    // Older versions did not note the boot. Theirs counts as this one, so that one restart is enough.
+    const std::string page = firmware_sha256 + ":0x87606000";
+    auto &loader = entries[page], &boot = entries[page + ":boot"];
+    const bool ran_another =
+        !loader.empty() && loader != loader_sha256 && (boot.empty() || boot == boot_id);
+    if (!ran_another)
+        loader = loader_sha256;
+    boot = boot_id;
+    std::string text;
+    for (auto &[key, value] : entries)
+        text += (text.empty() ? "{\n  \"" : ",\n  \"") + key + "\": \"" + value + "\"";
+    text += "\n}\n";
+    if (text != old) {
+        std::filesystem::create_directories(record.parent_path());
+        const std::filesystem::path next = record.string() + ".new";
+        std::ofstream out(next);
+        require(bool(out << text << std::flush), "cannot save which loader the DSP runs");
+        out.close();
+        require(bool(out), "cannot close the loader history file");
+        std::filesystem::rename(next, record);
+    }
+    require(!ran_another, "the DSP has run another version's loader since the headset started. "
+                          "Restart the headset to use this version");
+}
+#ifdef __linux__
+// For the loader about to be installed, while the session's lock file is held.
+static void check_loader(const Artifacts &artifacts, const std::string &digest) {
+    const char *home = std::getenv("HOME");
+    require(home, "HOME is needed to note which loader the DSP runs");
+    std::string boot_id;
+    require(bool(std::ifstream("/proc/sys/kernel/random/boot_id") >> boot_id),
+            "cannot read the boot ID");
+    record_loader(std::filesystem::path(home) / ".cache/depth-model/code-pages.json",
+                  artifacts.firmware_sha256, digest, boot_id);
+}
+#endif
 struct Transport::Impl {
     Artifacts artifacts;
+    std::string loader_digest;
     Bytes code, payload, saved_code, saved_payload, saved_work;
     std::vector<unsigned> workers{0, 1, 2};
     uint32_t sequence = 0;
@@ -290,33 +347,6 @@ struct Transport::Impl {
         }
         eye_stopped = false;
     }
-    void history(const std::string &digest) {
-        const char *home = std::getenv("HOME");
-        require(home, "HOME required for code-page history");
-        auto path = std::filesystem::path(home) / ".cache/depth-model/code-pages.json";
-        std::string text = "{}";
-        if (std::filesystem::exists(path)) {
-            auto b = read_file(path);
-            text.assign(b.begin(), b.end());
-        }
-        std::string key = artifacts.firmware_sha256 + ":0x87606000";
-        auto at = text.find('"' + key + '"');
-        if (at != std::string::npos) {
-            auto colon = text.find(':', at + key.size() + 2), quote = text.find('"', colon + 1);
-            require(colon != std::string::npos && quote != std::string::npos &&
-                        text.substr(quote + 1, 64) == digest,
-                    "loader page previously ran a different image");
-            return;
-        }
-        auto end = text.rfind('}');
-        require(end != std::string::npos, "invalid code-page history");
-        bool empty = text.find('"') == std::string::npos;
-        text.insert(end,
-                    (empty ? "" : ",") + std::string("\n  \"") + key + "\": \"" + digest + "\"\n");
-        std::filesystem::create_directories(path.parent_path());
-        std::ofstream out(path);
-        require(bool(out << text), "cannot save loader history");
-    }
     void open() {
         verify_file(artifacts.firmware, artifacts.firmware_sha256);
         lock = ::open("/tmp/depth-model-cdsp.lock", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
@@ -414,7 +444,7 @@ struct Transport::Impl {
                 "callback code page is occupied");
         require(zero(saved_payload.data(), saved_payload.size()), "payload region is occupied");
         require(zero(arena(), arena_bytes), "dedicated arena is occupied");
-        history(sha256(read_file(artifacts.loader)));
+        check_loader(artifacts, loader_digest);
         saved_work.assign(memory + work, memory + work + 32);
         std::copy(payload.begin(), payload.end(), memory + payload_offset);
         std::copy(code.begin(), code.end(), memory + code_offset);
@@ -564,7 +594,9 @@ struct Transport::Impl {
     }
 #endif
     Impl(const Artifacts &a, const std::filesystem::path &image, bool fourth) : artifacts(a) {
-        code = load_elf(read_file(a.loader), code_base, code_bytes);
+        const auto loader = read_file(a.loader);
+        loader_digest = sha256(loader);
+        code = load_elf(loader, code_base, code_bytes);
         payload = load_elf(read_file(image), payload_base, payload_bytes);
         if (fourth)
             workers.push_back(5);
@@ -984,6 +1016,7 @@ std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &artifa
 // ---------------------------------------------------------------- GuestTransport
 struct GuestTransport::Impl {
     Artifacts artifacts;
+    std::string loader_digest;
     Bytes code, payload, saved_code, saved_payload;
     uint8_t *memory = nullptr;
     int lock_fd = -1, sock_fd = -1;
@@ -1049,8 +1082,10 @@ struct GuestTransport::Impl {
         };
         for (;;) {
             if (idle() && cas(ctrl + 4, 0, 1)) {
-                if (idle())
+                if (idle()) {
+                    store(guest_lock_offset, guest_lock_cookie);
                     return true;
+                }
                 store(ctrl + 4, 0);
             }
             if (Clock::now() >= until)
@@ -1065,6 +1100,7 @@ struct GuestTransport::Impl {
         store(work + 24, 0);
         fence();
         store(ctrl + 8, 1);
+        store(guest_lock_offset, 0);
         store(ctrl + 4, 0);
         const auto deadline = Clock::now() + std::chrono::seconds(1);
         while (load(ctrl) != 1 && load(ctrl + 4) == 0) {
@@ -1147,34 +1183,76 @@ struct GuestTransport::Impl {
             size -= size_t(n);
         }
     }
-    void history(const std::string &digest) {
-        const char *home = std::getenv("HOME");
-        require(home, "HOME required for code-page history");
-        auto path = std::filesystem::path(home) / ".cache/depth-model/code-pages.json";
-        std::string text = "{}";
-        if (std::filesystem::exists(path)) {
-            auto b = read_file(path);
-            text.assign(b.begin(), b.end());
-        }
-        std::string key = artifacts.firmware_sha256 + ":0x87606000";
-        auto at = text.find('"' + key + '"');
-        if (at != std::string::npos) {
-            auto colon = text.find(':', at + key.size() + 2), quote = text.find('"', colon + 1);
-            require(colon != std::string::npos && quote != std::string::npos &&
-                        text.substr(quote + 1, 64) == digest,
-                    "loader page previously ran a different image");
-            return;
-        }
-        auto end = text.rfind('}');
-        require(end != std::string::npos, "invalid code-page history");
-        bool empty = text.find('"') == std::string::npos;
-        text.insert(end,
-                    (empty ? "" : ",") + std::string("\n  \"") + key + "\": \"" + digest + "\"\n");
-        std::filesystem::create_directories(path.parent_path());
-        std::ofstream out(path);
-        require(bool(out << text), "cannot save loader history");
+    // Put the buffer back as it was and let go of the lock. The bootstrap goes last, because
+    // recover() knows a killed session by it.
+    void restore() {
+        // Preserve the ownership marker during the multi-megabyte clear.
+        std::memset(arena(), 0, guest_lock_offset - guest_arena_offset);
+        constexpr size_t after = guest_lock_offset + sizeof(guest_lock_cookie);
+        std::memset(memory + after, 0, dma_bytes - after);
+        std::copy(saved_code.begin(), saved_code.end(), memory + code_offset);
+        fence();
+        std::copy(saved_payload.begin(), saved_payload.end(), memory + payload_offset);
+        fence();
+        store(guest_lock_offset, 0);
+        store(ctrl + 4, 0);
     }
-    void open() {
+    // The last session's process was killed with a job on the DSP. Tell it to stop, and wait until
+    // its workers have left or it is clear that none ever started.
+    void end_abandoned_job() {
+        sequence = load(guest_arena_offset + 8);
+        store(guest_arena_offset + 3840, 1);
+        if (load(ctrl) == 1 && load(ctrl + 8) == 4)
+            store(ctrl + 8, 1); // not picked up yet, so withdraw it
+        // Workers sign in as they enter the bootstrap, a few milliseconds after a job is sent.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto signed_in = [&] {
+            for (unsigned tid = 0; tid < 3; tid++)
+                if (load(guest_arena_offset + 3616 + tid * 4) == sequence)
+                    return true;
+            return false;
+        };
+        const auto last = Clock::now() + from_ms(artifacts.guest_stop_timeout_ms);
+        while (!exited_all() && (load(ctrl) != 1 || signed_in())) {
+            require(Clock::now() < last, "a job of a killed DSP session is still running. If this "
+                                         "does not pass, restart the headset");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        fence();
+    }
+    // Clean up after a guest session whose process was killed. Our lock file is free, so nothing
+    // more can come from it. Other leftovers are not ours to judge, and open() refuses them.
+    void recover() {
+        const Bytes left(memory + payload_offset, memory + payload_offset + payload_bytes);
+        const std::string bootstrap = "HXGBOOT1";
+        if (std::search(left.begin(), left.end(), bootstrap.begin(), bootstrap.end()) == left.end())
+            return;
+        std::cerr << "[Hexecutor guest] the last session was killed; cleaning up after it\n";
+        saved_code.assign(code_bytes, 0);
+        saved_payload.assign(payload_bytes, 0);
+        if (load(work + 24) == code_base) {
+            // Older daemons also installed this callback, before there was a lock marker.
+            require(load(ctrl + 4) == 1 && (load(ctrl + 8) == 1 || load(ctrl + 8) == 4),
+                    "unexpected DSP ownership with a guest callback. Restart the headset");
+            end_abandoned_job();
+            hand_back();
+        }
+        // A crash during prepare or close can leave the lock set without a callback. Only
+        // inherit a marked guest lock. An idle mailbox alone cannot identify its owner.
+        if (load(guest_lock_offset) == guest_lock_cookie) {
+            require(load(ctrl + 4) == 1 && load(ctrl) == 1 && load(work + 24) == 0 &&
+                        (load(ctrl + 8) == 1 || load(ctrl + 8) == 4),
+                    "unexpected DSP state with a guest lock. Restart the headset");
+            store(ctrl + 8, 1);
+        } else {
+            require(claim(Clock::now() + std::chrono::seconds(2)),
+                    "the DSP is busy after a session was killed. If this persists, restart the headset");
+        }
+        restore();
+        sequence = 0;
+    }
+    // Become the only session of ours, with dsp_service's buffer mapped and free of old leftovers.
+    void attach() {
         verify_file(artifacts.firmware, artifacts.firmware_sha256);
         lock_fd = ::open("/tmp/depth-model-cdsp.lock", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
         require(lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) == 0,
@@ -1228,6 +1306,10 @@ struct GuestTransport::Impl {
                 throw DeviceLost("the DSP firmware is stuck at control (2,0,*)");
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        recover();
+    }
+    void open() {
+        attach();
         const auto require_unused = [](bool unused, const char *what) {
             require(unused, std::string(what) + " is in use, by another DSP session or one that was "
                                                 "killed. If none is running, restart the headset");
@@ -1242,7 +1324,7 @@ struct GuestTransport::Impl {
                        "the callback code page");
         require_unused(zero(saved_payload.data(), saved_payload.size()), "the payload region");
         require_unused(zero(arena(), guest_arena_bytes), "the guest memory region");
-        history(sha256(read_file(artifacts.loader)));
+        check_loader(artifacts, loader_digest);
         std::copy(payload.begin(), payload.end(), memory + payload_offset);
         std::copy(code.begin(), code.end(), memory + code_offset);
         fence();
@@ -1301,15 +1383,10 @@ struct GuestTransport::Impl {
             return;
         if (memory && installed && retained.empty()) {
             // Every job of ours has been handed back, but Valve may be running one of its own.
-            if (claim(Clock::now() + std::chrono::seconds(2))) {
-                std::copy(saved_code.begin(), saved_code.end(), memory + code_offset);
-                std::copy(saved_payload.begin(), saved_payload.end(), memory + payload_offset);
-                std::memset(arena(), 0, guest_arena_bytes);
-                fence();
-                store(ctrl + 4, 0);
-            } else {
+            if (claim(Clock::now() + std::chrono::seconds(2)))
+                restore();
+            else
                 retained = "CDSP not idle on guest transport close";
-            }
             installed = false;
         }
         if (memory) {
@@ -1339,7 +1416,9 @@ struct GuestTransport::Impl {
     void close() { closed = true; }
 #endif
     Impl(const Artifacts &a, const std::filesystem::path &image) : artifacts(a) {
-        code = load_elf(read_file(a.loader), code_base, code_bytes);
+        const auto loader = read_file(a.loader);
+        loader_digest = sha256(loader);
+        code = load_elf(loader, code_base, code_bytes);
         payload = load_elf(read_file(image), payload_base, payload_bytes);
     }
     ~Impl() {
@@ -1356,6 +1435,13 @@ GuestTransport::GuestTransport(const Artifacts &a, const std::filesystem::path &
     impl_->open();
 }
 GuestTransport::~GuestTransport() = default;
+void GuestTransport::recover([[maybe_unused]] const Artifacts &a) {
+#ifdef __linux__
+    Impl session(a, a.bootstrap);
+    session.attach();
+    session.close();
+#endif
+}
 uint8_t *GuestTransport::arena() const { return impl_->arena(); }
 uint32_t GuestTransport::sequence() const { return impl_->sequence; }
 GuestTurnTiming GuestTransport::run_turn(const std::function<void(uint32_t)> &prepare,

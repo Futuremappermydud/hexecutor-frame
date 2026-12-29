@@ -28,6 +28,8 @@ constexpr uint32_t arena_bytes = 0x800000, dma_bytes = 0x2000000;
 // Safe tail of the dsp_service DMA buffer past FeatureNN worker 2 (0x1522000..0x1a22000)
 // and eye tracking (0x1522000..0x1648000). 5.867 MiB available with no kernel module.
 constexpr uint32_t guest_arena_offset = 0x1a22000, guest_arena_bytes = dma_bytes - guest_arena_offset;
+// Host-only cache line between the guest stage counters (3844/3848) and session config (4096).
+constexpr uint32_t guest_lock_offset = guest_arena_offset + 3968, guest_lock_cookie = 0x4c475848;
 constexpr uint32_t featurenn_loaded_flag = work + 0x14; // 0xf0b12014 on DSP
 constexpr uint32_t code_base = 0x87606000, payload_base = 0x87610000;
 constexpr uint32_t code_offset = code_base - 0x87000000, payload_offset = payload_base - 0x87000000;
@@ -64,6 +66,10 @@ class Transport {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+// Notes in `record` that the DSP runs this loader. Throws if it has run another one since the headset
+// started: the loader's page is entered before its own code can drop stale instructions.
+void record_loader(const std::filesystem::path &record, const std::string &firmware_sha256,
+                   const std::string &loader_sha256, const std::string &boot_id);
 void verify_chunk_map(const Artifacts &, bool *restored = nullptr);
 std::unique_ptr<Transport> open_verified_qnn16_transport(const Artifacts &, bool fourth_worker,
                                                         bool &restored);
@@ -85,6 +91,9 @@ class GuestTransport {
   public:
     GuestTransport(const Artifacts &, const std::filesystem::path &payload);
     ~GuestTransport();
+    // If the last guest session was killed, frees the DSP and clears what it left there. Opening a
+    // session does the same; this is for when none is about to start.
+    static void recover(const Artifacts &);
     uint8_t *arena() const;
     size_t arena_size() const { return guest_arena_bytes; }
     uint32_t sequence() const;

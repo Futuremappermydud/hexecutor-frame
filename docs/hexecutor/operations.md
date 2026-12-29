@@ -28,6 +28,10 @@ The language-model client has a different memory-size requirement. Loading its l
 
 ## Session lifecycle
 
+[Guest mode](broker.md#guest-mode) leaves eye tracking running and borrows the mailbox for one job at a time. Both native transports use `/tmp/depth-model-cdsp.lock` to exclude other Hexecutor hosts. They record the loader digest and Linux boot ID for each firmware and code page in `~/.cache/depth-model/code-pages.json`. A different loader can run only after a headset restart because the DSP may still have the old instructions cached. A legacy entry without a boot ID counts as current on first use. Keep the file across upgrades.
+
+### Exclusive sessions
+
 The host acquires exclusive DSP access, checks service/eye state, verifies memory ownership and package identity, installs loader/payload state, then enters the guarded session. During a run, work publication and completion are explicit. Normal shutdown drains active work, restores borrowed state, clears callback registration, and resumes the eye client only when restoration is safe.
 
 QNN16 keeps the transport lock and the eye pause from the chunk-map probe through inference startup. After the probe completes and the firmware returns to idle, the host withdraws its callback, clears the probe arena, and installs the inference bootstrap under the same lock. The standalone chunk-map probe still closes and restores the eye client when it finishes.
@@ -37,6 +41,18 @@ Changing the payload requires instruction-cache maintenance. The fixed loader im
 Keep `dsp_service` alive. One custom inference client runs at a time. Ordinary sessions pause eye tracking; only the broker's Gazenet adapter may keep the eye client running while serving or explicitly yielding its stock requests. A depth worker and the chat client cannot claim the same DSP resources concurrently.
 
 ## Failure handling
+
+### Guest session recovery
+
+On startup and again when opening a guest session, the host verifies the firmware, takes the host lock and checks the shared buffer for the `HXGBOOT1` bootstrap. If the previous guest process died, recovery proceeds as follows.
+
+1. If the guest callback is installed, request cancellation and withdraw a pending command. Allow 100 ms for a dispatch in progress to reach the bootstrap. If a worker signed in for this sequence, wait for all three exit markers. [Firmware idle alone does not prove completion](#firmware-dispatch-finding-2026-11-09).
+2. Clear the callback before releasing the mailbox. With no callback, an abandoned guest lock carries a host marker at guest arena offset 3968. For an unmarked lock the host waits up to two seconds to acquire it normally. It never takes a lock based on elapsed time alone.
+3. Under the mailbox lock, clear the guest arena, loader and bootstrap, then release the lock. A subsequent job opens a fresh session.
+
+If workers remain active, ownership is unclear or the buffer contains unrecognized code, the host refuses to reuse it. Check `journalctl -u hexecutord.service -b` for the reason. Startup logs a failed attempt and session open retries it, so a listening socket alone does not verify recovery. Restart the headset if the fault persists. Do not clear the callback, history or lock by hand.
+
+### Exclusive session diagnostics
 
 `hexecutor/benchmarks/depth_state.py` inspects service/worker state. `hexecutor/benchmarks/chunk_map.py` checks owned memory. Preserve the reports when a worker times out or cleanup fails. A zero process exit code, an old JSON file, or restored output buffers alone does not prove the DSP session exited cleanly.
 

@@ -47,7 +47,8 @@ curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/m
 | `does not support this SteamVR version's DSP firmware` | SteamVR has different DSP firmware from the one this release was tested with. Wait for a newer Hexecutor release. Nothing was changed. |
 | `the system partition may be read-only` | The installer writes to `/opt` and `/etc`. Make them writable, then try again. |
 | The service is stopped | Run `journalctl -u hexecutord.service -b` to see why. |
-| Apps or the journal say the DSP needs recovery, or to restart the headset | Restart the headset. Restarting only the service does not help. |
+| The guest daemon crashed | The service restarts automatically and [checks for an abandoned session](operations.md#guest-session-recovery). Reopen the app. If recovery keeps failing, restart the headset. |
+| The DSP has run another version’s loader, or the firmware is stuck | Restart the headset. A service restart cannot clear the DSP instruction cache or reset stuck firmware. |
 | Hexecutor is missing after a system update | Run the install command again. |
 
 ## For app developers
@@ -56,7 +57,7 @@ Apps running as `steamos` reach the service at `/run/hexecutor/hexecutord.sock`;
 
 ExecuTorch apps must link the Hexecutor delegate library (`HexecutorBackend`) and supply their own `.pte` model. When the socket is present, the delegate registers the model's graph with the service. `HEXECUTOR_ET_REFERENCE=1` selects the CPU reference, and direct sessions still work with explicit `HEXECUTOR_*` artifact paths when there is no socket.
 
-The service starts with no graphs and opens the DSP when an app submits work. Up to eight graphs share one session. Identical graphs are stored once, and an app's graphs are released when it disconnects.
+The guest service checks for a previous session at startup. It starts with no graphs and opens an inference session when an app submits work. Up to eight graphs share one session. Identical graphs are stored once, and unused graphs can be evicted after an app disconnects. See the [HXB1 wire protocol](broker.md#wire-protocol-hxb1) for clients that connect directly.
 
 ## Kernel-module version
 

@@ -3,6 +3,7 @@
 // One process owns the device session; clients submit tensor-graph jobs over a
 // Unix socket. The optional stock-job adapter also uses this socket; it keeps
 // the session warm and yields to stock firmware for requests it does not serve.
+#include "detail.hpp"
 #include "hexecutor/version.h"
 #include "hexecutor/xrservice_featurenn.hpp"
 #include "session_backend.hpp"
@@ -278,6 +279,13 @@ int main(int argc, char **argv) {
         const auto mode = reference              ? broker::Mode::reference
                           : artifacts.guest_mode ? broker::Mode::guest
                                                  : broker::Mode::exclusive;
+        if (mode == broker::Mode::guest)
+            try {
+                // A daemon that was killed may still keep Valve's controller tracking off the DSP.
+                detail::GuestTransport::recover(artifacts);
+            } catch (const std::exception &e) {
+                std::cerr << "[hexecutord] " << e.what() << '\n';
+            }
         auto backend_owner = std::make_unique<SessionBackend>(
             std::move(graphs), artifacts, reference ? open_reference_session : open_device_session,
             mode);
