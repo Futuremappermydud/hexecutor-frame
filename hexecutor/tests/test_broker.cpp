@@ -156,6 +156,13 @@ static float first(const Bytes &b) {
     return v;
 }
 
+// Jobs wait here for as long as a slow test machine needs; by default they expire after 100 ms.
+static StreamSpec patient() {
+    StreamSpec s;
+    s.deadline_ms = 20000;
+    return s;
+}
+
 static void server_tests() {
     char dir[] = "/tmp/hxbrokerXXXXXX";
     require(::mkdtemp(dir) != nullptr, "temp dir");
@@ -171,7 +178,7 @@ static void server_tests() {
     {
         Client c(sock);
         require(c.register_graph({1, 2}, {3}) == "registered", "register graph");
-        StreamSpec registered_spec;
+        StreamSpec registered_spec = patient();
         registered_spec.graph = "registered";
         auto registered = c.open(registered_spec);
         require(registered.input_bytes == std::vector<size_t>{8} &&
@@ -179,7 +186,7 @@ static void server_tests() {
                 "registered graph contract");
         c.close(registered);
         // Admission: limit 0.5, so 30% + 30% is refused.
-        StreamSpec rate;
+        StreamSpec rate = patient();
         rate.graph = "sum";
         rate.period_ms = 10;
         rate.cost_hint_ms = 3; // no graph has run yet, so the hint is used
@@ -195,7 +202,7 @@ static void server_tests() {
         for (auto &a : admitted)
             c.close(a);
 
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = "twice";
         auto s = c.open(spec);
         require(s.input_bytes == std::vector<size_t>{8} && s.output_bytes == std::vector<size_t>{8},
@@ -247,6 +254,9 @@ static void server_tests() {
         auto blocker = c.submit(s, {{x, 8}});
         wait_for([&] { return fake.entered.load() != before; }, "blocker never started");
         auto late = c.submit(q, {{x, 8}});
+        // STATUS on the same socket is handled after SUBMIT. Start the delay only once the
+        // broker has seen the job, even when its reader thread was descheduled.
+        c.status();
         std::this_thread::sleep_for(20ms);
         fake.set_hold(false);
         require(c.wait(blocker).status == Status::ok, "blocker ran");
@@ -280,7 +290,7 @@ static void release_test() {
     server.start();
     {
         Client c(sock);
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = "twice";
         auto s = c.open(spec);
         float x[2] = {1, 2};
@@ -307,7 +317,7 @@ static void single_context_benchmark_test() {
     server.start();
     {
         Client c(sock);
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = "twice";
         auto s = c.open(spec);
         float x[2] = {2.0f, 3.0f};
@@ -381,11 +391,11 @@ static void persistent_state_broker_test() {
     server.start();
     {
         Client c(sock);
-        StreamSpec accum_spec;
+        StreamSpec accum_spec = patient();
         accum_spec.graph = "accum";
         auto accum = c.open(accum_spec);
 
-        StreamSpec scale_spec;
+        StreamSpec scale_spec = patient();
         scale_spec.graph = "scale";
         auto scale = c.open(scale_spec);
 
@@ -534,10 +544,9 @@ static void shared_use_tests() {
     server.start();
     const float x = 1.5f;
     const auto open = [&](Client &c, const std::string &name) {
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = name;
         spec.latest_only = false;
-        spec.deadline_ms = 20000;
         return c.open(spec);
     };
     {
@@ -669,7 +678,7 @@ static void slow_reader_isolation_test() {
         Client good(sock);
         require(good.hello("good-client").protocol == protocol_version,
                 "hello while bad client stalled");
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = "twice";
         auto s = good.open(spec);
         float x[2] = {3.0f, 4.0f};
@@ -722,7 +731,7 @@ static void unread_reply_isolation_test() {
 
     {
         Client hog(sock);
-        StreamSpec big_spec;
+        StreamSpec big_spec = patient();
         big_spec.graph = "big";
         big_spec.latest_only = false;
         auto big_stream = hog.open(big_spec);
@@ -733,7 +742,7 @@ static void unread_reply_isolation_test() {
 
         // Another client must still be served immediately and release_device() must not block.
         Client good(sock);
-        StreamSpec small_spec;
+        StreamSpec small_spec = patient();
         small_spec.graph = "small";
         auto small_stream = good.open(small_spec);
         float f = 42.0f;
@@ -755,7 +764,7 @@ static void unread_reply_isolation_test() {
 
 // 3. Cold-start session open time must not poison admission cost estimates.
 struct ColdStartFake : broker::Backend {
-    bool open = false;
+    std::atomic<bool> open{false};
     std::vector<GraphInfo> graphs() const override { return {{"hand", {4}, {4}}}; }
     std::vector<Bytes> run(size_t g, const std::vector<Buffer> &in, double &dsp_ms) override {
         double ignored = 0;
@@ -766,7 +775,7 @@ struct ColdStartFake : broker::Backend {
         setup_ms = 0;
         if (!open) {
             auto t0 = Clock::now();
-            std::this_thread::sleep_for(60ms); // simulated session open
+            std::this_thread::sleep_for(200ms); // simulated session open
             setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             open = true;
         }
@@ -790,34 +799,35 @@ static void cold_start_admission_test() {
     o.socket = sock;
     o.idle_close_ms = 40;
     o.utilization_limit = 0.7;
-    Server server(std::make_unique<ColdStartFake>(), o);
+    auto owner = std::make_unique<ColdStartFake>();
+    ColdStartFake &fake = *owner;
+    Server server(std::move(owner), o);
     server.start();
 
     {
         Client c(sock);
-        StreamSpec sporadic;
+        StreamSpec sporadic = patient();
         sporadic.graph = "hand";
         auto s0 = c.open(sporadic);
         float x = 1.0f;
-        c.run(s0, {{&x, 4}}); // triggers 60 ms cold start + 2 ms run
+        c.run(s0, {{&x, 4}}); // triggers 200 ms cold start + 2 ms run
 
-        // 30 Hz stream (period 33.3 ms) must be admitted immediately (cost ~2 ms, not 62 ms).
-        StreamSpec hz30;
-        hz30.graph = "hand";
-        hz30.period_ms = 33.3;
-        auto s1 = c.open(hz30);
-        c.close(s1);
+        // The limit lets a job of a 10 Hz stream cost 70 ms. That is far more than the run needs,
+        // even on a slow test machine, and far less than the cold start.
+        StreamSpec periodic = patient();
+        periodic.graph = "hand";
+        periodic.period_ms = 100;
+        c.close(c.open(periodic));
 
-        // Wait for idle close, trigger another cold start, and verify 30 Hz is still admitted.
-        std::this_thread::sleep_for(80ms);
+        // The same after an idle close and another cold start.
+        wait_for([&] { return !fake.open; }, "session never closed");
         c.run(s0, {{&x, 4}});
-        auto s2 = c.open(hz30);
-        c.close(s2);
+        c.close(c.open(periodic));
         c.close(s0);
     }
 
     auto st = server.stats();
-    require(st.size() == 1 && st[0].runs == 2 && st[0].mean_run_ms < 20.0,
+    require(st.size() == 1 && st[0].runs == 2 && st[0].mean_run_ms < 70.0,
             "mean_run_ms excluded cold-start setup");
 
     server.stop();
@@ -842,7 +852,7 @@ static void admission_hint_and_queue_cap_test() {
     {
         Client c(sock);
         // Periodic stream with no cost_hint_ms on unmeasured graph must be refused.
-        StreamSpec no_hint;
+        StreamSpec no_hint = patient();
         no_hint.graph = "twice";
         no_hint.period_ms = 11.1; // 90 Hz
         no_hint.cost_hint_ms = 0;
@@ -971,7 +981,7 @@ static void protocol_and_multiclient_tests() {
                     st.graphs.size() == 2,
                 "status reports mode, clients, graphs");
 
-        StreamSpec sp;
+        StreamSpec sp = patient();
         sp.graph = "accum";
         auto s1 = c1.open(sp);
         auto s2 = c2.open(sp);
@@ -1056,7 +1066,7 @@ static void busy_session_release_test() {
     server.start();
     {
         Client c(o.socket);
-        StreamSpec spec;
+        StreamSpec spec = patient();
         spec.graph = "twice";
         const float x[2] = {1, 2};
         const auto s = c.open(spec);
@@ -1071,23 +1081,27 @@ static void busy_session_release_test() {
 }
 
 int main() {
-    try {
-        scheduler_tests();
-        server_tests();
-        release_test();
-        single_context_benchmark_test();
-        persistent_state_broker_test();
-        shared_use_tests();
-        slow_reader_isolation_test();
-        unread_reply_isolation_test();
-        cold_start_admission_test();
-        admission_hint_and_queue_cap_test();
-        protocol_and_multiclient_tests();
-        busy_session_release_test();
-    } catch (const std::exception &e) {
-        std::cerr << "test_broker: " << e.what() << '\n';
-        return 1;
-    }
+    const std::pair<const char *, void (*)()> tests[] = {
+        {"scheduler_tests", scheduler_tests},
+        {"server_tests", server_tests},
+        {"release_test", release_test},
+        {"single_context_benchmark_test", single_context_benchmark_test},
+        {"persistent_state_broker_test", persistent_state_broker_test},
+        {"shared_use_tests", shared_use_tests},
+        {"slow_reader_isolation_test", slow_reader_isolation_test},
+        {"unread_reply_isolation_test", unread_reply_isolation_test},
+        {"cold_start_admission_test", cold_start_admission_test},
+        {"admission_hint_and_queue_cap_test", admission_hint_and_queue_cap_test},
+        {"protocol_and_multiclient_tests", protocol_and_multiclient_tests},
+        {"busy_session_release_test", busy_session_release_test},
+    };
+    for (auto &[name, run] : tests)
+        try {
+            run();
+        } catch (const std::exception &e) {
+            std::cerr << "test_broker: " << name << ": " << e.what() << '\n';
+            return 1;
+        }
     std::cout << "test_broker: ok\n";
     return 0;
 }
