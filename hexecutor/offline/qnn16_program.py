@@ -104,9 +104,11 @@ def context_tanh_parameters(binary):
 
 
 class Lowering:
-    def __init__(self, graph, dumps, context_binary=None):
+    def __init__(self, graph, dumps, context_binary=None, vtcm_bytes=VTCM):
         self.graph = graph
         self.context_binary = context_binary
+        self.vtcm_bytes = vtcm_bytes
+        self.completion = vtcm_bytes - BLOCK
         self.T = {t["id"]: t for t in graph["tensors"]}
         self.dumps = dumps
         self.tensor_index = {}
@@ -188,7 +190,7 @@ class Lowering:
             if t["class_name"].startswith("X"):
                 nbytes = max(nbytes, align(math.prod(full) * esize, BLOCK))
             if pool == 1:
-                if direct["offset"] + nbytes > COMPLETION:
+                if direct["offset"] + nbytes > self.completion:
                     raise ValueError(f"tensor {tid} overlaps the completion tile")
                 row = [1, dtype, direct["offset"], nbytes, 0, 0]
             else:
@@ -249,7 +251,7 @@ class Lowering:
             for k in range(start, start + count):
                 ent = blocks[k] if k < len(blocks) else None
                 if ent and ent.get("pool") == 1:
-                    if ent["offset"] % BLOCK or ent["offset"] + BLOCK > COMPLETION:
+                    if ent["offset"] % BLOCK or ent["offset"] + BLOCK > self.completion:
                         raise ValueError(f"tensor {tid} block outside VTCM")
                     self.words.append(ent["offset"])
                 elif ent and ent.get("pool") != 1:
@@ -264,7 +266,7 @@ class Lowering:
 
     def vtcm_block(self, offset):
         """A direct FP16 tensor covering one raw 2 KiB VTCM block."""
-        if offset % BLOCK or offset + BLOCK > COMPLETION:
+        if offset % BLOCK or offset + BLOCK > self.completion:
             raise ValueError("zap block outside VTCM")
         key = ("vtcm_block", offset)
         if key not in self.tensor_index:
@@ -579,7 +581,7 @@ class Lowering:
                     self.op("MOVE", self.vtcm_block(src), out=self.vtcm_block(dst))
                 first = len(self.words)
                 for b in table["blocks"]:
-                    if b % BLOCK or b + BLOCK > COMPLETION:
+                    if b % BLOCK or b + BLOCK > self.completion:
                         raise ValueError("zap block outside VTCM")
                     self.words.append(b)
                 self.op("ZAP", p=(first, len(table["blocks"]), rs, cs))
@@ -990,7 +992,7 @@ class Lowering:
             for tagged, size in group["transfers"]:
                 vtcm = tagged & ~(BLOCK - 1)
                 if (tagged % BLOCK != 2 or vtcm < 0 or size <= 0 or size % BLOCK
-                        or vtcm + size > COMPLETION or offset + size > 0x20000000):
+                        or vtcm + size > self.completion or offset + size > 0x20000000):
                     raise ValueError("unsupported Q16P spill/fill transfer")
                 words.extend((vtcm, offset, size))
                 offset += size
@@ -1073,7 +1075,12 @@ def zero_point_fills(graph, rows, entries, trace_dir):
     return {seq: [(blocks, value) for value, blocks in groups.items()] for seq, groups in fills.items()}
 
 
-def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, context_binary=None, fuse_s2d=True):
+def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, context_binary=None, fuse_s2d=True,
+          vtcm_mb=8):
+    if vtcm_mb not in (7, 8):
+        raise ValueError(f"unsupported vtcm_mb {vtcm_mb}; expected 7 or 8")
+    vtcm_bytes = vtcm_mb << 20
+    completion = vtcm_bytes - BLOCK
     graph = load(Path(context_dir) / "graph.json")
     if context_binary is not None:
         if hashlib.sha256(Path(context_binary).read_bytes()).hexdigest() != graph["context_sha256"]:
@@ -1082,15 +1089,15 @@ def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, conte
         context_binary = find_context_binary(context_dir, graph)
     rows = read_trace(trace_dir)
     entries = map_entries(graph, rows, known, read_worker_checkpoints(trace_dir))
-    L = Lowering(graph, read_dumps(tensors_path), context_binary)
+    L = Lowering(graph, read_dumps(tensors_path), context_binary, vtcm_bytes=vtcm_bytes)
     L.fills = zero_point_fills(graph, rows, entries, trace_dir)
     if any(t.get("dtype") in ("uint8", "uint16") and t.get("quantization") for t in graph["tensors"]):
         # Quantized graphs read padding QAIRT never writes because VTCM starts zeroed in
         # its simulator (zero fills are invisible in the write log). The DSP's VTCM does
         # not start zeroed, so clear it first. TODO: narrow to the blocks that need it.
         first = len(L.words)
-        L.words.extend(range(0, COMPLETION, BLOCK))
-        L.op("FILL", p=(first, COMPLETION // BLOCK, 0))
+        L.words.extend(range(0, completion, BLOCK))
+        L.op("FILL", p=(first, completion // BLOCK, 0))
     seen = set()
     for row in rows:
         node = entries[(row[1], row[2])]
@@ -1129,7 +1136,7 @@ def lower(context_dir, trace_dir, tensors_path, output_prefix, known=None, conte
     header = struct.pack("<16I", MAGIC, version, total, len(L.tensor_rows), len(L.ops), len(L.words),
                          len(graph["graph_inputs"]), len(graph["graph_outputs"]),
                          tensor_offset, op_offset, word_offset, io_offset,
-                         len(constants), scratch, exchange, VTCM)
+                         len(constants), scratch, exchange, vtcm_bytes)
     header += hashlib.sha256(constants).digest() + struct.pack("<8I", L.arena_bytes, L.spill_bytes, 0, 0, 0, 0, 0, 0)
     body = b"".join(struct.pack("<20I", *r) for r in L.tensor_rows)
     body += b"".join(struct.pack("<16I", *o) for o in L.ops)
@@ -1235,8 +1242,11 @@ def main():
                     help="the QNN context .bin (default: the one beside CONTEXT with the recorded SHA-256)")
     ap.add_argument("--no-fuse-s2d", action="store_true",
                     help="keep Q16_S2D and Q16_DW3X3_S2 separate instead of fusing single-consumer pairs")
+    ap.add_argument("--vtcm-mb", type=int, default=8, choices=(7, 8),
+                    help="target VTCM window in MiB (7 for eye-safe exclusive mode, 8 default)")
     a = ap.parse_args()
-    s = lower(a.context, a.trace, a.tensors, a.output, load(a.known), a.context_binary, fuse_s2d=not a.no_fuse_s2d)
+    s = lower(a.context, a.trace, a.tensors, a.output, load(a.known), a.context_binary,
+              fuse_s2d=not a.no_fuse_s2d, vtcm_mb=a.vtcm_mb)
     print(f"Q16P: {s['ops']} ops, {s['tensors']} tensors, {s['constant_bytes']} constant bytes, "
           f"scratch {s['scratch_bytes']} -> {a.output}.q16p")
 

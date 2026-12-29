@@ -14,6 +14,13 @@ static const char qds_l2_boot_feature[] __attribute__((used))="QDL2BOOT02";
 #ifndef QDS_PRESERVE_VTCM
 #define QDS_PRESERVE_VTCM 0
 #endif
+#ifdef QDS_EYE_SAFE
+#define QDVT_BYTES 0x00700000u
+#if QDS_PREPARED_THREADS == 4
+#error "QDS_EYE_SAFE requires 3 workers (htid 0..2); 4-worker mode borrows htid 3 eye-tracking HVX context"
+#endif
+static const char hx_eye_safe_boot_feature[] __attribute__((used)) = "HXEYESF1";
+#endif
 #if QDS_PRESERVE_VTCM
 #include "qd_vtcm_lease.h"
 #define QDS_LEASE_STATE 3328u
@@ -202,6 +209,12 @@ __attribute__((section(".text.entry"))) void payload(void) {
         if(!err) {
             volatile uint32_t *w=(volatile uint32_t *)QDS_WORK_L2;
             for(uint32_t i=0;i<sizeof(QdsWork)/4;i++)w[i]=0;
+#ifdef QDS_EYE_SAFE
+            /* Zero the tensor engine's Shared struct at 0x300f0000 before
+             * releasing workers 1..2 so they never read stale ready/op state. */
+            volatile uint32_t *shared=(volatile uint32_t *)0x300f0000u;
+            for(uint32_t i=0;i<32;i++)shared[i]=0;
+#endif
             if(!reuse_clean) {
                 for(uint32_t p=QDO_BASE;p<QDO_BASE+boot_code_bytes(cfg);p+=32) {
                     __asm__ volatile("dcinva(%0)\n icinva(%0)"::"r"(p):"memory");

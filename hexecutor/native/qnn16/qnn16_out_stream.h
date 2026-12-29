@@ -8,6 +8,23 @@
 
 static inline HVX_Vector out_splat_w(uint32_t v) { return Q6_V_vsplat_R((int)v); }
 
+/* For U8, |d| <= 255, so the full product with the 24-bit scale significand fits
+ * in one unsigned word. Normalize to bit 31, then drop the implicit one. Adding
+ * 127 plus the retained low bit before shifting by eight rounds ties to even.
+ * A carry from the fraction increments the exponent directly. For nonzero d,
+ * cl0 is 0..8, so the biased exponent is es + 8 - cl0. */
+static inline HVX_Vector out_mul_u8(HVX_Vector d, HVX_Vector m, HVX_Vector es_plus_8) {
+    const HVX_Vector p = Q6_Vw_vmpyie_VwVuh(m, Q6_Vw_vabs_Vw(d));
+    const HVX_Vector shift = Q6_Vuw_vcl0_Vuw(p);
+    const HVX_Vector frac = Q6_V_vand_VV(Q6_Vw_vasl_VwVw(p, shift), out_splat_w(0x7fffffffu));
+    const HVX_Vector odd = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(frac, 8), out_splat_w(1u));
+    const HVX_Vector biased = Q6_Vw_vadd_VwVw(frac, Q6_Vw_vadd_VwVw(out_splat_w(127u), odd));
+    const HVX_Vector exp = Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(es_plus_8, shift), 23);
+    const HVX_Vector sign = Q6_V_vand_VV(d, out_splat_w(0x80000000u));
+    const HVX_Vector bits = Q6_Vw_vadd_VwVw(Q6_V_vor_VV(sign, exp), Q6_Vuw_vlsr_VuwR(biased, 8));
+    return Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(d, Q6_V_vzero()), Q6_V_vzero(), bits);
+}
+
 /* IEEE product of d (|d| <= 65535) and a normal positive float scale = m * 2^(es - 150), m 24-bit:
  * P = |d| * m < 2^40 is formed exactly as Q * 2^16 + R from 12-bit halves of m. Shift right
  * by k = max(0, bitlen(Q) - 8) and round to nearest even using the discarded low bits of R.

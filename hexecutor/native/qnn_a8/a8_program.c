@@ -13,8 +13,8 @@ static uint64_t u8_blocks(Qnn16Shape f) {
 }
 static int tensor_ok(const Q16Program *p, uint32_t id) { return id < p->header->tensors; }
 static int positive_f32_bits(uint32_t bits) { return bits >= 0x00800000u && bits < 0x7f800000u; }
-static int vtcm_block_ok(uint32_t off) {
-    return !(off & 2047u) && off <= Q16P_COMPLETION_OFFSET - 2048u;
+static int vtcm_block_ok(const Q16Program *p, uint32_t off) {
+    return !(off & 2047u) && off <= (p->header->vtcm_bytes - 2048u) - 2048u;
 }
 
 /* U8 tensor: direct (contiguous NHWC in VTCM or scratch) or U8 Crouton blocks. */
@@ -25,7 +25,7 @@ static int is_u8(const Q16Program *p, uint32_t id) {
     if (t->dtype != Q16_U8)
         return 0;
     if (t->direct) {
-        uint64_t size = t->direct == 1 ? Q16P_VTCM_BYTES : t->direct == 2 ? p->header->scratch_bytes : 0;
+        uint64_t size = t->direct == 1 ? p->header->vtcm_bytes : t->direct == 2 ? p->header->scratch_bytes : 0;
         return (t->direct == 1 || t->direct == 2) && span_ok(t->offset, t->bytes, size) &&
                t->bytes >= elems(t->full);
     }
@@ -33,7 +33,7 @@ static int is_u8(const Q16Program *p, uint32_t id) {
         return 0;
     for (uint32_t i = 0; i < t->block_count; i++) {
         uint32_t w = p->words[t->block_first + i];
-        if (w != Q16P_NONE && !vtcm_block_ok(w))
+        if (w != Q16P_NONE && !vtcm_block_ok(p, w))
             return 0;
     }
     return 1;
@@ -46,7 +46,7 @@ static int is_raw(const Q16Program *p, uint32_t id, uint64_t bytes) {
     const Q16Tensor *t = &p->tensors[id];
     if (t->dtype != Q16_RAW || !t->direct || t->bytes < bytes)
         return 0;
-    uint64_t size = t->direct == 1 ? Q16P_VTCM_BYTES : p->header->scratch_bytes;
+    uint64_t size = t->direct == 1 ? p->header->vtcm_bytes : p->header->scratch_bytes;
     return span_ok(t->offset, t->bytes, size);
 }
 
@@ -137,7 +137,7 @@ int q16_a8_op_ok(const Q16Program *p, const Q16Op *o) {
         if (!span_ok(o->p[0], o->p[1], h->words) || o->p[2] > 7u || o->p[3] > 255u)
             return 0;
         for (uint32_t i = 0; i < o->p[1]; i++)
-            if (!vtcm_block_ok(p->words[o->p[0] + i]))
+            if (!vtcm_block_ok(p, p->words[o->p[0] + i]))
                 return 0;
         return 1;
     case Q16_CONV_U8:
@@ -149,7 +149,7 @@ int q16_a8_op_ok(const Q16Program *p, const Q16Op *o) {
         if (!span_ok(o->p[5], o->p[6], h->words))
             return 0;
         for (uint32_t i = 0; i < o->p[6]; i++)
-            if (!vtcm_block_ok(p->words[o->p[5] + i]))
+            if (!vtcm_block_ok(p, p->words[o->p[5] + i]))
                 return 0;
         return 1;
     case Q16_LINCLIP_U8:
@@ -169,7 +169,7 @@ int q16_a8_op_ok(const Q16Program *p, const Q16Op *o) {
         if (o->p[7] != Q16_A8_MEMO_BLOCKS || !span_ok(o->p[6], o->p[7], h->words))
             return 0;
         for (uint32_t i = 0; i < o->p[7]; i++)
-            if (!vtcm_block_ok(p->words[o->p[6] + i]))
+            if (!vtcm_block_ok(p, p->words[o->p[6] + i]))
                 return 0;
         return 1;
     default:

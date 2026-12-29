@@ -9,7 +9,9 @@ static uint64_t a16_elems(Qnn16Shape s) { return (uint64_t)s.b * s.h * s.w * s.c
 static uint32_t a16_align128(uint64_t n) { return (uint32_t)((n + 127u) & ~(uint64_t)127u); }
 static uint32_t a16_clamp32(uint64_t n) { return n > 0xffffffffu ? 0xffffffffu : (uint32_t)n; }
 static int a16_tensor_ok(const Q16Program *p, uint32_t id) { return id < p->header->tensors; }
-static int a16_block_ok(uint32_t off) { return !(off & 2047u) && off <= Q16P_COMPLETION_OFFSET - 2048u; }
+static int a16_block_ok(const Q16Program *p, uint32_t off) {
+    return !(off & 2047u) && off <= (p->header->vtcm_bytes - 2048u) - 2048u;
+}
 
 /* A tensor the handlers may address: non-empty dims inside full (with padding),
  * a direct tensor covering its full extent, or a Crouton table of the right size
@@ -31,7 +33,7 @@ static int a16_fits(const Q16Program *p, uint32_t id) {
         return 0;
     for (uint32_t i = 0; i < t->block_count; i++) {
         uint32_t off = p->words[t->block_first + i];
-        if (off != Q16P_NONE && !a16_block_ok(off))
+        if (off != Q16P_NONE && !a16_block_ok(p, off))
             return 0;
     }
     return 1;
@@ -84,7 +86,7 @@ static int a16_conv_ok(const Q16Program *p, const Q16Op *o) {
     if (o->p[5] > p->header->words || o->p[6] > p->header->words - o->p[5])
         return 0;
     for (uint32_t i = 0; i < o->p[6]; i++)
-        if (!a16_block_ok(p->words[o->p[5] + i]))
+        if (!a16_block_ok(p, p->words[o->p[5] + i]))
             return 0;
     return 1;
 }

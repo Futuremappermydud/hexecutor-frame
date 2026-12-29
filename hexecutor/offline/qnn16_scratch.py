@@ -59,6 +59,7 @@ class Program:
         assert h[0] == 0x50363151, "not a Q16P image"
         self.nt, self.nops, self.nwords = int(h[3]), int(h[4]), int(h[5])
         self.toff, self.opoff, self.woff, self.iooff = int(h[8]), int(h[9]), int(h[10]), int(h[11])
+        self.vtcm_bytes = int(h[15])
         self.tensors = np.frombuffer(image, np.uint32, self.nt * 20, self.toff).reshape(self.nt, 20)
         self.ops = np.frombuffer(image, np.uint32, self.nops * 16, self.opoff).reshape(self.nops, 16).copy()
         self.words = np.frombuffer(image, np.uint32, self.nwords, self.woff).copy()
@@ -159,7 +160,7 @@ class Program:
 
     def free_before(self):
         """free[i]: boolean per block, usable as scratch while operation i runs."""
-        nb = VTCM // BLOCK
+        nb = self.vtcm_bytes // BLOCK
         acc = [self.accesses(i) for i in range(self.nops)]
         # state after scanning ops i..end then wrapping: True when the next access is a whole overwrite.
         dead = np.ones(nb, bool)  # a block the program never touches

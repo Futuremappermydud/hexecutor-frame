@@ -6,6 +6,7 @@
  * float path then HVX tile path, and reports their output differences.
  * Inputs, programs and outputs are ignored local files. */
 #include "program.h"
+#include "qnn16_out_stream.h"
 #include "../native/qnn_a8/a8.h"
 
 #include <hexagon_sim_timer.h>
@@ -314,6 +315,40 @@ static uint32_t compare_op(Q16Exec *e, uint32_t i) {
     return err;
 }
 
+/* The graph's own scales need not exercise rounding ties, exponent carries
+ * or both signs. Check every possible centered byte at additional scales. */
+static int check_output_u8_product(void) {
+    static const uint32_t scales[] = {
+        0x00800000u, 0x00800001u, 0x00ffffffu, 0x3f800000u, 0x3f800001u,
+        0x3f800003u, 0x3fffffffu, 0x3faaaaabu, 0x3fcccccdu, 0x647fffffu,
+    };
+    uint32_t seed = 42u;
+    for (unsigned i = 0; i < 1024; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t bits = i < sizeof scales / sizeof scales[0] ? scales[i] :
+            (((seed % 200u + 1u) << 23) | (seed & 0x7fffffu));
+        float scale;
+        memcpy(&scale, &bits, sizeof scale);
+        const HVX_Vector m = out_splat_w((bits & 0x7fffffu) | 0x800000u);
+        const HVX_Vector es = out_splat_w((bits >> 23) + 8u);
+        for (int base = -255; base <= 255; base += 32) {
+            int32_t d[32] __attribute__((aligned(128)));
+            uint32_t got[32] __attribute__((aligned(128)));
+            for (int k = 0; k < 32; k++)
+                d[k] = base + k <= 255 ? base + k : 0;
+            *(HVX_Vector *)got = out_mul_u8(*(const HVX_Vector *)d, m, es);
+            for (int k = 0; k < 32; k++) {
+                const float ref = (float)d[k] * scale;
+                if (memcmp(&ref, &got[k], sizeof ref)) {
+                    printf("FAIL OUTPUT_U8 scale 0x%x difference %d\n", (unsigned)bits, (int)d[k]);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /* ---- Integer kinds (U8 output, or OUTPUT_U8): raw-byte check. ----
  * Random bytes in every U8 operand's storage (whole blocks), then the portable
  * path (Q16_EXEC_NO_TILE) and the fast path from the same VTCM and exchange
@@ -551,6 +586,8 @@ int main(int argc, char **argv) {
     static uint8_t *ref_outs[Q16P_MAX_IO];
     qnn16_hmx_reset();
     if (fuzz) {
+        if (fuzz == Q16_OUTPUT_U8 && check_output_u8_product())
+            return 1;
         static uint32_t seen[4096];
         uint32_t nseen = 0;
         guarding = 1;
