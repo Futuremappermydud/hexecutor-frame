@@ -38,7 +38,11 @@ static int in_scratch(const void *p, size_t n) {
     return a < lo + SCRATCH_BYTES && lo < a + n;
 }
 #define Q16S_RESULT_MAGIC 0x52363151u /* "Q16R" */
+#ifdef Q16_EYE_SAFE
+#define PARTS 3u
+#else
 #define PARTS 4u
+#endif
 #define JOB_OP 0xfffffffdu
 #define EXIT_OP 0xfffffffeu
 #define STATUS_OP 0xffffffffu
@@ -60,8 +64,15 @@ static const char q16_spill_feature[] __attribute__((used, section(".rodata.hexe
     "HXQ16SP3";
 static const uint8_t q16_engine_window[] __attribute__((used, section(".rodata.hexecutor_features"))) =
     QDO_WINDOW_FEATURE;
+#ifdef Q16_EYE_SAFE
+static const char q16_engine_parts[] __attribute__((used, section(".rodata.hexecutor_features"))) =
+    "HXTPART3";
+static const char q16_eye_safe_feature[] __attribute__((used, section(".rodata.hexecutor_features"))) =
+    "HXEYESF1";
+#else
 static const char q16_engine_parts[] __attribute__((used, section(".rodata.hexecutor_features"))) =
     "HXTPART4";
+#endif
 
 /* The tensor bootstrap validates the HxSessionConfig at SERVICE + 4096 before
  * entry, so Q16P sessions use the same memory contract: per graph an image,
@@ -71,6 +82,7 @@ typedef struct {
     Q16Task volatile task;
     void *volatile ctx;
 } Shared;
+_Static_assert(sizeof(Shared) <= 128, "Shared exceeds bootstrap zeroed area at 0x300f0000");
 
 #define TILE_PLAN_COUNT 640u
 #define TILE_PLAN_SLOTS 96000u
@@ -282,7 +294,9 @@ while ((gen = s->generation) == seen)
     }
     const HxSessionConfig *cfg = (const HxSessionConfig *)((const uint8_t *)SERVICE + 4096);
     volatile uint32_t *result = (volatile uint32_t *)((uint8_t *)SERVICE + 2048);
+#ifndef Q16_EYE_SAFE
     memset((void *)s, 0, sizeof *s);
+#endif
     memset(residencies, 0, sizeof residencies);
     memset(has_residency, 0, sizeof has_residency);
     a8_luts.count = 0;

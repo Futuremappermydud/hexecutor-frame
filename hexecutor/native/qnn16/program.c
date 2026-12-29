@@ -136,8 +136,11 @@ static int weights(const Q16Program *p, uint32_t w, uint32_t fi, uint64_t wbytes
            p->tensors[w].bytes >= wbytes &&
            p->tensors[fi].bytes >= (uint64_t)groups * tables * 256u;
 }
-static int vtcm_block(uint32_t off) {
-    return !(off & 2047u) && off <= Q16P_COMPLETION_OFFSET - 2048u;
+static uint32_t q16_completion(const Q16Program *p) {
+    return p->header->vtcm_bytes - 2048u;
+}
+static int vtcm_block(const Q16Program *p, uint32_t off) {
+    return !(off & 2047u) && off <= q16_completion(p) - 2048u;
 }
 
 /* A 32-token strip is eight consecutive width-4 block rows. SHARP's
@@ -159,7 +162,7 @@ static int rearrange_16_ok(const Q16Program *p, const Q16Tensor *x, const Q16Ten
     for (uint32_t side = 0; side < 2; side++)
         for (uint32_t i = 0; i < sides[side]->block_count; i++) {
             uint32_t offset = p->words[sides[side]->block_first + i];
-            if (!vtcm_block(offset))
+            if (!vtcm_block(p, offset))
                 return 0;
             uint32_t block = offset / 2048u, bit = 1u << (block % 32u);
             if (used[block / 32u] & bit)
@@ -176,7 +179,7 @@ static int stage_blocks(const Q16Program *p, const Q16Op *o) {
     if (!span(o->p[3], o->p[4], p->header->words))
         return 0;
     for (uint32_t i = 0; i < o->p[4]; i++)
-        if (!vtcm_block(p->words[o->p[3] + i]))
+        if (!vtcm_block(p, p->words[o->p[3] + i]))
             return 0;
     return 1;
 }
@@ -187,14 +190,14 @@ static int pw_u16_placement(const Q16Program *p, const Q16Op *o) {
     uint32_t occupied[Q16P_COMPLETION_OFFSET / (2048u * 32u) + 1u] = {0};
     for (uint32_t i = 0; i < in->block_count; ++i) {
         uint32_t block = p->words[in->block_first + i];
-        if (!vtcm_block(block))
+        if (!vtcm_block(p, block))
             return 0;
         uint32_t tile = block / 2048u;
         occupied[tile / 32u] |= 1u << (tile % 32u);
     }
     for (uint32_t i = 0; i < out->block_count; ++i) {
         uint32_t block = p->words[out->block_first + i];
-        if (!vtcm_block(block) ||
+        if (!vtcm_block(p, block) ||
             (block < weight->offset + weight->bytes && weight->offset < block + 2048u) ||
             (block < fi->offset + fi->bytes && fi->offset < block + 2048u))
             return 0;
@@ -215,7 +218,7 @@ static int u16_same_tiles(const Q16Program *p, uint32_t x, uint32_t out) {
         return 0;
     const uint32_t *in_blocks = p->words + a->block_first, *out_blocks = p->words + b->block_first;
     for (uint32_t i = 0; i < b->block_count; ++i) {
-        if (!vtcm_block(in_blocks[i]) || !vtcm_block(out_blocks[i]))
+        if (!vtcm_block(p, in_blocks[i]) || !vtcm_block(p, out_blocks[i]))
             return 0;
         for (uint32_t j = 0; j < b->block_count; ++j)
             if (j != i && (out_blocks[i] == in_blocks[j] || out_blocks[i] == out_blocks[j]))
@@ -246,7 +249,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
             !span(at, (uint64_t)m * k + (uint64_t)m * n, h->words))
             return 0;
         for (uint64_t i = 0; i < (uint64_t)m * k + (uint64_t)m * n; i++)
-            if (!vtcm_block(p->words[at + i]))
+            if (!vtcm_block(p, p->words[at + i]))
                 return 0;
         return 1;
     }
@@ -330,7 +333,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
             return 0;
         for (uint32_t i = 0; i < TX.block_count; i++) {
             uint32_t block = p->words[TX.block_first + i];
-            if (!vtcm_block(block) || (block < TO.offset + TO.bytes && TO.offset < block + 2048u))
+            if (!vtcm_block(p, block) || (block < TO.offset + TO.bytes && TO.offset < block + 2048u))
                 return 0;
         }
         return 1;
@@ -374,11 +377,11 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
                 !same(tables[i]->dims, shapes[i]) || tables[i]->bytes != sizes[i])
                 return 0;
         for (uint32_t i = 0; i < TX.block_count; ++i)
-            if (!vtcm_block(p->words[TX.block_first + i]))
+            if (!vtcm_block(p, p->words[TX.block_first + i]))
                 return 0;
         for (uint32_t i = 0; i < TO.block_count; ++i) {
             uint32_t block = p->words[TO.block_first + i];
-            if (!vtcm_block(block))
+            if (!vtcm_block(p, block))
                 return 0;
             for (uint32_t j = 0; j < TX.block_count; ++j)
                 if (block == p->words[TX.block_first + j])
@@ -444,7 +447,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
         for (uint32_t k = 0; k < count; k++) {
             const uint32_t *copy = p->words + first + k * 3u;
             if (!copy[2] || ((copy[0] | copy[1] | copy[2]) & 2047u) ||
-                !span(copy[0], copy[2], Q16P_COMPLETION_OFFSET) ||
+                !span(copy[0], copy[2], q16_completion(p)) ||
                 !span(copy[1], copy[2], h->reserved[1]))
                 return 0;
         }
@@ -526,7 +529,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
             return 0;
         const uint32_t *in = p->words + TX.block_first, *out = p->words + TO.block_first;
         for (uint32_t i = 0; i < TO.block_count; ++i) {
-            if (!vtcm_block(in[i]) || !vtcm_block(out[i]))
+            if (!vtcm_block(p, in[i]) || !vtcm_block(p, out[i]))
                 return 0;
             for (uint32_t j = 0; j < TO.block_count; ++j)
                 if (j != i && (out[i] == in[j] || out[i] == out[j]))
@@ -589,7 +592,7 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
             !o->p[0] || o->p[0] > 0x01000000u || o->p[1] > UINT16_MAX || o->p[2] > UINT16_MAX)
             return 0;
         for (uint32_t i = 0; i < y->block_count; ++i)
-            if (!vtcm_block(p->words[y->block_first + i]))
+            if (!vtcm_block(p, p->words[y->block_first + i]))
                 return 0;
         return 1;
     }
@@ -715,14 +718,14 @@ static int op_ok(const Q16Program *p, const Q16Op *o) {
         if (!o->p[1] || !span(o->p[0], o->p[1], h->words) || o->p[2] > 0xffffu)
             return 0;
         for (uint32_t i = 0; i < o->p[1]; i++)
-            if (!vtcm_block(p->words[o->p[0] + i]))
+            if (!vtcm_block(p, p->words[o->p[0] + i]))
                 return 0;
         return 1;
     case Q16_ZAP:
         if (!span(o->p[0], o->p[1], h->words) || o->p[2] > 8 || o->p[3] > 4)
             return 0;
         for (uint32_t i = 0; i < o->p[1]; i++)
-            if (!vtcm_block(p->words[o->p[0] + i]))
+            if (!vtcm_block(p, p->words[o->p[0] + i]))
                 return 0;
         return 1;
     default:
@@ -743,7 +746,12 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
     *bad_op = Q16P_NONE;
     if (!image || ((uintptr_t)image & 3u) || image_bytes < sizeof(Q16Header) || h->magic != Q16P_MAGIC ||
         (h->version < Q16P_VERSION || h->version > Q16P_SPILL_VERSION) || h->bytes != image_bytes || h->constant_bytes != constant_bytes ||
-        h->vtcm_bytes != Q16P_VTCM_BYTES || !h->tensors || h->tensors > Q16P_MAX_TENSORS || !h->ops ||
+#ifdef __hexagon__
+        h->vtcm_bytes != Q16P_VTCM_BYTES ||
+#else
+        (h->vtcm_bytes != Q16P_VTCM_BYTES && h->vtcm_bytes != Q16P_EYE_SAFE_VTCM_BYTES) ||
+#endif
+        !h->tensors || h->tensors > Q16P_MAX_TENSORS || !h->ops ||
         h->ops > Q16P_MAX_OPS || h->words > Q16P_MAX_WORDS || !h->inputs || h->inputs > Q16P_MAX_IO ||
         !h->outputs || h->outputs > Q16P_MAX_IO || !h->exchange_bytes || (h->scratch_bytes & 127u))
         return Q16_HEADER;
@@ -789,7 +797,7 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
             if (t->block_first || t->block_count || !t->bytes ||
                 (t->dtype == Q16_U16 && (t->offset & 1u)) ||
                 (t->direct != 1u && (t->direct != 2u || h->version < Q16P_ARENA_VERSION)) ||
-                !span(t->offset, t->bytes, t->direct == 2u ? h->reserved[0] : Q16P_COMPLETION_OFFSET) ||
+                !span(t->offset, t->bytes, t->direct == 2u ? h->reserved[0] : q16_completion(p)) ||
                 (t->dtype != Q16_RAW && t->bytes < elements64(t->full) * esize))
                 return Q16_RANGE;
         } else {
@@ -799,7 +807,7 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
                 return Q16_RANGE;
             for (uint32_t k = 0; k < t->block_count; k++) {
                 uint32_t off = p->words[t->block_first + k];
-                if (off != Q16P_NONE && !vtcm_block(off))
+                if (off != Q16P_NONE && !vtcm_block(p, off))
                     return Q16_RANGE;
             }
         }
@@ -822,6 +830,8 @@ uint32_t q16_program_open(Q16Program *p, const void *image, uint32_t image_bytes
 /* ---- Dynamic VTCM weight residency planner ---- */
 #define Q16_SHARE_MAX_GRAPHS 8u
 #define Q16_SHARE_OP_WORDS 512u /* 16384 ops across graphs in a shared session */
+#define Q16_TENSOR_BITMAP_WORDS ((Q16P_MAX_TENSORS + 31u) / 32u)
+#define Q16_OP_BITMAP_WORDS ((Q16P_MAX_OPS + 31u) / 32u)
 
 static inline int rbm_get(const uint32_t *bm, uint32_t idx) {
     return (int)((bm[idx >> 5] >> (idx & 31u)) & 1u);
@@ -833,12 +843,14 @@ static inline void rbm_clr(uint32_t *bm, uint32_t idx) {
     bm[idx >> 5] &= ~(1u << (idx & 31u));
 }
 
-static void mark_vtcm_span(uint32_t *bm, uint32_t off, uint32_t bytes) {
-    if (!bytes || off >= Q16P_COMPLETION_OFFSET)
+static void mark_vtcm_span(uint32_t *bm, uint32_t off, uint32_t bytes, uint32_t completion) {
+    if (completion > Q16P_COMPLETION_OFFSET)
+        completion = Q16P_COMPLETION_OFFSET;
+    if (!bytes || off >= completion)
         return;
     uint64_t end = (uint64_t)off + bytes;
-    if (end > Q16P_COMPLETION_OFFSET)
-        end = Q16P_COMPLETION_OFFSET;
+    if (end > completion)
+        end = completion;
     uint32_t b0 = off / Q16_VTCM_GRANULE;
     uint32_t b1 = (uint32_t)((end - 1u) / Q16_VTCM_GRANULE);
     for (uint32_t b = b0; b <= b1; b++)
@@ -848,22 +860,24 @@ static void mark_vtcm_span(uint32_t *bm, uint32_t off, uint32_t bytes) {
 static void mark_vtcm_tensor(const Q16Program *p, uint32_t tid, uint32_t *bm) {
     if (tid >= p->header->tensors)
         return;
+    const uint32_t completion = q16_completion(p);
     const Q16Tensor *t = &p->tensors[tid];
     if (t->direct == 1u) {
-        mark_vtcm_span(bm, t->offset, t->bytes);
+        mark_vtcm_span(bm, t->offset, t->bytes, completion);
     } else if (t->direct == 0u) {
         for (uint32_t k = 0; k < t->block_count; k++) {
             uint32_t off = p->words[t->block_first + k];
-            if (off != Q16P_NONE && off < Q16P_COMPLETION_OFFSET)
+            if (off != Q16P_NONE && off < completion && off < Q16P_COMPLETION_OFFSET)
                 rbm_set(bm, off / Q16_VTCM_GRANULE);
         }
     }
 }
 
 static void mark_staging_blocks(const Q16Program *p, uint32_t word_idx, uint32_t count, uint32_t *bm) {
+    const uint32_t completion = q16_completion(p);
     for (uint32_t k = 0; k < count; k++) {
         uint32_t off = p->words[word_idx + k];
-        if (off < Q16P_COMPLETION_OFFSET)
+        if (off < completion && off < Q16P_COMPLETION_OFFSET)
             rbm_set(bm, off / Q16_VTCM_GRANULE);
     }
 }
@@ -872,9 +886,9 @@ static void mark_staging_blocks(const Q16Program *p, uint32_t word_idx, uint32_t
 static void scan_program_writes(const Q16Program *p, uint32_t *noncopy_write, uint32_t *elig_bits,
                                 uint32_t op_base) {
     const Q16Header *h = p->header;
-    uint32_t nc_tensor[Q16_VTCM_BITMAP_WORDS] = {0};
-    uint32_t has_copy[Q16_VTCM_BITMAP_WORDS] = {0};
-    uint32_t multi_copy[Q16_VTCM_BITMAP_WORDS] = {0};
+    uint32_t nc_tensor[Q16_TENSOR_BITMAP_WORDS] = {0};
+    uint32_t has_copy[Q16_TENSOR_BITMAP_WORDS] = {0};
+    uint32_t multi_copy[Q16_TENSOR_BITMAP_WORDS] = {0};
     memset(noncopy_write, 0, sizeof(uint32_t) * Q16_VTCM_BITMAP_WORDS);
     for (uint32_t i = 0; i < h->ops; i++) {
         const Q16Op *o = &p->ops[i];
@@ -898,7 +912,7 @@ static void scan_program_writes(const Q16Program *p, uint32_t *noncopy_write, ui
         case Q16_SPILL_FILL:
             for (uint32_t k = 0; k < o->p[1]; k++) {
                 const uint32_t *copy = p->words + o->p[0] + k * 3u;
-                mark_vtcm_span(noncopy_write, copy[0], copy[2]);
+                mark_vtcm_span(noncopy_write, copy[0], copy[2], q16_completion(p));
             }
             break;
         case Q16_CONV1X1: {
@@ -932,11 +946,11 @@ static void scan_program_writes(const Q16Program *p, uint32_t *noncopy_write, ui
     }
 }
 
-static uint32_t find_best_fit_run(const uint32_t *avail, uint32_t nb) {
-    uint32_t best_b0 = Q16P_NONE, best_len = Q16_VTCM_GRANULES + 1u;
+static uint32_t find_best_fit_run(const uint32_t *avail, uint32_t nb, uint32_t granules) {
+    uint32_t best_b0 = Q16P_NONE, best_len = granules + 1u;
     uint32_t run_b0 = 0, run_len = 0;
-    for (uint32_t b = 0; b <= Q16_VTCM_GRANULES; b++) {
-        int is_free = (b < Q16_VTCM_GRANULES) && rbm_get(avail, b);
+    for (uint32_t b = 0; b <= granules; b++) {
+        int is_free = (b < granules) && rbm_get(avail, b);
         /* Split contiguous runs at the 4 MiB HMX page boundary (block 2048) for multi-block weights. */
         if (is_free && run_len > 0u && b == 2048u && nb > 1u) {
             if (run_len >= nb && run_len < best_len) {
@@ -1026,10 +1040,16 @@ static uint32_t run_residency_pack(const PackCtx *ctx) {
     uint32_t trial_pinned[Q16_SHARE_OP_WORDS];
     uint32_t trial_tried[Q16_SHARE_OP_WORDS];
     memcpy(forbidden, ctx->base_forbidden, sizeof forbidden);
+    uint32_t granules = Q16_VTCM_GRANULES;
+    for (uint32_t g = 0; g < ctx->count; g++) {
+        uint32_t cg = q16_completion(ctx->programs[g]) / Q16_VTCM_GRANULE;
+        if (cg < granules)
+            granules = cg;
+    }
     uint32_t total_pinned_bytes = 0;
     for (;;) {
         memset(avail, 0, sizeof avail);
-        for (uint32_t b = 0; b < Q16_VTCM_GRANULES; b++)
+        for (uint32_t b = 0; b < granules; b++)
             if (!rbm_get(forbidden, b))
                 rbm_set(avail, b);
         memset(trial_pinned, 0, ctx->total_op_words * sizeof(uint32_t));
@@ -1106,7 +1126,7 @@ static uint32_t run_residency_pack(const PackCtx *ctx) {
             uint32_t nb = (sz + Q16_VTCM_GRANULE - 1u) / Q16_VTCM_GRANULE;
             if (ctx->budget_bytes && (uint64_t)used_vtcm + (uint64_t)nb * Q16_VTCM_GRANULE > ctx->budget_bytes)
                 continue;
-            uint32_t b0 = find_best_fit_run(avail, nb);
+            uint32_t b0 = find_best_fit_run(avail, nb, granules);
             if (b0 == Q16P_NONE)
                 continue;
             for (uint32_t b = b0; b < b0 + nb; b++) {
@@ -1136,7 +1156,7 @@ static uint32_t run_residency_pack(const PackCtx *ctx) {
                 const Q16Op *o = &p->ops[op];
                 if (o->kind == Q16_COPY && p->tensors[o->out].direct == 1u &&
                     !rbm_get(trial_pinned, ctx->op_base[g] + op))
-                    mark_vtcm_span(streamed, p->tensors[o->out].offset, o->p[1]);
+                    mark_vtcm_span(streamed, p->tensors[o->out].offset, o->p[1], q16_completion(p));
             }
         }
         if (!vtcm_blocks_overlap(pinned_all, streamed))
@@ -1152,7 +1172,7 @@ static void populate_write_blocks(const Q16Program *p, const uint32_t *noncopy, 
     for (uint32_t op = 0; op < p->header->ops; op++) {
         const Q16Op *o = &p->ops[op];
         if (o->kind == Q16_COPY && p->tensors[o->out].direct == 1u && !q16_residency_op_pinned(r, op))
-            mark_vtcm_span(r->write_blocks, p->tensors[o->out].offset, o->p[1]);
+            mark_vtcm_span(r->write_blocks, p->tensors[o->out].offset, o->p[1], q16_completion(p));
     }
     for (uint32_t w = 0; w < Q16_VTCM_BITMAP_WORDS; w++)
         r->write_blocks[w] |= r->pinned_blocks[w];
@@ -1179,7 +1199,7 @@ void q16_residency_plan(const Q16Program *p, Q16Residency *r, uint32_t *tensor_o
         r->tensor_count = h->tensors;
     }
     uint32_t noncopy[Q16_VTCM_BITMAP_WORDS];
-    uint32_t elig_bits[Q16_VTCM_BITMAP_WORDS] = {0};
+    uint32_t elig_bits[Q16_OP_BITMAP_WORDS] = {0};
     scan_program_writes(p, noncopy, elig_bits, 0u);
     PackCtx ctx = {0};
     ctx.programs = &p;
@@ -1236,7 +1256,7 @@ int q16_residency_share(const Q16Program *const *programs, Q16Residency *res, ui
     run_residency_pack(&ctx);
     for (uint32_t g = 0; g < count; g++) {
         uint32_t nc[Q16_VTCM_BITMAP_WORDS];
-        uint32_t dummy[Q16_VTCM_BITMAP_WORDS] = {0};
+        uint32_t dummy[Q16_OP_BITMAP_WORDS] = {0};
         scan_program_writes(programs[g], nc, dummy, 0u);
         populate_write_blocks(programs[g], nc, &res[g]);
     }

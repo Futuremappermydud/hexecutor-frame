@@ -28,6 +28,10 @@ The language-model client has a different memory-size requirement. Loading its l
 
 ## Session lifecycle
 
+[Guest mode](broker.md#guest-mode) leaves eye tracking running and borrows the mailbox for one job at a time. Both native transports use `/tmp/depth-model-cdsp.lock` to exclude other Hexecutor hosts. They record the loader digest and Linux boot ID for each firmware and code page in `~/.cache/depth-model/code-pages.json`. A different loader can run only after a headset restart because the DSP may still have the old instructions cached. A legacy entry without a boot ID counts as current on first use. Keep the file across upgrades.
+
+### Exclusive sessions
+
 The host acquires exclusive DSP access, checks service/eye state, verifies memory ownership and package identity, installs loader/payload state, then enters the guarded session. During a run, work publication and completion are explicit. Normal shutdown drains active work, restores borrowed state, clears callback registration, and resumes the eye client only when restoration is safe.
 
 QNN16 keeps the transport lock and the eye pause from the chunk-map probe through inference startup. After the probe completes and the firmware returns to idle, the host withdraws its callback, clears the probe arena, and installs the inference bootstrap under the same lock. The standalone chunk-map probe still closes and restores the eye client when it finishes.
@@ -37,6 +41,18 @@ Changing the payload requires instruction-cache maintenance. The fixed loader im
 Keep `dsp_service` alive. One custom inference client runs at a time. Ordinary sessions pause eye tracking; only the broker's Gazenet adapter may keep the eye client running while serving or explicitly yielding its stock requests. A depth worker and the chat client cannot claim the same DSP resources concurrently.
 
 ## Failure handling
+
+### Guest session recovery
+
+On startup and again when opening a guest session, the host verifies the firmware, takes the host lock and checks the shared buffer for the `HXGBOOT1` bootstrap. If the previous guest process died, recovery proceeds as follows.
+
+1. If the guest callback is installed, request cancellation and withdraw a pending command. Allow 100 ms for a dispatch in progress to reach the bootstrap. If a worker signed in for this sequence, wait for all three exit markers. [Firmware idle alone does not prove completion](#firmware-dispatch-finding-2026-11-09).
+2. Clear the callback before releasing the mailbox. With no callback, an abandoned guest lock carries a host marker at guest arena offset 3968. For an unmarked lock the host waits up to two seconds to acquire it normally. It never takes a lock based on elapsed time alone.
+3. Under the mailbox lock, clear the guest arena, loader and bootstrap, then release the lock. A subsequent job opens a fresh session.
+
+If workers remain active, ownership is unclear or the buffer contains unrecognized code, the host refuses to reuse it. Check `journalctl -u hexecutord.service -b` for the reason. Startup logs a failed attempt and session open retries it, so a listening socket alone does not verify recovery. Restart the headset if the fault persists. Do not clear the callback, history or lock by hand.
+
+### Exclusive session diagnostics
 
 `hexecutor/benchmarks/depth_state.py` inspects service/worker state. `hexecutor/benchmarks/chunk_map.py` checks owned memory. Preserve the reports when a worker times out or cleanup fails. A zero process exit code, an old JSON file, or restored output buffers alone does not prove the DSP session exited cleanly.
 
@@ -51,6 +67,15 @@ A session that opens on a stuck DSP now fails with `CDSP firmware is stuck at co
 Read-only disassembly of the pinned `cdsp_sm8650.mbn` (SHA-256 `4f9fd567eb582c24f1f960a6525fafb0bd75733223ffa7ce8d6541cfd2a62b1c`) maps the control words to DSP addresses `0xf0a91000`, `+4`, and `+8`. The request handler writes state 2 at `0x87000438`. It samples the third control word at `0x870005a0`: value 4 calls the FLOPS worker routine at `0x87003850`, while value 8 takes another worker-dispatch path at `0x87000600`. Both paths must pass a heavyweight transaction synchronization at `0x870006a0` (implementation `0x87003040`) before state 3 is written at `0x870006a8`; state 1 follows at `0x87000754`. The value 8 in a later snapshot does not establish which branch was taken when the handler sampled it. No elapsed-time exit was found in this completion path. The 50-million-unit warning loop at `0x87000450` is the separate wait for the CPU to read results; that warning also occurs on clean wakes.
 
 A read-only snapshot on this date found `(2,0,8)` with exit sequence 132, all four worker `EXITED` markers at that sequence and zero worker errors, VTCM lease phase 2, cleared JTLB and clock markers, and the callback still registered. Thus the custom workers had published their exit before the firmware published state 3. The journal shows wakes at 03:27:26.947, 03:27:27.225, 03:27:27.331, and 03:27:28.300 before the stuck state; the final two are 0.969 s apart, consistent with wake rotation, although the exact binary and runtime wake setting for that run have not been established. The snapshot does not identify the exact firmware instruction where it stopped; a DSP PC trace would be required to distinguish the completion-count wait, cache maintenance, and transaction synchronization.
+
+Further reading of the same image, 2026-12-29, gives the whole sequence for command 4:
+
+1. The handler sleeps until `dsp_service` signals it, and goes back to sleep while the command word is 1. Otherwise it sets control 2.
+2. It waits up to 50 ms for the ownership word to be 1. If that never happens it logs `Timeout reached while waiting for the CPU to provide input data`, sets control and command to 1, and runs nothing.
+3. It resumes hardware threads 0–2. Each runs a benchmark loop of a million iterations, adds itself to the completion count, and only then calls the callback (`0x87000f0c`). The handler runs the same loop and waits for three completions (`0x870038e8`).
+4. It sets control 3 and waits up to 50 ms for the ownership word to be 0, logging `Timeout reached while waiting for the CPU to read the results` if it is not. Either way it then sets control and command to 1.
+
+So **neither control 3 nor control 1 means that custom workers have returned**. Only their own exit markers do. Guest jobs on a worn headset spent about 3.4 ms at `(2,1,4)`, which is the benchmark loop, and the rest of their time at `(3,1,4)`. A job that lasts more than 50 ms after that reads `(1,1,1)` while it still runs.
 
 For long host sessions, keep the host memory and package resident but end each firmware wake with the normal `EXIT` packet, wait for the firmware completion state, acknowledge it, verify worker/JTLB/VTCM/clock restoration, and issue a new wake before further commands. The one-second rotation in the transport implements this pattern for idle gaps and between commands. It cannot interrupt a command or host operation while the session mutex is held, so it is not a hard one-second limit. Do not schedule a command whose measured worst-case duration can consume the remaining wake budget. The 2026-11-09 incident means this rotation is not yet a demonstrated reliable solution: identify the deployed binary and capture per-wake exit duration, control transitions, and firmware PC before changing the wake limit or relying on long sessions.
 

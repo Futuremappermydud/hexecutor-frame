@@ -27,7 +27,14 @@ extern "C" {
 /* Uncached DDR after the private scratch and before the VTCM backup. */
 #define Q16P_LOW_SPILL_START 0x4000000u
 #define Q16P_LOW_SPILL_END 0x6000000u
+#define Q16P_EYE_SAFE_VTCM_BYTES 0x700000u
+#ifdef Q16_EYE_SAFE
+/* Eye-safe exclusive mode leases only [0x31000000, 0x31700000) so Valve's
+ * eyetracking client keeps its VTCM at 0x31700000..~0x317d4600 untouched. */
+#define Q16P_VTCM_BYTES Q16P_EYE_SAFE_VTCM_BYTES
+#else
 #define Q16P_VTCM_BYTES 0x800000u
+#endif
 /* The last VTCM tile is never placed by QNN; it holds the HMX completion store. */
 #define Q16P_COMPLETION_OFFSET (Q16P_VTCM_BYTES - 2048u)
 #define Q16_VTCM_GRANULE 2048u

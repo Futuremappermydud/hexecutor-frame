@@ -12,8 +12,9 @@ _Static_assert(sizeof(HxHeader) == 256, "HXFG header ABI");
 _Static_assert(sizeof(HxTensor) == 32, "HXFG tensor ABI");
 _Static_assert(sizeof(HxOp) == 64, "HXFG operator ABI");
 
+uint32_t hx_dtype_bytes(uint32_t dtype) { return dtype == HX_DTYPE_UINT8 ? 1u : 4u; }
 uint32_t hx_tensor_bytes(const HxTensor *t) {
-    uint64_t n = (uint64_t)t->h * t->w * t->stride * 4u;
+    uint64_t n = (uint64_t)t->h * t->w * t->stride * hx_dtype_bytes(t->dtype);
     return n <= UINT32_MAX - 127u ? ((uint32_t)n + 127u) & ~127u : 0;
 }
 uint32_t hx_tensor_elements(const HxTensor *t) { return t->h * t->w * t->c; }
@@ -212,6 +213,107 @@ static int sdpa_dims(const HxGraph *g, const HxOp *o,
     if (Dv_out) *Dv_out = Dv;
     return 1;
 }
+/* ---- Integer graphs: contract at HX_CONV_U8 in graph.h ---- */
+int hx_graph_is_u8(const HxGraph *g) { return g->tensors[0].dtype == HX_DTYPE_UINT8; }
+static uint32_t u8_groups(const HxTensor *t) { return (t->stride + 31u) / 32u; }
+uint64_t hx_u8_workspace(const HxGraph *g, const HxOp *o) {
+    if (o->kind != HX_CONV_U8)
+        return 0;
+    const uint64_t pairs = (uint64_t)o->p[0] * o->p[1] * u8_groups(&g->tensors[o->x]);
+    const uint64_t nb = u8_groups(&g->tensors[o->out]);
+    const uint64_t weights = (pairs * nb * 1024u + 2047u) & ~(uint64_t)2047u;
+    return weights + ((nb * 256u + 2047u) & ~(uint64_t)2047u) + (pairs + nb) * 2048u + 2048u;
+}
+static int conv_u8_valid(const HxGraph *g, const HxOp *o) {
+    const HxTensor *a = &g->tensors[o->x], *b = &g->tensors[o->out];
+    const uint32_t *p = o->p, k = p[0], s = p[2], nb = u8_groups(b);
+    if (p[1] != k || p[3] != s || !((k == 3 && (s == 1 || s == 2)) || (k == 1 && s == 1)) ||
+        p[4] > 1 || p[5] > 1 || (k == 1 && (p[4] || p[5])) || p[8] > 0xffffu ||
+        (p[8] & 255u) > p[8] >> 8 || p[9] > 255 || p[10])
+        return 0;
+    if (a->stride % 32u && a->c != 1)
+        return 0;
+    if ((b->h - 1u) * s >= a->h + p[4] || (b->w - 1u) * s >= a->w + p[5])
+        return 0;
+    const uint64_t pairs = (uint64_t)k * k * u8_groups(a);
+    if (!constant(g, p[6], pairs * nb * 1024u) || !constant(g, p[7], (uint64_t)nb * 256u))
+        return 0;
+    const int64_t room = (int64_t)INT32_MAX - (int64_t)(pairs * 32u * 32640u);
+    const uint32_t *table = (const uint32_t *)(g->constants + p[7]);
+    for (uint32_t n = 0; n < nb; n++, table += 64)
+        for (uint32_t j = 0; j < 32; j++) {
+            const uint32_t word = table[j], e = word >> 10 & 31u;
+            const int64_t bias = (int32_t)table[32 + j];
+            if (word & ~0x80407fffu || e < 1 || e > 20 || (bias < 0 ? -bias : bias) > room)
+                return 0;
+        }
+    return 1;
+}
+/* Portable, and the definition of the operator: the HMX path (u8.c) must match every byte, including
+ * the padding channels. */
+static void conv_u8_op(const HxGraph *g, const HxOp *o, uint32_t part, uint32_t parts) {
+    const HxTensor *a = &g->tensors[o->x], *b = &g->tensors[o->out];
+    const uint32_t *p = o->p, k = p[0], s = p[2], groups = u8_groups(a), nb = u8_groups(b);
+    const int compact = a->stride % 32u != 0;
+    const uint8_t *x = g->arena + a->offset;
+    uint8_t *out = g->arena + b->offset, outside[32];
+    memset(outside, compact ? 0 : (int)p[9], 32);
+    outside[0] = (uint8_t)p[9];
+    const int32_t lo = (int32_t)(p[8] & 255u), hi = (int32_t)(p[8] >> 8);
+    for (uint32_t oy = b->h * part / parts; oy < b->h * (part + 1u) / parts; oy++)
+        for (uint32_t ox = 0; ox < b->w; ox++)
+            for (uint32_t n = 0; n < nb; n++) {
+                const int8_t *w = (const int8_t *)g->constants + p[6] + (size_t)n * groups * k * k * 1024u;
+                const uint32_t *table = (const uint32_t *)(g->constants + p[7]) + n * 64u;
+                int32_t acc[32];
+                memcpy(acc, table + 32, sizeof acc);
+                for (uint32_t c = 0; c < groups; c++)
+                    for (uint32_t t = 0; t < k * k; t++, w += 1024) {
+                        const int32_t iy = (int32_t)(oy * s + t / k) - (int32_t)p[4];
+                        const int32_t ix = (int32_t)(ox * s + t % k) - (int32_t)p[5];
+                        const uint8_t *v = outside;
+                        uint8_t lane[32] = {0};
+                        if (iy >= 0 && ix >= 0 && iy < (int32_t)a->h && ix < (int32_t)a->w) {
+                            v = x + ((size_t)iy * a->w + (size_t)ix) * a->stride + c * 32u;
+                            if (compact) {
+                                lane[0] = *v;
+                                v = lane;
+                            }
+                        }
+                        for (uint32_t r = 0; r < 8; r++) {
+                            const int32_t v0 = v[r * 4], v1 = v[r * 4 + 1], v2 = v[r * 4 + 2],
+                                          v3 = v[r * 4 + 3];
+                            if (!(v0 | v1 | v2 | v3))
+                                continue;
+                            const int8_t *row = w + r * 128u;
+                            for (uint32_t j = 0; j < 32; j++)
+                                acc[j] += v0 * row[j * 4] + v1 * row[j * 4 + 1] + v2 * row[j * 4 + 2] +
+                                          v3 * row[j * 4 + 3];
+                        }
+                    }
+                uint8_t *dst = out + ((size_t)oy * b->w + ox) * b->stride + n * 32u;
+                for (uint32_t j = 0; j < 32; j++) {
+                    const uint32_t word = table[j];
+                    const int64_t m2 = 2 * (1024 + (int64_t)(word & 1023u)) + (int64_t)(word >> 31);
+                    const int64_t q = acc[j] >> (20u - (word >> 10 & 31u));
+                    const int64_t v = ((2 * q + 1) * m2 + 32768) >> 16;
+                    dst[j] = (uint8_t)(v < lo ? lo : v > hi ? hi : v);
+                }
+            }
+}
+static void execute_u8(const HxGraph *g, const HxOp *o, uint32_t part, uint32_t parts) {
+    if (o->kind == HX_CONV_U8) {
+        conv_u8_op(g, o, part, parts);
+        return;
+    }
+    const HxTensor *a = &g->tensors[o->x], *y = &g->tensors[o->y], *b = &g->tensors[o->out];
+    const uint32_t pixels = b->h * b->w;
+    for (uint32_t i = pixels * part / parts; i < pixels * (part + 1u) / parts; i++) {
+        uint8_t *dst = g->arena + b->offset + (size_t)i * b->stride;
+        memcpy(dst, g->arena + a->offset + (size_t)i * a->stride, a->stride);
+        memcpy(dst + a->stride, g->arena + y->offset + (size_t)i * y->stride, y->stride);
+    }
+}
 static float hx_float(uint32_t bits);
 static int op_valid(const HxGraph *g, const HxOp *o) {
     const HxTensor *a = &g->tensors[o->x], *b = &g->tensors[o->out];
@@ -219,6 +321,7 @@ static int op_valid(const HxGraph *g, const HxOp *o) {
     uint32_t used = 0;
     switch (o->kind) {
     case HX_CONV:
+    case HX_CONV_U8:
         used = 11;
         break;
     case HX_DEPTHWISE:
@@ -350,6 +453,12 @@ static int op_valid(const HxGraph *g, const HxOp *o) {
                (uint64_t)kb * 2048u + (uint64_t)kb * 32u * b->stride * 2u + b->stride * 64u +
                        4096u + (uint64_t)kb * 256u <=
                    0x100000u;
+    }
+    if (hx_graph_is_u8(g)) {
+        if (o->kind == HX_CONCAT && (p[0] != 2 || a->c % 32u))
+            return 0;
+        if (o->kind != HX_CONCAT)
+            return o->kind == HX_CONV_U8 && conv_u8_valid(g, o);
     }
     switch (o->kind) {
     case HX_ADD:
@@ -726,6 +835,10 @@ uint32_t hx_graph_open(HxGraph *g, const void *image, uint32_t image_bytes, cons
             !span(t->offset, hx_tensor_bytes(t), limit) || (t->flags > 1u) ||
             (t->dtype >= HX_DTYPE_COUNT))
             return HX_SHAPE;
+        /* An integer graph is all uint8, without state. */
+        if ((t->dtype == HX_DTYPE_UINT8) != hx_graph_is_u8(g) ||
+            (t->dtype == HX_DTYPE_UINT8 && t->flags))
+            return HX_SHAPE;
     }
     uint8_t live[HXFG_MAX_TENSORS] = {0}, produced[HXFG_MAX_TENSORS] = {0};
     for (uint32_t i = 0; i < h->tensors; i++) {
@@ -812,7 +925,7 @@ uint32_t hx_graph_open(HxGraph *g, const void *image, uint32_t image_bytes, cons
                     }
                 }
         }
-        if (g->tensors[o->x].stride % 32u && o->kind != HX_CONV)
+        if (g->tensors[o->x].stride % 32u && o->kind != HX_CONV && o->kind != HX_CONV_U8)
             return HX_SHAPE;
         if (has_y && g->tensors[o->y].stride % 32u)
             return HX_SHAPE;
@@ -824,6 +937,9 @@ uint32_t hx_graph_open(HxGraph *g, const void *image, uint32_t image_bytes, cons
             return HX_SHAPE;
         if (out->stride % 32u || !op_valid(g, o))
             return HX_SHAPE;
+        if (((h->arena_bytes + 2047u) & ~2047u) + hx_u8_workspace(g, o) > HX_U8_VTCM_BYTES &&
+            hx_graph_is_u8(g))
+            return HX_RANGE;
         live[o->out] = produced[o->out] = 1;
         if (produces_z)
             live[o->z] = produced[o->z] = 1;
@@ -1002,23 +1118,25 @@ static HVX_Vector act(HVX_Vector v, uint32_t a) {
 static float element(const float *x, const HxTensor *t, uint32_t index) {
     return x[(index / t->c) * t->stride + index % t->c];
 }
-void hx_pack(float *dst, const float *src, const HxTensor *t) {
-    if (t->stride == t->c) {
-        memcpy(dst, src, hx_tensor_elements(t) * 4u);
+void hx_pack(void *dst, const void *src, const HxTensor *t) {
+    const uint32_t size = hx_dtype_bytes(t->dtype), row = t->c * size, stride = t->stride * size;
+    if (stride == row) {
+        memcpy(dst, src, hx_tensor_elements(t) * size);
         return;
     }
     for (uint32_t i = 0; i < t->h * t->w; i++) {
-        memcpy(dst + i * t->stride, src + i * t->c, t->c * 4u);
-        memset(dst + i * t->stride + t->c, 0, (t->stride - t->c) * 4u);
+        memcpy((uint8_t *)dst + i * stride, (const uint8_t *)src + i * row, row);
+        memset((uint8_t *)dst + i * stride + row, 0, stride - row);
     }
 }
-void hx_unpack(float *dst, const float *src, const HxTensor *t) {
-    if (t->stride == t->c) {
-        memcpy(dst, src, hx_tensor_elements(t) * 4u);
+void hx_unpack(void *dst, const void *src, const HxTensor *t) {
+    const uint32_t size = hx_dtype_bytes(t->dtype), row = t->c * size, stride = t->stride * size;
+    if (stride == row) {
+        memcpy(dst, src, hx_tensor_elements(t) * size);
         return;
     }
     for (uint32_t i = 0; i < t->h * t->w; i++)
-        memcpy(dst + i * t->c, src + i * t->stride, t->c * 4u);
+        memcpy((uint8_t *)dst + i * row, (const uint8_t *)src + i * stride, row);
 }
 /* HX_NORM, plain C on both targets (reference speed). Each part recomputes the statistics it
  * needs over all pixels and writes only pixels lo..hi-1; padding lanes are written zero. */
@@ -1529,7 +1647,11 @@ static void hx_lq_group_hvx(const uint8_t *grp, const int16_t *xq, const float *
  * boundaries; its DMA starts at the aligned-down first byte and covers 256 bytes past the last row for the
  * row kernel's window over-read (the constant pool keeps that padding). An engine that is busy or faults
  * leaves the op on the direct DDR path. */
+#ifdef HX_EYE_SAFE
+#define HX_LQ_RING 0x31600000u
+#else
 #define HX_LQ_RING 0x31700000u
+#endif
 #define HX_LQ_PART_BYTES 0x40000u
 #define HX_LQ_SLOTS 4u
 #define HX_LQ_SLOT_BYTES (HX_LQ_PART_BYTES / HX_LQ_SLOTS)
@@ -2374,6 +2496,10 @@ static int hx_single_pixel_hvx(const HxGraph *g, const HxOp *o, const float *x, 
 void hx_execute_op(const HxGraph *g, uint32_t index, uint32_t part, uint32_t parts) {
     const HxOp *o = &g->ops[index];
     const HxTensor *a = &g->tensors[o->x], *b = &g->tensors[o->out];
+    if (b->dtype == HX_DTYPE_UINT8) {
+        execute_u8(g, o, part, parts);
+        return;
+    }
 #ifdef __hexagon__
     if (o->kind == HX_DEPTHWISE && o->z == HXFG_NONE && o->p[0] == o->p[1]) {
         if (o->p[0] == 3) {

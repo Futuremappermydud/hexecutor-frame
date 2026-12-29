@@ -43,7 +43,7 @@ target_link_libraries(xrservice_broker_shim PRIVATE hexecutor_host ${CMAKE_DL_LI
 set_target_properties(xrservice_broker_shim PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_executable(hexecutord host/cpp/hexecutord.cpp host/cpp/tensor_reference.cpp)
+add_executable(hexecutord host/cpp/hexecutord.cpp host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
 add_executable(hexecutor_broker_bench host/cpp/broker_bench.cpp)
 target_link_libraries(hexecutor_broker_bench PRIVATE hexecutor_host)
 set_target_properties(hexecutor_broker_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
@@ -66,6 +66,10 @@ add_executable(hexecutor_jtlb_probe host/cpp/jtlb_probe_run.cpp)
 target_include_directories(hexecutor_jtlb_probe PRIVATE host/cpp)
 target_link_libraries(hexecutor_jtlb_probe PRIVATE hexecutor_host)
 set_target_properties(hexecutor_jtlb_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(hexecutor_guest_probe host/cpp/guest_probe_run.cpp)
+target_include_directories(hexecutor_guest_probe PRIVATE host/cpp)
+target_link_libraries(hexecutor_guest_probe PRIVATE hexecutor_host)
+set_target_properties(hexecutor_guest_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_executable(hexecutor_lfm_run host/cpp/lfm_run.cpp host/cpp/tensor_reference.cpp)
 target_include_directories(hexecutor_lfm_run PRIVATE native)
 target_link_libraries(hexecutor_lfm_run PRIVATE hexecutor_host)
@@ -108,6 +112,25 @@ if(FRAME_BUILD_TESTS)
     target_link_libraries(test_broker PRIVATE hexecutor_host)
     add_test(NAME broker COMMAND test_broker)
     set_tests_properties(broker PROPERTIES TIMEOUT 60)
+    add_executable(test_session_backend tests/test_session_backend.cpp
+        host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
+    target_include_directories(test_session_backend PRIVATE host/cpp native)
+    target_link_libraries(test_session_backend PRIVATE hexecutor_host)
+    add_test(NAME session_backend COMMAND test_session_backend)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_guest_session tests/test_guest_session.cpp
+            host/cpp/session_backend.cpp host/cpp/tensor_reference.cpp)
+        target_include_directories(test_guest_session PRIVATE host/cpp native)
+        target_link_libraries(test_guest_session PRIVATE hexecutor_host)
+        # Link the transport into the test so --wrap can redirect its device mmap.
+        if(BUILD_SHARED_LIBS)
+            target_sources(test_guest_session PRIVATE host/cpp/frame_transport.cpp)
+        endif()
+        target_link_options(test_guest_session PRIVATE "LINKER:--wrap=mmap")
+        add_test(NAME guest_session COMMAND test_guest_session)
+        set_tests_properties(guest_session PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        set_target_properties(test_guest_session PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    endif()
     add_executable(test_xrservice_featurenn tests/test_xrservice_featurenn.cpp)
     target_link_libraries(test_xrservice_featurenn PRIVATE hexecutor_host)
     add_test(NAME xrservice_featurenn COMMAND test_xrservice_featurenn)
@@ -127,14 +150,32 @@ if(FRAME_BUILD_TESTS)
     target_include_directories(test_tensor_graph PRIVATE native)
     target_link_libraries(test_tensor_graph PRIVATE hexecutor_host)
     add_test(NAME tensor_graph COMMAND test_tensor_graph)
+    add_executable(test_u8_graph tests/test_u8_graph.cpp host/cpp/session_backend.cpp
+        host/cpp/tensor_reference.cpp)
+    target_include_directories(test_u8_graph PRIVATE host/cpp native)
+    target_link_libraries(test_u8_graph PRIVATE hexecutor_host)
+    add_test(NAME u8_graph COMMAND test_u8_graph $<TARGET_FILE:hexecutord>)
     add_executable(test_tensor_pack tests/test_tensor_pack.cpp)
     target_include_directories(test_tensor_pack PRIVATE native)
     add_test(NAME tensor_pack COMMAND test_tensor_pack)
+    # The guest DSP runtime's C sources, renamed to hxr_* and built with its own headers. The DSP has no
+    # double-precision fused multiply-add, so pow must not use the host's.
+    file(GLOB GUEST_RUNTIME_SOURCES CONFIGURE_DEPENDS native/runtime/*.c native/runtime/musl/*.c)
+    add_library(guest_runtime_math OBJECT ${GUEST_RUNTIME_SOURCES})
+    target_include_directories(guest_runtime_math PRIVATE native/runtime/include)
+    target_compile_options(guest_runtime_math PRIVATE -O2 -ffreestanding -fno-builtin -ffp-contract=off
+        -fno-strict-aliasing -U__FP_FAST_FMA
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_math_rename.h")
+    add_executable(test_guest_math tests/test_guest_math.c $<TARGET_OBJECTS:guest_runtime_math>)
+    target_compile_options(test_guest_math PRIVATE -O2 -fno-builtin -ffp-contract=off)
+    target_link_libraries(test_guest_math PRIVATE m Threads::Threads)
+    add_test(NAME guest_math COMMAND test_guest_math)
 
     # Preserve the build-root test paths used by the broker gate and host scripts.
     set_target_properties(
-        test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_xrservice_featurenn
+        test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_session_backend
+        test_xrservice_featurenn
         test_xrservice_broker_shim test_dynamic_cdsp_mem test_cdsp_mem_core
-        test_graph_entry test_tensor_graph test_tensor_pack
+        test_graph_entry test_tensor_graph test_tensor_pack test_guest_math
         PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

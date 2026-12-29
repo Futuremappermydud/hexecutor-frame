@@ -1,0 +1,21 @@
+[Unit]
+Description=Hexecutor CDSP workload broker (guest mode)
+After=local-fs.target
+
+# Installed as hexecutord.service by get.sh --guest, in place of the exclusive-mode unit. Guest mode
+# takes short turns in Valve's shared DSP buffer: no kernel module, and eye tracking keeps running.
+[Service]
+Type=simple
+User=steamos
+Group=steamos
+RuntimeDirectory=hexecutor
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+# /tmp must be the real one: /tmp/depth-model-cdsp.lock keeps two DSP hosts apart.
+PrivateTmp=no
+ExecStart=/opt/hexecutor/bin/hexecutord --guest --socket /run/hexecutor/hexecutord.sock --loader /opt/hexecutor/dsp/qd_loader.elf --engine /opt/hexecutor/dsp/engine_guest.elf --bootstrap /opt/hexecutor/dsp/bootstrap_guest.elf
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

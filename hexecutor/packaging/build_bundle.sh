@@ -28,16 +28,19 @@ done
 install -m 0644 "$7" "$stage/LOADER_LICENSE"
 install -m 0644 "$root/hexecutor/COPYING" "$stage/COPYING"
 install -m 0644 "$script_dir/hexecutord.service" "$stage/hexecutord.service"
+install -m 0644 "$script_dir/99-cdsp-mem.rules" "$stage/99-cdsp-mem.rules"
 cat > "$stage/NOTICE" <<'EOF'
 Hexecutor host and DSP sources: LGPL-3.0-or-later, see the source headers.
 cdsp_mem kernel module: GPL-2.0, source included in module/source/.
-Repository: https://github.com/Futuremappermydud/frame-spatial-runtime
+Repository: https://github.com/Futuremappermydud/hexecutor-frame
 The verified loader's separate distribution terms are in LOADER_LICENSE.
+The engine, bootstrap and chunk probe in dsp/ statically link runtime libraries of the Qualcomm Hexagon Tools.
+The LGPL does not cover those libraries.
 EOF
 kernel=$(modinfo -F vermagic "$stage/module/cdsp_mem.ko" | awk '{print $1}')
 [[ -n "$kernel" ]] || { echo "module has no kernel vermagic" >&2; exit 1; }
 printf '%s\n' "$kernel" > "$stage/kernel-release"
-(cd "$stage" && sha256sum bin/* dsp/* module/cdsp_mem.ko module/source/* COPYING LOADER_LICENSE NOTICE hexecutord.service kernel-release > SHA256SUMS)
+(cd "$stage" && sha256sum bin/* dsp/* module/cdsp_mem.ko module/source/* COPYING LOADER_LICENSE NOTICE hexecutord.service 99-cdsp-mem.rules kernel-release > SHA256SUMS)
 mkdir -p "$(dirname "$out")"
 tar -C "$stage" -czf "$out" .
 (cd "$(dirname "$out")" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")

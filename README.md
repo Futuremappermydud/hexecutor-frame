@@ -2,6 +2,23 @@
 
 This repository contains **Hexecutor**, a reusable native execution engine for Qualcomm Hexagon DSPs, alongside a Steam Frame depth application and model development samples. Hexecutor provides host transport, DSP programs, kernels, memory management, and scheduling. Projects with supported Hexagon workloads can use its C++ API with their own model contracts, artifacts, inputs, and outputs.
 
+## Install on a Steam Frame
+
+Check [Releases](https://github.com/Futuremappermydud/hexecutor-frame/releases) for a compatible guest build. Once a stable release is available, run this in a terminal on the Frame.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Futuremappermydud/hexecutor-frame/monorepo/hexecutor/install.sh | bash
+```
+
+This installs the Hexecutor service that supported apps use. It adds no kernel module, and eye tracking keeps running. To update or remove it later:
+
+```sh
+/opt/hexecutor/install.sh update
+/opt/hexecutor/install.sh uninstall
+```
+
+See the [install guide](docs/hexecutor/install.md) for test releases, troubleshooting, and the kernel-module version.
+
 ## Components
 
 | Component | Role |
@@ -34,4 +51,4 @@ Weights, generated model headers, execution packages, captures, and datasets are
 
 ## License
 
-Hexecutor is `LGPL-3.0-or-later`; its kernel modules have separate `GPL-2.0` terms. See the [Hexecutor license and distribution terms](hexecutor/LICENSE.md). Model weights, datasets, and third-party components retain their own upstream licenses and attribution.
+The root [LICENSE](LICENSE) covers `hexecutor/`, which is `LGPL-3.0-or-later`; its kernel modules are `GPL-2.0`. See the [distribution terms](hexecutor/LICENSE.md) for what to ship alongside it. The Frame application (`depth-runtime/`) and the samples are outside it: some files there name their own license, and the rest do not have one yet. Model weights, datasets, and third-party components keep their own upstream licenses and attribution.

@@ -13,7 +13,9 @@
 #endif
 
 #define QDVT_BASE          0x31000000u
+#ifndef QDVT_BYTES
 #define QDVT_BYTES         0x00800000u
+#endif
 #define QDVT_BACKUP_BASE   0xa6000000u
 #define QDVT_BACKUP_BYTES  0x00800000u
 #define QDVT_TLB8          8u

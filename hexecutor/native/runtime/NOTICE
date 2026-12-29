@@ -1,0 +1,79 @@
+Runtime code in the Hexecutor guest DSP images
+==============================================
+
+This notice covers engine_guest.elf and bootstrap_guest.elf. These images link no library from a toolchain.
+Their C library functions and compiler helpers come from hexecutor/native/runtime in the Hexecutor sources
+(https://github.com/Futuremappermydud/hexecutor-frame). That directory holds original code and unmodified files
+from two other projects. The loader, qd_loader.elf, is a separate program and is not covered here.
+
+
+1. Hexecutor
+------------
+
+Files:    hx_runtime.c, hx_mathf.c and include/
+License:  LGPL-3.0-or-later. See COPYING.LESSER and COPYING.
+
+
+2. musl 1.2.5
+-------------
+
+Files:    musl/, unmodified, from src/math/ and src/internal/libm.h
+Project:  https://musl.libc.org/
+Release:  https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          sha256 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+License:  MIT for musl as a whole, with the per-file notices below. The full text is in musl/COPYRIGHT.
+
+Copyright (c) 2005-2020 Rich Felker, et al.
+
+exp_data.c, exp_data.h, pow.c, pow_data.c and pow_data.h carry this notice:
+
+    Copyright (c) 2018, Arm Limited.
+    SPDX-License-Identifier: MIT
+
+exp2f_data.c, exp2f_data.h, powf.c, powf_data.c and powf_data.h carry this notice:
+
+    Copyright (c) 2017-2018, Arm Limited.
+    SPDX-License-Identifier: MIT
+
+__cos.c, __sin.c, __rem_pio2.c and __rem_pio2_large.c came to musl from FreeBSD and carry this notice:
+
+    ====================================================
+    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+    Developed at SunSoft, a Sun Microsystems, Inc. business.
+    Permission to use, copy, modify, and distribute this
+    software is freely granted, provided that this notice
+    is preserved.
+    ====================================================
+
+In __rem_pio2.c the notice also says:
+
+    Optimized by Bruce D. Evans.
+
+cos.c and sin.c came to musl from FreeBSD and carry this notice:
+
+    ====================================================
+    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+    Developed at SunPro, a Sun Microsystems, Inc. business.
+    Permission to use, copy, modify, and distribute this
+    software is freely granted, provided that this notice
+    is preserved.
+    ====================================================
+
+The other musl files carry no notice of their own. musl/COPYRIGHT covers them.
+
+
+3. LLVM compiler-rt 19.1.7
+--------------------------
+
+Files:    llvm/, unmodified, from compiler-rt/lib/builtins/hexagon, and compiler-rt/LICENSE.TXT
+Project:  https://github.com/llvm/llvm-project
+Release:  tag llvmorg-19.1.7, commit cd708029e0b2869e80abe31ddb175f7c35361f90
+License:  Apache-2.0 WITH LLVM-exception. The full text is in llvm/LICENSE.TXT.
+
+Each source file carries this notice:
+
+    Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+    See https://llvm.org/LICENSE.txt for license information.
+    SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception

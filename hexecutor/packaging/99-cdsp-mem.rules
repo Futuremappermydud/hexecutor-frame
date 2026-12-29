@@ -1,0 +1,2 @@
+# Restrict /dev/cdsp_mem to root and the hexecutord service group (steamos) instead of world-writable 0666.
+KERNEL=="cdsp_mem", OWNER="root", GROUP="steamos", MODE="0660"

@@ -2,6 +2,7 @@
 
 ## Start here
 
+- [Install Hexecutor on a Steam Frame](hexecutor/install.md) covers the guest service and updates.
 - [System architecture](architecture.md) maps the executor, Frame depth runtime and model samples.
 - [Build and run](getting-started.md) covers host and headset entry points.
 - [Development and validation](development.md) describes the portable checks and evidence required for changes.
@@ -32,4 +33,4 @@
 | Hands | [MediaPipe RGB](model-development/hand-tracking.md), [Mercury stereo](model-development/mercury-hand-tracking.md), [stereo NIR](model-development/nir-hand-tracking.md) |
 | Controllers | [XRService FeatureNN](model-development/controller-featurenn.md) |
 
-Keep active working notes in the ignored root `research/` and `research_notes/` directories. The tracked [temporal-fusion report](../reports/Temporal%20depth%20fusion%20for%20Frame.md) and [executor fusion handoff](../hexecutor/frame/handoffs/HANDOFF_FUSION.md) are preserved project records.
+Keep active working notes in the ignored root `research/` and `research_notes/` directories. See [reconstruction](runtime/reconstruction.md) for the published fusion documentation.

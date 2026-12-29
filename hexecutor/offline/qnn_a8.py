@@ -94,8 +94,9 @@ def _block_zap(L, node):
         for src, dst in zip(table.get("sources", ()), table["blocks"]):
             L.op("MOVE", L.vtcm_block(src), out=L.vtcm_block(dst))
         first = len(L.words)
+        completion = getattr(L, "completion", COMPLETION)
         for b in table["blocks"]:
-            if b % BLOCK or b + BLOCK > COMPLETION:
+            if b % BLOCK or b + BLOCK > completion:
                 raise ValueError("zap block outside VTCM")
             L.words.append(b)
         L.op("ZAP_U8", p=(first, len(table["blocks"]), column, fill))

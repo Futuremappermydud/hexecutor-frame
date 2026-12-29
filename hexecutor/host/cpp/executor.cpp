@@ -71,17 +71,19 @@ VtcmFingerprint fingerprint_rows(const uint8_t *snapshot, uint32_t begin, uint32
 #endif
 }
 
-VtcmFingerprint fingerprint_snapshot(const uint8_t *snapshot) {
+VtcmFingerprint fingerprint_snapshot(const uint8_t *snapshot,
+                                     uint32_t rows = vtcm_snapshot_rows) {
 #if defined(__linux__) && defined(__aarch64__)
     // The write-combined mapping is read-latency limited. Independent readers
     // keep more requests in flight while the transport still owns the backup.
     constexpr uint32_t reader_count = 4;
-    constexpr uint32_t rows_per_reader = vtcm_snapshot_rows / reader_count;
+    const uint32_t rows_per_reader = rows / reader_count;
     try {
         std::array<std::future<VtcmFingerprint>, reader_count - 1> readers;
         for (uint32_t i = 0; i < readers.size(); ++i)
             readers[i] = std::async(std::launch::async, fingerprint_rows, snapshot,
-                                    (i + 1) * rows_per_reader, (i + 2) * rows_per_reader);
+                                    (i + 1) * rows_per_reader,
+                                    i + 2 == reader_count ? rows : (i + 2) * rows_per_reader);
         auto hash = fingerprint_rows(snapshot, 0, rows_per_reader);
         for (auto &reader : readers) {
             const auto part = reader.get();
@@ -93,7 +95,7 @@ VtcmFingerprint fingerprint_snapshot(const uint8_t *snapshot) {
         // Futures join before falling back to one reader.
     }
 #endif
-    return fingerprint_rows(snapshot, 0, vtcm_snapshot_rows);
+    return fingerprint_rows(snapshot, 0, rows);
 }
 } // namespace
 
@@ -136,9 +138,10 @@ void Program::validate() const {
         for (const auto *group : {&inputs, &outputs})
             for (const auto &spec : *group)
                 require(spec.type == ScalarType::f32 || spec.type == ScalarType::i32 ||
+                            (backend == Backend::tensor_f32 && spec.type == ScalarType::u8) ||
                             (backend == Backend::qnn16_f16 && group == &outputs &&
                              (spec.type == ScalarType::u16 || spec.type == ScalarType::f16)),
-                        "tensor backend requires float32 or int32 I/O (QNN16 outputs may be raw u16 or f16)");
+                        "tensor backend requires float32, int32 or uint8 I/O (QNN16 outputs may be raw u16 or f16)");
     }
     for (const auto *group : {&inputs, &outputs}) {
         std::vector<std::string> names;
@@ -350,12 +353,168 @@ Program load_tensor_program(const std::filesystem::path &image,
         ScalarType st = ScalarType::f32;
         if (t.dtype == HX_DTYPE_INT32 || t.dtype == HX_DTYPE_BOOL)
             st = ScalarType::i32;
+        else if (t.dtype == HX_DTYPE_UINT8)
+            st = ScalarType::u8;
         group.push_back({std::string(input ? "input" : "output") + std::to_string(group.size()),
                          st,
                          {1, t.h, t.w, t.c}});
     }
     p.validate();
     return p;
+}
+
+namespace {
+constexpr uint32_t guest_code_limit = 0x80000u;
+static_assert(guest_arena_bytes == 0x6000u + guest_code_limit + guest_pool_bytes,
+              "service page, engine and pool fill the guest DMA tail");
+uint32_t align128(size_t n) { return uint32_t((n + 127u) & ~size_t(127)); }
+// Packed inputs then outputs, each rounded up to 128 bytes (engine.c).
+uint32_t guest_exchange(const HxGraph &g) {
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < g.header->inputs + g.header->outputs; i++)
+        bytes += align128(hx_tensor_bytes(&g.tensors[g.io[i]]));
+    require(bytes <= guest_pool_bytes, "guest graph I/O exceeds the 5.34 MiB shared DMA window");
+    return std::max<uint32_t>(uint32_t(bytes), 128u);
+}
+void check_guest_graph(const HxGraph &g, const Bytes &image) {
+    require(persistent_state_extent(image) == 0,
+            "guest mode does not support persistent state graphs");
+    require(g.header->arena_bytes <= guest_vtcm_bytes,
+            "guest graph VTCM arena exceeds 6 MiB eye-safe limit");
+}
+size_t guest_pool_use(const HxGraph &g, size_t image, size_t constants) {
+    return size_t(align128(image)) + align128(constants) + guest_exchange(g);
+}
+void check_guest_pool(size_t used) {
+    require(used <= guest_pool_bytes,
+            "guest models exceed the 5.34 MiB shared DMA window (" + std::to_string(used) + " of " +
+                std::to_string(guest_pool_bytes) + " bytes)");
+}
+} // namespace
+size_t check_guest_programs(const std::vector<Program> &programs) {
+    require(programs.size() <= HXFG_MAX_GRAPHS, "invalid program count");
+    size_t used = 0;
+    for (const auto &p : programs) {
+        require(p.backend == Backend::tensor_f32,
+                "guest mode currently supports tensor_f32 programs only");
+        const auto image = read_file(p.image), constants = read_file(p.constants);
+        const auto g = preflight_tensor(image, constants);
+        check_guest_graph(g, image);
+        used += guest_pool_use(g, image.size(), constants.size());
+    }
+    check_guest_pool(used);
+    return used;
+}
+
+namespace {
+/* Where a tensor session keeps its parts, as offsets into the private window. Session::open and
+ * tensor_capacity_problem must agree, so both use these limits, place() and state_layout(). */
+struct Region {
+    uint32_t begin, limit;
+};
+constexpr Region image_region{1u << 20, (16u << 20) - 4096}, arena_region{16u << 20, (32u << 20) - 4096},
+    constant_region{32u << 20, (96u << 20) - 4096}; /* above 96 MiB: VTCM backup, L2, guards */
+
+/* The next offset for n bytes between two 128-byte guards; false when they would pass `limit`. */
+bool place(uint32_t &cursor, uint32_t limit, size_t n, uint32_t &offset) {
+    offset = (cursor + 255) & ~127u;
+    const uint32_t end = (offset + uint32_t(n) + 127) & ~127u;
+    if (end > limit)
+        return false;
+    cursor = end + 128;
+    return true;
+}
+/* Pools that do not fit the low region go above the first 128 MiB, inside the engine's window. */
+Region high_constant_region(size_t window_bytes) {
+    return {HXFG_HIGH_CONSTANT_START, uint32_t(std::min<size_t>(window_bytes - 8192, HXFG_HIGH_CONSTANT_END))};
+}
+size_t constant_need(const std::vector<size_t> &pools) {
+    size_t need = 0;
+    for (size_t bytes : pools)
+        need += ((bytes + 127) & ~size_t(127)) + 512;
+    return need;
+}
+
+/* Persistent tensors carry a name hash (reserved[1]); graphs that use the same name share one
+ * place, and each distinct name gets its own, so stages of one model never alias. Tensors
+ * without a name keep the offset the lowering gave them, below all named ones. */
+struct StateLayout {
+    std::map<uint32_t, uint32_t> offsets;
+    size_t bytes = 0;
+};
+StateLayout state_layout(const std::vector<HxGraph> &graphs, size_t reserved) {
+    StateLayout layout;
+    layout.bytes = reserved;
+    const auto align = [](size_t v) { return (v + 127) & ~size_t(127); };
+    const auto each = [&](const std::function<void(const HxTensor &)> &visit) {
+        for (const auto &g : graphs)
+            for (uint32_t j = 0; j < g.header->tensors; j++)
+                if (g.tensors[j].reserved[0] & HX_TENSOR_PERSISTENT)
+                    visit(g.tensors[j]);
+    };
+    each([&](const HxTensor &t) {
+        if (t.reserved[1] == 0)
+            layout.bytes = std::max(layout.bytes, size_t(t.offset + hx_tensor_bytes(&t)));
+    });
+    layout.bytes = align(layout.bytes);
+    std::map<uint32_t, size_t> sizes;
+    each([&](const HxTensor &t) {
+        if (t.reserved[1] == 0)
+            return;
+        const size_t bytes = hx_tensor_bytes(&t);
+        const auto [it, fresh] = sizes.emplace(t.reserved[1], bytes);
+        if (fresh) {
+            layout.offsets[t.reserved[1]] = uint32_t(layout.bytes);
+            layout.bytes = align(layout.bytes + bytes);
+        } else {
+            require(it->second == bytes, "shared persistent state sizes differ");
+        }
+    });
+    return layout;
+}
+} // namespace
+
+std::string tensor_capacity_problem(const std::vector<Program> &programs) {
+    if (programs.size() > HXFG_MAX_GRAPHS)
+        return "a session holds at most " + std::to_string(HXFG_MAX_GRAPHS) + " models";
+    std::vector<Bytes> images;
+    std::vector<HxGraph> graphs;
+    std::vector<size_t> pools;
+    for (const auto &p : programs) {
+        require(p.backend == Backend::tensor_f32, "capacity is only modelled for HXFG programs");
+        images.push_back(read_file(p.image));
+        persistent_state_extent(images.back()); // bounds-checks the header and tensor table
+        HxGraph g{};
+        g.header = reinterpret_cast<const HxHeader *>(images.back().data());
+        g.tensors = reinterpret_cast<const HxTensor *>(images.back().data() + g.header->tensor_offset);
+        graphs.push_back(g);
+        pools.push_back(size_t(std::filesystem::file_size(p.constants)));
+    }
+    size_t window_bytes = size_t(128) << 20;
+    if (const char *env = std::getenv("HEXECUTOR_CHUNK_WINDOW_MB"))
+        window_bytes = std::max<size_t>(window_bytes, size_t(std::strtoul(env, nullptr, 10)) << 20);
+
+    uint32_t offset = 0, cursor = image_region.begin;
+    for (const auto &image : images)
+        if (!place(cursor, image_region.limit, image.size(), offset))
+            return "programs would need more than 15 MiB";
+    cursor = arena_region.begin;
+    for (const auto &g : graphs)
+        if (!place(cursor, arena_region.limit, g.header->arena_bytes, offset))
+            return "working memory would need more than 16 MiB";
+    Region region = constant_region;
+    if (window_bytes > (size_t(128) << 20) &&
+        (constant_need(pools) > region.limit - region.begin || std::getenv("HEXECUTOR_HIGH_CONSTANTS")))
+        region = high_constant_region(window_bytes);
+    cursor = region.begin;
+    const size_t state = state_layout(graphs, 0).bytes;
+    if (state)
+        pools.push_back(state);
+    for (size_t bytes : pools)
+        if (bytes > HXFG_MAX_CONSTANT_BYTES || !place(cursor, region.limit, bytes, offset))
+            return "weights and saved state would need more than " +
+                   std::to_string((region.limit - region.begin + 4096) >> 20) + " MiB";
+    return {};
 }
 
 struct Session::Impl {
@@ -370,6 +529,9 @@ struct Session::Impl {
     Artifacts artifacts;
     Bytes image, constants, engine, prepared;
     std::unique_ptr<Transport> transport;
+    std::unique_ptr<GuestTransport> guest_transport;
+    std::vector<uint32_t> guest_exchange_bytes;
+    uint32_t guest_stage_gen = 0;
     std::array<std::chrono::microseconds, HXFG_MAX_GRAPHS> last_dsp_time{};
     /* A run is warm when the previous command ran the same graph in the same
      * wake: only then are its resident VTCM records still staged. */
@@ -387,18 +549,18 @@ struct Session::Impl {
     bool high_constants = false, low_q16_spill = false;
     uint32_t cursor = 1 << 20, allocation_limit = (32u << 20) - 128, commands = 0;
     bool preserving = false, l2 = false, fourth = false, closed = false, initialized = false;
-    bool bootstrap_reuses_code = false;
+    bool bootstrap_reuses_code = false, eye_safe = false;
+    uint32_t vtcm_snapshot_bytes = 8u << 20;
     static bool feature(const Bytes &b, const std::string &s) {
         return std::search(b.begin(), b.end(), s.begin(), s.end()) != b.end();
     }
     uint32_t max_allocation = 32u << 20, guard_floor = 0;
     uint32_t allocate(size_t n) {
         require(n && n < max_allocation, "invalid resident allocation");
-        uint32_t off = (cursor + 255) & ~127u, end = (off + uint32_t(n) + 127) & ~127u;
-        require(end <= allocation_limit, "resident fixed data exceeds its region");
+        uint32_t off = 0;
+        require(place(cursor, allocation_limit, n, off), "resident fixed data exceeds its region");
         guards.emplace_back(off - 128, 128);
-        guards.emplace_back(end, 128);
-        cursor = end + 128;
+        guards.emplace_back(cursor - 128, 128);
         return off;
     }
     void check_guards() {
@@ -445,8 +607,25 @@ struct Session::Impl {
                 require(!artifacts.persistent_state_bytes && !artifacts.persistent_state_offset,
                         "Q16P spill/fill uses the session's state region");
             }
-            require(fourth && feature(engine, "HXTPART4"),
-                    "Q16P engine and bootstrap must both use four workers");
+            eye_safe = feature(boot, "HXEYESF1") || feature(engine, "HXEYESF1");
+            if (eye_safe) {
+                require(feature(boot, "HXEYESF1") && feature(engine, "HXEYESF1"),
+                        "eye-safe Q16P mode requires matching HXEYESF1 bootstrap and engine");
+                require(!fourth && feature(engine, "HXTPART3"),
+                        "eye-safe Q16P mode must use 3 workers (htid 0..2) so htid 3 eye "
+                        "tracking keeps its HVX context");
+                for (const auto &prog : q16)
+                    require(prog.header->vtcm_bytes == Q16P_EYE_SAFE_VTCM_BYTES,
+                            "eye-safe Q16P engine requires 7 MiB VTCM programs");
+                artifacts.keep_eye_running = true;
+                vtcm_snapshot_bytes = Q16P_EYE_SAFE_VTCM_BYTES;
+            } else {
+                require(fourth && feature(engine, "HXTPART4"),
+                        "Q16P engine and bootstrap must both use four workers");
+                for (const auto &prog : q16)
+                    require(prog.header->vtcm_bytes == Q16P_VTCM_BYTES,
+                            "standard Q16P engine requires 8 MiB VTCM programs");
+            }
             preserving = true;
             return;
         }
@@ -473,9 +652,39 @@ struct Session::Impl {
                     for (auto d : {t.h, t.w, t.c})
                         if (d != 1)
                             expected.push_back(d);
-                    require(shape == expected && spec.bytes() == size_t(hx_tensor_elements(&t)) * 4,
+                    require(shape == expected && spec.bytes() == size_t(hx_tensor_elements(&t)) * hx_dtype_bytes(t.dtype),
                             "tensor program I/O shape differs from image");
                 }
+            }
+            const bool integer = std::any_of(graphs.begin(), graphs.end(),
+                                             [](const HxGraph &g) { return hx_graph_is_u8(&g); });
+            const auto check_integer = [&] {
+                if (!integer)
+                    return;
+                require(feature(engine, "HXCNVU81"),
+                        "this tensor engine has no uint8 convolution (HXCNVU81); rebuild it");
+                require(artifacts.tensor_hmx, "uint8 convolution graphs require HMX");
+            };
+            if (artifacts.guest_mode) {
+                constexpr uint32_t guest_code_base = 0x88a28000u;
+                size_t used = 0;
+                for (size_t i = 0; i < graphs.size(); i++) {
+                    check_guest_graph(graphs[i], tensor_images[i]);
+                    guest_exchange_bytes.push_back(guest_exchange(graphs[i]));
+                    used += guest_pool_use(graphs[i], tensor_images[i].size(),
+                                           tensor_constants[i].size());
+                }
+                check_guest_pool(used);
+                auto boot = read_file(artifacts.bootstrap);
+                require(feature(boot, "HXGBOOT1"),
+                        "guest mode requires the 3-worker guest bootstrap (HXGBOOT1)");
+                engine = load_elf(read_file(artifacts.engine), guest_code_base, guest_code_limit);
+                require(feature(engine, "HXTENG01") && feature(engine, "HXGUEST1") &&
+                            feature(engine, "HXTPART3"),
+                        "guest mode requires the 3-worker guest tensor engine (HXGUEST1)");
+                check_integer();
+                preserving = false;
+                return;
             }
             auto boot = read_file(artifacts.bootstrap);
             require(feature(boot, "HXTBOOT1") && feature(boot, std::string("QDBOOT01\1\0\0\0", 12)),
@@ -483,8 +692,21 @@ struct Session::Impl {
             fourth = feature(boot, std::string("QDTHRD51\1\0\0\0", 12));
             engine = load_elf(read_file(artifacts.engine), 0xa0000000, 1 << 20);
             require(feature(engine, "HXTENG01"), "tensor engine feature missing");
-            require(fourth && feature(engine, "HXTPART4"),
-                    "tensor engine and bootstrap must both use four workers");
+            check_integer();
+            eye_safe = feature(boot, "HXEYESF1") || feature(engine, "HXEYESF1");
+            if (eye_safe) {
+                require(feature(boot, "HXEYESF1") && feature(engine, "HXEYESF1"),
+                        "eye-safe exclusive mode requires matching HXEYESF1 bootstrap and engine");
+                require(!fourth && feature(engine, "HXTPART3"),
+                        "eye-safe exclusive mode must use 3 workers (htid 0..2) so htid 3 eye "
+                        "tracking keeps its HVX context");
+                // Eye tracking stays running untouched: VTCM lease & workspace stay < 0x31700000.
+                artifacts.keep_eye_running = true;
+                vtcm_snapshot_bytes = 7u << 20;
+            } else {
+                require(fourth && feature(engine, "HXTPART4"),
+                        "tensor engine and bootstrap must both use four workers");
+            }
             const char *grouped = std::getenv("HEXECUTOR_LQ_GROUPED");
             if (feature(engine, "HXLQG001") && !(grouped && std::string(grouped) == "0"))
                 for (size_t i = 0; i < graphs.size(); i++)
@@ -492,6 +714,7 @@ struct Session::Impl {
             preserving = true;
             return;
         }
+        require(!artifacts.guest_mode, "guest mode currently supports tensor_f32 programs only");
         require(programs.size() == 1, "QDRX supports one program per session");
         image = read_file(program.image);
         constants = read_file(program.constants);
@@ -529,9 +752,63 @@ struct Session::Impl {
     }
     void open() {
 #ifdef __linux__
+        if (artifacts.guest_mode) {
+            constexpr uint32_t guest_service_bytes = 0x6000u;
+            constexpr uint32_t guest_pool_end = guest_arena_bytes - guest_service_bytes; // 0x5d8000
+            guest_transport = std::make_unique<GuestTransport>(artifacts, artifacts.bootstrap);
+            uint8_t *service = guest_transport->arena();
+            uint8_t *pool = service + guest_service_bytes;
+            std::memset(service, 0, guest_service_bytes);
+            std::copy(engine.begin(), engine.end(), pool);
+
+            tensor_config = HxSessionConfig{};
+            tensor_config.magic = HXFG_CONFIG_MAGIC;
+            tensor_config.version = 1;
+            tensor_config.code_bytes = uint32_t(engine.size());
+            tensor_config.graphs = uint32_t(programs.size());
+            tensor_config.state = 0;
+            tensor_config.state_bytes = 0;
+
+            uint32_t gcur = guest_code_limit;
+            auto galloc = [&](size_t n) -> uint32_t {
+                uint32_t off = (gcur + 127u) & ~127u;
+                uint32_t end = (off + uint32_t(n) + 127u) & ~127u;
+                require(end >= off && end <= guest_pool_end,
+                        "guest models exceed the 5.34 MiB shared DMA window");
+                gcur = end;
+                return off;
+            };
+            for (size_t i = 0; i < programs.size(); i++) {
+                auto &gc = tensor_config.graph[i];
+                gc.image = galloc(tensor_images[i].size());
+                gc.image_bytes = uint32_t(tensor_images[i].size());
+                std::copy(tensor_images[i].begin(), tensor_images[i].end(), pool + gc.image);
+                gc.constants = galloc(tensor_constants[i].size());
+                gc.constant_bytes = uint32_t(tensor_constants[i].size());
+                std::copy(tensor_constants[i].begin(), tensor_constants[i].end(),
+                          pool + gc.constants);
+                gc.arena = galloc(guest_exchange_bytes[i]);
+                gc.arena_bytes = guest_exchange_bytes[i];
+                std::memset(pool + gc.arena, 0, gc.arena_bytes);
+            }
+            std::memcpy(service + 4096, &tensor_config, sizeof(tensor_config));
+            put<uint32_t>(service, 3848, 0u); // last_stage_gen = 0
+            put<uint32_t>(service, 3844, ++guest_stage_gen);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            initialized = true;
+            return;
+        }
         const bool qnn16 = program.backend == Backend::qnn16_f16;
-        if (!qnn16)
-            verify_chunk_map(artifacts);
+        if (!qnn16) {
+            bool restored = true;
+            try {
+                verify_chunk_map(artifacts, &restored);
+            } catch (const std::exception &e) {
+                if (!restored)
+                    throw DeviceLost(e.what());
+                throw;
+            }
+        }
         size_t engine_window_mb = 128;
         if (const char *env = std::getenv("HEXECUTOR_CHUNK_WINDOW_MB")) {
             char *end = nullptr;
@@ -608,9 +885,11 @@ struct Session::Impl {
             bool restored = true;
             try {
                 transport = open_verified_qnn16_transport(artifacts, fourth, restored);
-            } catch (...) {
-                if (!restored)
+            } catch (const std::exception &e) {
+                if (!restored) {
                     lease.retain_size_on_release();
+                    throw DeviceLost(e.what());
+                }
                 throw;
             }
             transport->set_exit_check([this] { verify_exit(true); });
@@ -626,15 +905,15 @@ struct Session::Impl {
             tensor_config.version = 1;
             tensor_config.code_bytes = uint32_t(engine.size());
             tensor_config.graphs = uint32_t(programs.size());
-            allocation_limit = (16u << 20) - 4096;
+            allocation_limit = image_region.limit;
             for (size_t i = 0; i < programs.size(); i++) {
                 auto &c = tensor_config.graph[i];
                 c.image = allocate(tensor_images[i].size());
                 c.image_bytes = uint32_t(tensor_images[i].size());
                 std::copy(tensor_images[i].begin(), tensor_images[i].end(), memory + c.image);
             }
-            cursor = 16u << 20;
-            allocation_limit = (32u << 20) - 4096;
+            cursor = arena_region.begin;
+            allocation_limit = arena_region.limit;
             for (size_t i = 0; i < programs.size(); i++) {
                 auto &c = tensor_config.graph[i];
                 c.arena_bytes = q ? q16_arena_bytes(q16[i].header) : graphs[i].header->arena_bytes;
@@ -642,24 +921,26 @@ struct Session::Impl {
                 if (!q)
                     graphs[i].arena = memory + c.arena;
             }
-            cursor = 32u << 20;
+            cursor = constant_region.begin;
             /* The Q16P engine keeps its private, L1-cached scratch in
              * [56 MiB, 64 MiB - 4 KiB) of the same page (engine.c). */
             /* Tensor graphs may use relative [32, 96) MiB for constants (or higher when the loaded engine maps > 128 MiB);
              * the Q16P engine keeps its scratch in [56, 64) MiB. */
-            allocation_limit = q ? (56u << 20) - 128 : (96u << 20) - 4096; /* above 96 MiB: VTCM backup, L2, guards */
+            allocation_limit = q ? (56u << 20) - 128 : constant_region.limit;
             max_allocation = HXFG_MAX_CONSTANT_BYTES + 1u;
             /* Pools that do not fit the low region go above the first 128 MiB, inside the engine's mapped
              * window; the persistent state follows them there. */
             if (engine_mapped_bytes > (128u << 20)) {
-                uint64_t need = 0;
+                std::vector<size_t> pool_bytes;
                 for (const auto &c : tensor_constants)
-                    need += ((c.size() + 127) & ~size_t(127)) + 512;
+                    pool_bytes.push_back(c.size());
+                const size_t need = constant_need(pool_bytes);
                 if (q16_spill_bytes || need > allocation_limit - cursor || std::getenv("HEXECUTOR_HIGH_CONSTANTS")) {
                     require(engine_mapped_bytes > size_t(HXFG_HIGH_CONSTANT_START) + 8192,
                             "engine window too small for the high constant region");
-                    cursor = HXFG_HIGH_CONSTANT_START;
-                    allocation_limit = uint32_t(std::min<size_t>(engine_mapped_bytes - 8192, HXFG_HIGH_CONSTANT_END));
+                    const Region high = high_constant_region(engine_mapped_bytes);
+                    cursor = high.begin;
+                    allocation_limit = high.limit;
                     high_constants = true;
                 }
             }
@@ -672,39 +953,9 @@ struct Session::Impl {
             }
             const uint32_t constants_end = cursor;
             // Q16P jobs share temporary spill backing in the session state region.
-            size_t max_state_bytes = q16_spill_bytes;
-            /* Persistent tensors carry a name hash (reserved[1]); graphs that use the same name share one
-             * place, and each distinct name gets its own, so stages of one model never alias. Tensors
-             * without a name keep the offset the lowering gave them, below all named ones. */
-            std::map<uint32_t, uint32_t> shared_state_offsets;
-            const auto align_state = [](size_t v) { return (v + 127) & ~size_t(127); };
-            for (size_t i = 0; !q && i < programs.size(); i++) {
-                const auto *h = graphs[i].header;
-                for (uint32_t j = 0; j < h->tensors; j++) {
-                    const auto &t = graphs[i].tensors[j];
-                    if ((t.reserved[0] & HX_TENSOR_PERSISTENT) && t.reserved[1] == 0)
-                        max_state_bytes = std::max(max_state_bytes, size_t(t.offset + hx_tensor_bytes(&t)));
-                }
-            }
-            max_state_bytes = align_state(max_state_bytes);
-            std::map<uint32_t, size_t> shared_state_bytes;
-            for (size_t i = 0; !q && i < programs.size(); i++) {
-                const auto *h = graphs[i].header;
-                for (uint32_t j = 0; j < h->tensors; j++) {
-                    const auto &t = graphs[i].tensors[j];
-                    if (!(t.reserved[0] & HX_TENSOR_PERSISTENT) || t.reserved[1] == 0)
-                        continue;
-                    const size_t bytes = hx_tensor_bytes(&t);
-                    auto it = shared_state_offsets.find(t.reserved[1]);
-                    if (it == shared_state_offsets.end()) {
-                        shared_state_offsets[t.reserved[1]] = uint32_t(max_state_bytes);
-                        shared_state_bytes[t.reserved[1]] = bytes;
-                        max_state_bytes = align_state(max_state_bytes + bytes);
-                    } else {
-                        require(shared_state_bytes[t.reserved[1]] == bytes, "shared persistent state sizes differ");
-                    }
-                }
-            }
+            const auto layout = state_layout(q ? std::vector<HxGraph>{} : graphs, q16_spill_bytes);
+            const auto &shared_state_offsets = layout.offsets;
+            size_t max_state_bytes = layout.bytes;
             if (artifacts.persistent_state_bytes > 0)
                 max_state_bytes = std::max(max_state_bytes, artifacts.persistent_state_bytes);
             if (max_state_bytes > 0) {
@@ -809,6 +1060,80 @@ struct Session::Impl {
         return {bytes.begin(), bytes.end()};
     }
     std::vector<Bytes> run(const std::vector<Buffer> &values, size_t program_index) {
+        if (artifacts.guest_mode) {
+            require(!closed && guest_transport && initialized, "guest session is closed");
+            require(program_index < programs.size(), "program index out of range");
+            const auto &g = graphs[program_index];
+            const auto &p = programs[program_index];
+            const auto &gc = tensor_config.graph[program_index];
+            require(values.size() == p.inputs.size(), "input count mismatch");
+            for (size_t i = 0; i < values.size(); i++)
+                require(values[i].data && values[i].bytes == p.inputs[i].bytes(),
+                        "input buffer size mismatch");
+
+            uint8_t *service = guest_transport->arena();
+            uint8_t *exchange = service + 0x6000u + gc.arena;
+            uint32_t io_off = 0;
+            for (size_t i = 0; i < values.size(); i++) {
+                const auto &t = g.tensors[g.io[i]];
+                hx_pack(exchange + io_off, values[i].data, &t);
+                io_off += (hx_tensor_bytes(&t) + 127u) & ~127u;
+            }
+            const uint32_t out_io_start = io_off;
+
+            std::vector<Bytes> out;
+            auto timing = guest_transport->run_turn(
+                [&](uint32_t sequence) {
+                    uint32_t packet[7] = {
+                        0x32564451u,
+                        6u,
+                        sequence - 1u,
+                        3u,
+                        uint32_t(program_index),
+                        uint32_t(programs.size()),
+                        (artifacts.tensor_hmx ? 0u : 1u) | (artifacts.tensor_fp16 ? 0u : 2u)};
+                    std::memcpy(service, packet, sizeof(packet));
+                    put<uint32_t>(service, 2048, 0u);
+                    put<uint32_t>(service, 2052, 0u);
+                    put<uint32_t>(service, 3840, 0u);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    put<uint32_t>(service, 8, sequence);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                },
+                [&]() {
+                    require(get<uint32_t>(service, 2048) == HXFG_RESULT_MAGIC &&
+                                get<uint32_t>(service, 2052) == HX_OK &&
+                                get<uint32_t>(service, 2060) == g.header->ops,
+                            "guest tensor DSP command failed: error " +
+                                std::to_string(get<uint32_t>(service, 2052)) + " at op " +
+                                std::to_string(get<uint32_t>(service, 2056)));
+                    profile.cycles = get<uint64_t>(service, 2064);
+                    profile.timer_ticks = get<uint64_t>(service, 2080);
+                    profile.matrix_ops = get<uint32_t>(service, 2072);
+                    profile.blocked_fp16 = get<uint32_t>(service, 2076) != 0;
+                    const size_t n_prof = std::min<size_t>(g.header->ops, 1024u);
+                    profile.op_cycles.resize(n_prof);
+                    std::memcpy(profile.op_cycles.data(), service + 16384, n_prof * 8);
+                    uint32_t out_off = out_io_start;
+                    out.reserve(p.outputs.size());
+                    for (size_t i = 0; i < p.outputs.size(); i++) {
+                        const auto &t = g.tensors[g.io[g.header->inputs + i]];
+                        out.emplace_back(p.outputs[i].bytes());
+                        hx_unpack(out.back().data(), exchange + out_off, &t);
+                        out_off += (hx_tensor_bytes(&t) + 127u) & ~127u;
+                    }
+                },
+                [&] { // the engine looks at this word every eight operators
+                    put<uint32_t>(service, 3840, 1u);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                },
+                true /*clear_featurenn_flag*/,
+                {artifacts.guest_max_wait_ms, artifacts.guest_job_timeout_ms,
+                 artifacts.guest_stop_timeout_ms});
+            if (timing.busy)
+                throw BusyError("CDSP busy: Valve firmware holds control lock");
+            return out;
+        }
         require(!closed && transport && memory, "session is closed");
         require(program_index < programs.size(), "program index out of range");
         auto guard = transport->lock();
@@ -823,8 +1148,7 @@ struct Session::Impl {
                         "input buffer size mismatch");
             for (size_t i = 0; i < values.size(); i++) {
                 const auto &t = g.tensors[g.io[i]];
-                hx_pack(reinterpret_cast<float *>(g.arena + t.offset),
-                        static_cast<const float *>(values[i].data), &t);
+                hx_pack(g.arena + t.offset, values[i].data, &t);
             }
             auto *arena = transport->arena();
             const bool warm = last_graph == program_index &&
@@ -869,8 +1193,7 @@ struct Session::Impl {
             for (size_t i = 0; i < p.outputs.size(); i++) {
                 const auto &t = g.tensors[g.io[g.header->inputs + i]];
                 out.emplace_back(p.outputs[i].bytes());
-                hx_unpack(reinterpret_cast<float *>(out.back().data()),
-                          reinterpret_cast<const float *>(g.arena + t.offset), &t);
+                hx_unpack(out.back().data(), g.arena + t.offset, &t);
             }
             check_guards();
             return out;
@@ -989,11 +1312,12 @@ struct Session::Impl {
         }
         if (ran) {
             if (get<uint32_t>(a, 3328) != 0x31545651 || get<uint32_t>(a, 3332) != 2 ||
-                get<uint32_t>(a, 3336)) {
+                get<uint32_t>(a, 3336) || get<uint32_t>(a, 3328 + 36) != vtcm_snapshot_bytes) {
                 transport->retain("VTCM restoration not verified");
                 throw std::runtime_error("VTCM lease restoration failed");
             }
-            const auto hash = fingerprint_snapshot(memory + (96u << 20));
+            const auto hash =
+                fingerprint_snapshot(memory + (96u << 20), vtcm_snapshot_bytes / 128u);
             if (hash.xor_words != get<uint32_t>(a, 3328 + 44) ||
                 hash.weighted_sum != get<uint32_t>(a, 3328 + 48)) {
                 transport->retain("VTCM snapshot fingerprint mismatch");
@@ -1001,9 +1325,31 @@ struct Session::Impl {
             }
         }
     }
+    /* Any failure in here means the DSP was not shown to be as this session found it. */
     void close() {
+        try {
+            restore();
+        } catch (const DeviceLost &) {
+            throw;
+        } catch (const std::exception &e) {
+            throw DeviceLost(e.what());
+        }
+    }
+    void restore() {
         if (closed)
             return;
+        if (guest_transport) {
+            try {
+                guest_transport->close();
+            } catch (...) {
+                guest_transport.reset();
+                closed = true;
+                throw;
+            }
+            guest_transport.reset();
+            closed = true;
+            return;
+        }
         try {
             if (transport) {
                 transport->quiesce();
@@ -1124,7 +1470,22 @@ Session::Session(Program p, Artifacts a)
     : Session(std::vector<Program>{std::move(p)}, std::move(a)) {}
 Session::Session(std::vector<Program> ps, Artifacts a)
     : impl_(std::make_unique<Impl>(std::move(ps), std::move(a))) {
-    impl_->open();
+    try {
+        impl_->open();
+    } catch (const DeviceLost &) {
+        throw;
+    } catch (const std::exception &e) {
+        const std::string why = e.what();
+        try {
+            impl_->close();
+        } catch (const std::exception &after) {
+            throw DeviceLost(why + "; then " + after.what());
+        }
+        throw;
+    }
+}
+void Session::preflight(const std::vector<Program> &programs, const Artifacts &artifacts) {
+    Impl checked(programs, artifacts);
 }
 Session::~Session() = default;
 std::vector<Bytes> Session::run(const std::vector<Buffer> &values, size_t index) {

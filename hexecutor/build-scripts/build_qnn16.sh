@@ -8,10 +8,16 @@ cd "$(dirname "$0")/../.."
 : "${HEXECUTOR_SDK_ROOT:?set HEXECUTOR_SDK_ROOT to the Hexagon SDK root}"
 : "${HEXECUTOR_TOOLCHAIN_IMAGE:?set HEXECUTOR_TOOLCHAIN_IMAGE to an installed toolchain image}"
 slots="${HEXECUTOR_QDO_SLOTS:-8}"
+eye_safe="${HEXECUTOR_EYE_SAFE:-0}"
+defines="${QNN16_DEFINES:-}"
 out=qnn16
-[ "$slots" = 8 ] || out="qnn16-$slots"
+if [ "$eye_safe" = 1 ]; then
+  out=qnn16-eyesafe
+  defines="$defines -DQ16_EYE_SAFE=1"
+fi
+[ "$slots" = 8 ] || out="${out}-$slots"
 mkdir -p "hexecutor/native/build/$out"
-docker run --rm --pull never --platform linux/amd64 -e QNN16_DEFINES="${QNN16_DEFINES:-}" -e SLOTS="$slots" -e OUT="$out" \
+docker run --rm --pull never --platform linux/amd64 -e QNN16_DEFINES="$defines" -e SLOTS="$slots" -e OUT="$out" \
   -v "$HEXECUTOR_SDK_ROOT:/sdk:ro" -v "$PWD:/workspace" \
   -w /workspace/hexecutor/native "$HEXECUTOR_TOOLCHAIN_IMAGE" sh -eu -c '
 cc=/sdk/tools/HEXAGON_Tools/19.0.07/Tools/bin/hexagon-clang

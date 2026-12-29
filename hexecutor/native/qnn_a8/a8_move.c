@@ -213,7 +213,8 @@ static void mv_input(const MoveJob *j, uint32_t part, uint32_t parts) {
  * whose fraction is 2^-12 away from an integer, or whose est is below -1.5 or above 256.5 (it
  * saturates either way), has the exact code. Other lanes, NaN and infinities take the scalar
  * mv_input_code through this part's 256 bytes of the completion tile. */
-static void mv_input_grid(const MoveJob *j, const Q16Io *io, Qnn16Shape tile, uint8_t *out,
+/* Keep the following HMX leaves at their original addresses in the V75 timing build. */
+static void __attribute__((aligned(32))) mv_input_grid(const MoveJob *j, const Q16Io *io, Qnn16Shape tile, uint8_t *out,
                           uint32_t batch, int32_t y0, int32_t x0, uint32_t part, uint32_t parts) {
     const Q16Exec *e = j->e;
     const Q16Op *o = j->o;
@@ -288,27 +289,21 @@ static void mv_input_grid(const MoveJob *j, const Q16Io *io, Qnn16Shape tile, ui
             Q6_vmem_QRIV(Q6_Q_vsetq_R((int)((P - v * 4u) * 32u)), out + v * 128u, bytes);
     }
 }
-static void mv_input_vec(const MoveJob *j, uint32_t part, uint32_t parts) {
-    const Q16Op *o = j->o;
-    const Q16Tensor *t = &j->p->tensors[o->out];
-    mv_input_grid(j, &j->p->io[o->p[0]], t->dims, j->e->vtcm + t->offset,
-                  o->p[3], (int32_t)o->p[1], (int32_t)o->p[2], part, parts);
-}
 
 typedef struct {
     const MoveJob *job;
     Q16InputCache *cache;
 } CacheMove;
 
-/* The whole slot in pixel order (mv_input_grid's lane arithmetic): aligned loads, four
- * pixels' estimates side by side and one pending test per output vector. */
-static void mv_input_fill_flat(const MoveJob *j, const Q16Io *io, uint8_t *out, uint32_t part, uint32_t parts) {
+/* Four contiguous 32-channel pixels per output vector, one pending test per
+ * vector. The input may be a full cache slot or just a run of complete rows. */
+static void mv_input_flat(const MoveJob *j, const HVX_Vector *src, uint8_t *out, uint32_t pixels,
+                          uint32_t part, uint32_t parts) {
     const Q16Op *o = j->o;
-    const HVX_Vector *src = (const HVX_Vector *)(j->e->exchange + io->offset);
     const float scale = mv_f32_of_bits(o->p[4]), inv = 1.0f / scale, zp = (float)o->p[5];
     const uint32_t fill = o->p[5];
     uint8_t *spill = j->stage + part * 256u;
-    const uint32_t P = io->dims.b * io->dims.h * io->dims.w, V = P / 4u;
+    const uint32_t V = pixels / 4u;
     const uint32_t v0 = (uint32_t)(((uint64_t)V * part) / parts), v1 = (uint32_t)(((uint64_t)V * (part + 1u)) / parts);
     const float c2 = zp + 2.5f, lo_sat = 0.5f, hi_sat = 258.5f, eps = 0x1p-12f, eps1 = 1.0f - 0x1p-12f, top = 259.0f;
     const HVX_Vector vinv = Q6_V_vsplat_R((int)(*(const uint32_t *)&inv));
@@ -361,13 +356,30 @@ static void mv_input_fill_flat(const MoveJob *j, const Q16Io *io, uint8_t *out, 
     }
 }
 
+static void mv_input_vec(const MoveJob *j, uint32_t part, uint32_t parts) {
+    const Q16Op *o = j->o;
+    const Q16Tensor *t = &j->p->tensors[o->out];
+    const Q16Io *io = &j->p->io[o->p[0]];
+    uint8_t *dst = j->e->vtcm + t->offset;
+    const uint32_t pixels = t->dims.b * t->dims.h * t->dims.w;
+    /* Multiple batches are contiguous only when each covers all source rows. */
+    if (!(pixels & 3u) && !o->p[2] && t->dims.w == io->dims.w &&
+        (uint64_t)o->p[1] + t->dims.h <= io->dims.h && (t->dims.b == 1u || t->dims.h == io->dims.h) &&
+        !((uintptr_t)(j->e->exchange + io->offset) & 127u)) {
+        const HVX_Vector *src = (const HVX_Vector *)(j->e->exchange + io->offset);
+        mv_input_flat(j, src + (o->p[3] * io->dims.h + o->p[1]) * io->dims.w, dst, pixels, part, parts);
+        return;
+    }
+    mv_input_grid(j, io, t->dims, dst, o->p[3], (int32_t)o->p[1], (int32_t)o->p[2], part, parts);
+}
+
 static void mv_input_fill_cache(void *ctx, uint32_t part, uint32_t parts) {
     const CacheMove *m = ctx;
     const MoveJob *j = m->job;
     const Q16Io *io = &j->p->io[j->o->p[0]];
     const uint32_t P = io->dims.b * io->dims.h * io->dims.w;
     if (!(P & 3u) && !((uintptr_t)(j->e->exchange + io->offset) & 127u) && !((uintptr_t)m->cache->data & 127u))
-        mv_input_fill_flat(j, io, m->cache->data, part, parts);
+        mv_input_flat(j, (const HVX_Vector *)(j->e->exchange + io->offset), m->cache->data, P, part, parts);
     else
         mv_input_grid(j, io, io->dims, m->cache->data, 0, 0, 0, part, parts);
 }
@@ -530,7 +542,7 @@ static void mv_output_crouton(const MoveJob *j, uint32_t part, uint32_t parts) {
 
 /* OUTPUT_U8 row streams (x Crouton, io channels equal to x's): each row's floats leave as full
  * 128-byte aligned stores to the uncached exchange (OutStream), masked only at the row ends, like
- * OUTPUT_U16. A pixel's 32 codes widen to 32 words and out_mul forms the exact IEEE product
+ * OUTPUT_U16. A pixel's 32 codes widen to 32 words and out_mul_u8 forms the exact IEEE product
  * (code - zp) * scale of the reference (qnn16/qnn16_out_stream.h). Parts take rows. */
 static void mv_output_stream(const MoveJob *j, uint32_t part, uint32_t parts) {
     const Q16Op *o = j->o;
@@ -539,8 +551,7 @@ static void mv_output_stream(const MoveJob *j, uint32_t part, uint32_t parts) {
     const uint32_t nw = (t->full.w + 7u) / 8u, nh = (t->full.h + 7u) / 8u, nc = (t->full.c + 31u) / 32u;
     const uint32_t groups = (t->dims.c + 31u) / 32u, last_bytes = (t->dims.c - 32u * (groups - 1u)) * 4u;
     const uint32_t m = (o->p[4] & 0x7fffffu) | 0x800000u, es = (o->p[4] >> 23) & 255u;
-    const HVX_Vector vmh = Q6_V_vsplat_R((int)((m >> 12) * 0x10001u)), vml = Q6_V_vsplat_R((int)((m & 4095u) * 0x10001u));
-    const HVX_Vector vadj = Q6_V_vsplat_R((int)(es - 150u)), vzp = Q6_V_vsplat_R((int)o->p[5]);
+    const HVX_Vector vm = out_splat_w(m), ves = out_splat_w(es + 8u), vzp = out_splat_w(o->p[5]);
     const uint32_t *blocks = j->p->words + t->block_first;
     float *out = (float *)(j->e->exchange + io->offset);
     const int pair16 = t->dims.c == 16u && !(t->padding.w & 1u);
@@ -562,7 +573,7 @@ static void mv_output_stream(const MoveJob *j, uint32_t part, uint32_t parts) {
                 const HVX_Vector codes = Q6_V_vror_VR(v, (int)((fx & 3u) * 32u));
                 const HVX_Vector pair = Q6_V_vmux_QVV(low16, codes, Q6_V_vror_VR(codes, 16));
                 const HVX_Vector words = Q6_V_lo_W(Q6_Wuw_vunpack_Vuh(Q6_V_lo_W(Q6_Wuh_vunpack_Vub(pair))));
-                out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(words, vzp), vmh, vml, vadj), 128u);
+                out_stream_push(&s, out_mul_u8(Q6_Vw_vsub_VwVw(words, vzp), vm, ves), 128u);
             }
         }
         for (; x < t->dims.w; x++) {
@@ -575,7 +586,7 @@ static void mv_output_stream(const MoveJob *j, uint32_t part, uint32_t parts) {
                 const HVX_VectorPair h = Q6_Wuh_vunpack_Vub(v);
                 const HVX_VectorPair w = Q6_Wuw_vunpack_Vuh(k < 2u ? Q6_V_lo_W(h) : Q6_V_hi_W(h));
                 const HVX_Vector codes = k & 1u ? Q6_V_hi_W(w) : Q6_V_lo_W(w);
-                out_stream_push(&s, out_mul(Q6_Vw_vsub_VwVw(codes, vzp), vmh, vml, vadj), g + 1u == groups ? last_bytes : 128u);
+                out_stream_push(&s, out_mul_u8(Q6_Vw_vsub_VwVw(codes, vzp), vm, ves), g + 1u == groups ? last_bytes : 128u);
             }
         }
         out_stream_flush(&s);
@@ -1063,7 +1074,7 @@ int q16_a8_move_fast(Q16Exec *e, const Q16Op *o, uint8_t *cursor) {
             return 1;
         job.rows = tile.b * tile.h;
 #ifdef __HVX__
-        /* Row streams for a Crouton x whose channels fill the output pixels (out_mul takes a
+        /* Row streams for a Crouton x whose channels fill the output pixels (out_mul_u8 takes a
          * normal positive scale with |code - zp| <= 255; this exponent range keeps it exact). */
         const Q16Tensor *xt = &p->tensors[o->x];
         const Q16Io *oio = &p->io[p->header->inputs + o->p[0]];

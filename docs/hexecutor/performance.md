@@ -399,3 +399,38 @@ Linking independent space-to-depth batches and the four-vector nearest-neighbor 
 With W8A16 keypoints loaded alongside the detector, the medians fell from 3.23 to 3.20 ms for the detector and from 4.68 to 4.67 ms for keypoints. Both comparisons used 48 warm runs per model and engine. All outputs matched and Frame restored the DSP state and stock eye tracking.
 
 The batched HMX leaf moved invariant parameters out of the call loop and matched both reference outputs, while Frame p50/p90 moved from 3.25/3.68 to 3.27/3.66 ms. A separate static tap-table prototype matched both outputs and had no clear effect on latency at 3.24/3.65 ms compared with 3.24/3.64 ms. The same-engine placement sweep measured 3.26/3.70 ms with the retained scratch layout, 3.25/3.68 ms with higher-address staging blocks, and 3.25/3.66 ms with tap-major staging offsets. Each condition had 48 warm runs and reproduced the reference output.
+
+## V14.1 W8A8 keypoint output conversion on the V75 simulator
+
+For a centered byte, the magnitude of the product with a 24-bit scale significand fits in 32 bits. The HVX row writer now normalizes that single word and rounds the fraction to nearest even. W8A16 keeps its wider product.
+
+The 739-op `v14_1_polish_hmfold` W8A8 image (SHA-256 prefix `826de96cfa47`) ran against source baseline `3ecf66e`. The program simulator ran four worker parts serially with `--residency` and no pinned copies. These first-run simulator cycles isolate the output change. The standalone simulator omits the resident engine’s input cache and placement plans.
+
+| Input and worker order | Baseline pcycles | Optimized pcycles |
+| --- | ---: | ---: |
+| Trace, forward | 15,654,696 | 14,620,287 |
+| Batch 20, forward | 15,646,014 | 14,611,605 |
+| Batch 50, reverse | 15,624,291 | 14,589,882 |
+
+The 44 `OUTPUT_U8` operations fell from 3,172,344 to 2,132,964 pcycles (32.8%). The whole program used 6.6% fewer cycles, including a 6,840-cycle increase in nearest-neighbor resize. The W8A16 batch 20 control moved from 19,154,679 to 19,152,600 pcycles.
+
+All four outputs matched the prior engine byte-for-byte in every run. On batches 20 and 50 the baseline itself differed from the saved QAIRT results for `hm_disp` and `pose8`. Kind 70 fuzzing matched the portable implementation on all 44 operators with vectorized test snapshots and comparisons. The product check also covered every centered byte at 1,024 scales. The separate timing builds used `-DQ16_NO_OP_PROFILE` and had SHA-256 prefixes `3f3e86b4eccc` and `27ffeb203a9b` respectively.
+
+## V14.1 W8A8 keypoint input and output on Frame
+
+The output change alone gave mixed results on Frame. The combined build also uses the cache fill's four-pixel HVX loop for aligned, contiguous runs of complete input rows. Partial rows, halo tiles and batches with intervening rows retain the grid path. Aligning that path to 32 bytes preserved the baseline HMX leaf addresses in the timing build.
+
+The rebuilt baseline matched the Frame's W8A8 test engine byte-for-byte (MD5 `87bf954cb6eb5144e51789b7ca0f1f28`). The combined timing engine used `-DQ16_NO_OP_PROFILE` and had SHA-256 prefix `41e1e24c0e74`. Both used identical program images and inputs. The final comparison alternated engine order in short standalone sessions and excluded the first two calls of each session. The V14.1 W8A8 runs used batches 20 and 50. Control runs used one input per model.
+
+| Program | Warm calls per engine | Baseline DSP p50 / p90 (ms) | Combined DSP p50 / p90 (ms) |
+| --- | ---: | ---: | ---: |
+| V14.1 W8A8 keypoints | 120 | 4.312 / 4.864 | 4.136 / 4.609 |
+| V14.1 W8A16 keypoints | 60 | 4.818 / 5.247 | 4.810 / 5.184 |
+| C60 wide W8A16 keypoints | 60 | 7.303 / 7.562 | 7.038 / 7.399 |
+| V6 W8A16 detector | 60 | 3.407 / 3.879 | 3.397 / 3.757 |
+
+The W8A8 median fell by 4.1%. A separate 120-call comparison measured 4.335 and 4.135 ms. Median first-call DSP time in the final comparison moved from 4.465 to 4.243 ms. The W8A16 controls check for regressions. Their arithmetic was unchanged and session timing varied. Live clocks were not sampled.
+
+Each session's final outputs matched the baseline byte-for-byte. Both V14.1 precisions also matched their simulator outputs. The detector and C60 comparisons used baseline Frame outputs. Before and after each session, control was `(1,0,1)`, the callback was clear, the three checked regions were zero and the eye client list was empty. The installed driver and its engine were left unchanged.
+
+A separate simulator harness enabled the slot 0 crop cache to isolate the input change against the output-only engine. On batch 20, summed `INPUT_U8` cycles fell from 759,591 to 589,554 and total cycles fell from 12,725,877 to 12,556,122. Batch 50 in reverse worker order went from 749,727 to 579,780 input cycles and from 12,703,164 to 12,533,499 total cycles. Both batches matched all four earlier outputs. Fuzz checks of the combined build found zero differing VTCM or exchange bytes on all 40 input and 44 output operations.
