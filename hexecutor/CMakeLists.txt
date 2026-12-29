@@ -158,12 +158,24 @@ if(FRAME_BUILD_TESTS)
     add_executable(test_tensor_pack tests/test_tensor_pack.cpp)
     target_include_directories(test_tensor_pack PRIVATE native)
     add_test(NAME tensor_pack COMMAND test_tensor_pack)
+    # The guest DSP runtime's C sources, renamed to hxr_* and built with its own headers. The DSP has no
+    # double-precision fused multiply-add, so pow must not use the host's.
+    file(GLOB GUEST_RUNTIME_SOURCES CONFIGURE_DEPENDS native/runtime/*.c native/runtime/musl/*.c)
+    add_library(guest_runtime_math OBJECT ${GUEST_RUNTIME_SOURCES})
+    target_include_directories(guest_runtime_math PRIVATE native/runtime/include)
+    target_compile_options(guest_runtime_math PRIVATE -O2 -ffreestanding -fno-builtin -ffp-contract=off
+        -fno-strict-aliasing -U__FP_FAST_FMA
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_math_rename.h")
+    add_executable(test_guest_math tests/test_guest_math.c $<TARGET_OBJECTS:guest_runtime_math>)
+    target_compile_options(test_guest_math PRIVATE -O2 -fno-builtin -ffp-contract=off)
+    target_link_libraries(test_guest_math PRIVATE m Threads::Threads)
+    add_test(NAME guest_math COMMAND test_guest_math)
 
     # Preserve the build-root test paths used by the broker gate and host scripts.
     set_target_properties(
         test_qnn16_hvx test_qnn16_transfer test_qnn16_residency test_broker test_session_backend
         test_xrservice_featurenn
         test_xrservice_broker_shim test_dynamic_cdsp_mem test_cdsp_mem_core
-        test_graph_entry test_tensor_graph test_tensor_pack
+        test_graph_entry test_tensor_graph test_tensor_pack test_guest_math
         PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

@@ -87,10 +87,12 @@ static uint64_t timer_ticks(void) {
     __asm__ volatile("%0=c31:30" : "=r"(ticks));
     return ticks;
 }
+#ifndef HX_GUEST_MODE /* for the toolchain's libm; guest images use runtime/ */
 int *_Geterrno(void) {
     static int e;
     return &e;
 }
+#endif
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = dst;
     const uint8_t *s = src;

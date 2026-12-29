@@ -35,7 +35,7 @@ mkdir "$tmp/package"
 tar -C "$tmp/package" -xzf "$tmp/$bundle" --no-same-owner
 (cd "$tmp/package" && sha256sum -c SHA256SUMS)
 if (( guest )); then
-    for file in bin/hexecutord dsp/qd_loader.elf dsp/engine_guest.elf dsp/bootstrap_guest.elf hexecutord-guest.service COPYING COPYING.LESSER LOADER_LICENSE HEXAGON_RUNTIME_LICENSE NOTICE VERSION install.sh; do
+    for file in bin/hexecutord dsp/qd_loader.elf dsp/engine_guest.elf dsp/bootstrap_guest.elf hexecutord-guest.service COPYING COPYING.LESSER LOADER_LICENSE RUNTIME_LICENSES NOTICE VERSION install.sh; do
         [[ -f "$tmp/package/$file" ]] || { echo "bundle is missing $file" >&2; exit 1; }
     done
     sudo bash -s -- "$tmp/package" <<'ROOT'
@@ -47,9 +47,10 @@ install -m 0755 "$src/bin/hexecutord" /opt/hexecutor/bin/hexecutord
 for name in qd_loader.elf engine_guest.elf bootstrap_guest.elf; do
     install -m 0644 "$src/dsp/$name" "/opt/hexecutor/dsp/$name"
 done
-for name in COPYING COPYING.LESSER LOADER_LICENSE HEXAGON_RUNTIME_LICENSE NOTICE VERSION; do
+for name in COPYING COPYING.LESSER LOADER_LICENSE RUNTIME_LICENSES NOTICE VERSION; do
     install -m 0644 "$src/$name" "/opt/hexecutor/$name"
 done
+rm -f /opt/hexecutor/HEXAGON_RUNTIME_LICENSE # from older test bundles; it does not describe these images
 install -m 0755 "$src/install.sh" /opt/hexecutor/install.sh
 # The same unit name as the exclusive install: one broker, one socket, and either replaces the other.
 install -m 0644 "$src/hexecutord-guest.service" /etc/systemd/system/hexecutord.service

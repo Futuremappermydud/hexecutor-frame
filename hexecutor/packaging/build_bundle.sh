@@ -34,6 +34,8 @@ Hexecutor host and DSP sources: LGPL-3.0-or-later, see the source headers.
 cdsp_mem kernel module: GPL-2.0, source included in module/source/.
 Repository: https://github.com/Futuremappermydud/hexecutor-frame
 The verified loader's separate distribution terms are in LOADER_LICENSE.
+The engine, bootstrap and chunk probe in dsp/ statically link runtime libraries of the Qualcomm Hexagon Tools.
+The LGPL does not cover those libraries.
 EOF
 kernel=$(modinfo -F vermagic "$stage/module/cdsp_mem.ko" | awk '{print $1}')
 [[ -n "$kernel" ]] || { echo "module has no kernel vermagic" >&2; exit 1; }

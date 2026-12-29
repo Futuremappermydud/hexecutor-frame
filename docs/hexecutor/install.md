@@ -75,28 +75,32 @@ It installs the `cdsp_mem` module with its source, and `/etc/udev/rules.d/99-cds
 
 The [workflow](../../.github/workflows/hexecutor.yml) builds and tests every push and pull request on Linux ARM64. Pushing a `vX.Y.Z` tag also publishes a release. A tag with a suffix, such as `v0.2.0-beta.1`, becomes a prerelease, which GitHub never offers as the latest release.
 
-GitHub cannot build the DSP images, because they need the Hexagon SDK. A maintainer builds them, and Git stores only their checksum:
+GitHub cannot build the DSP images, because they need the compiler from the Hexagon SDK. A maintainer builds them, and Git stores only their checksum:
 
-1. Commit the DSP sources, then build the images with [build_guest.sh](../../hexecutor/build-scripts/build_guest.sh). Test them on a Frame with the validated `qd_loader.elf`.
-2. Confirm that you may redistribute the loader and the Hexagon runtime libraries linked into the images ([license notes](../../hexecutor/LICENSE.md#dsp-programs)). Save the terms for each as a text file. The scripts check only that these files exist.
+1. Commit the DSP sources, then build the images with [build_guest.sh](../../hexecutor/build-scripts/build_guest.sh). It writes `GUEST_LINK_AUDIT` beside them only if the images link no toolchain library and pass its [other checks](../../hexecutor/native/runtime/README.md#verify). Test these exact files on a Frame with the validated `qd_loader.elf`, following the [headset checklist](validation.md#headset-checklist-for-new-guest-images).
+2. Confirm the two licensing points that the scripts cannot decide ([license notes](../../hexecutor/LICENSE.md#dsp-programs)):
+   - **The loader.** Establish that you may redistribute `qd_loader.elf`, and save its terms as a text file. The scripts check only that the file is not empty.
+   - **The runtime code in the guest images.** Check that [NOTICE](../../hexecutor/native/runtime/NOTICE) still describes the files in `hexecutor/native/runtime`. The bundle ships it with the musl and LLVM license texts as `RUNTIME_LICENSES`.
 3. Pack the images:
 
    ```sh
    bash hexecutor/packaging/pack_guest_dsp.sh dist /path/to/verified/qd_loader.elf \
      hexecutor/native/build/guest/engine_guest.elf hexecutor/native/build/guest/bootstrap_guest.elf \
-     /path/to/loader-license.txt /path/to/hexagon-runtime-license.txt
+     /path/to/loader-license.txt hexecutor/native/build/guest/GUEST_LINK_AUDIT
    ```
+
+   It refuses uncommitted DSP sources, and images whose checksums differ from the audit. Rebuilding the images always needs a new audit, which `build_guest.sh` writes.
 
 4. Run the `gh release create ... --draft` command it prints. Keep the release inputs in the draft. Never publish the draft.
 5. Set the version in [version.h](../../hexecutor/include/hexecutor/version.h), commit it with `hexecutor/packaging/guest-dsp.lock`, then push the matching tag. Version `0.1.0` covers `v0.1.0` and `v0.1.0-beta.1`.
 
-Publishing stops if the tag does not match the version, the lock or draft is missing, a checksum differs, an ELF header has the wrong architecture, or the DSP sources changed after the images were packed. The workflow uploads the release assets to a separate draft before publishing. If that step fails, inspect the draft before retrying. Existing drafts and published versions are never overwritten. To approve each release by hand, add required reviewers to the `release` environment in the repository settings.
+The source lock covers the native tree, `build_guest.sh` and the shared `benchmarks/hmx_power.h` header. Publishing stops if the tag does not match the version, the lock or draft is missing, a checksum differs, the link audit is missing or does not match the images, a runtime license text is missing, an ELF header has the wrong architecture, or the DSP sources changed after the images were packed. The workflow uploads the release assets to a separate draft before publishing. If that step fails, inspect the draft before retrying. Existing drafts and published versions are never overwritten. To approve each release by hand, add required reviewers to the `release` environment in the repository settings.
 
 Each release has the versioned bundle that `install.sh` downloads, the same bundle under the fixed name that `get.sh --guest` uses, their `.sha256` files, and `install.sh`.
 
 ### Building bundles by hand
 
-[build_guest_bundle.sh](../../hexecutor/packaging/build_guest_bundle.sh) builds a guest bundle from explicit files. For the kernel-module version, supply a module built for the target kernel and the images from [build_tensor.sh](../../hexecutor/build-scripts/build_tensor.sh) ([SDK settings](tensor-backend.md)):
+[build_guest_bundle.sh](../../hexecutor/packaging/build_guest_bundle.sh) builds a guest bundle from explicit files. It takes the same `GUEST_LINK_AUDIT` and makes the same check. For the kernel-module version, supply a module built for the target kernel and the images from [build_tensor.sh](../../hexecutor/build-scripts/build_tensor.sh) ([SDK settings](tensor-backend.md)). Those images still link the Hexagon Tools' runtime libraries, so check [their redistribution terms](../../hexecutor/LICENSE.md#dsp-programs) first:
 
 ```sh
 hexecutor/packaging/build_bundle.sh \

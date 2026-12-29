@@ -29,6 +29,13 @@ cp -R "$src/hexecutor/packaging" "$repo/hexecutor/packaging"
 rm -f "$repo/hexecutor/packaging/guest-dsp.lock"
 cp "$src/hexecutor/COPYING" "$src/hexecutor/COPYING.LESSER" "$repo/hexecutor/"
 cp "$src/hexecutor/build-scripts/build_guest.sh" "$repo/hexecutor/build-scripts/"
+for file in NOTICE musl/COPYRIGHT llvm/LICENSE.TXT; do # the texts that become RUNTIME_LICENSES
+    mkdir -p "$(dirname "$repo/hexecutor/native/runtime/$file")"
+    cp "$src/hexecutor/native/runtime/$file" "$repo/hexecutor/native/runtime/$file"
+done
+mkdir -p "$repo/hexecutor/benchmarks"
+power=$repo/hexecutor/benchmarks/hmx_power.h
+echo '// power' > "$power"
 echo 'int engine;' > "$repo/hexecutor/native/engine.c"
 root=$t/root
 firmware=$root/opt/steamvr/drivers/cv/bin/linuxarm64/cdsp_sm8650.mbn
@@ -52,9 +59,13 @@ elf 01 a4 loader > "$t/loader"
 elf 01 a4 "HXTENG01 HXGUEST1 HXCNVU81" > "$t/engine"
 elf 01 a4 bootstrap > "$t/bootstrap"
 echo "loader terms" > "$t/loader-license"
-echo "runtime terms" > "$t/runtime-license"
+audit() { # what build_guest.sh writes for the current engine and bootstrap
+    printf 'guest-link-audit 1\nengine_guest.elf sha256=%s\nbootstrap_guest.elf sha256=%s\ntoolchain test\n' \
+        "$(sha256sum < "$t/engine" | cut -d' ' -f1)" "$(sha256sum < "$t/bootstrap" | cut -d' ' -f1)"
+}
+audit > "$t/audit"
 packaging=$repo/hexecutor/packaging
-pack() { bash "$packaging/pack_guest_dsp.sh" "$t/inputs" "$1" "$t/engine" "$t/bootstrap" "$t/loader-license" "$t/runtime-license"; }
+pack() { bash "$packaging/pack_guest_dsp.sh" "$t/inputs" "$1" "$t/engine" "$t/bootstrap" "$t/loader-license" "${2:-$t/audit}"; }
 inputs() { echo "$t/inputs/$(sed -n 's/^release=//p' "$packaging/guest-dsp.lock").tar.gz"; }
 prepare() { bash "$packaging/prepare_guest_release.sh" "$@"; }
 
@@ -64,6 +75,22 @@ refuses "packing uncommitted sources" "commit the DSP sources" pack "$t/loader"
 commit
 : > "$t/empty"
 refuses "an empty loader" "missing artifact" pack "$t/empty"
+refuses "a missing audit" "missing artifact" pack "$t/loader" "$t/none"
+refuses "an empty audit" "missing artifact" pack "$t/loader" "$t/empty"
+refuses "a licence text instead of an audit" "malformed" pack "$t/loader" "$t/loader-license"
+sed 's/^guest-link-audit 1$/guest-link-audit 2/' "$t/audit" > "$t/bad-audit"
+refuses "an audit in another format" "does not start with" pack "$t/loader" "$t/bad-audit"
+sed 's/^\(bootstrap_guest.elf sha256=\).*/\1abc/' "$t/audit" > "$t/bad-audit"
+refuses "an audit with a short digest" "needs one digest line for bootstrap_guest.elf" pack "$t/loader" "$t/bad-audit"
+{ cat "$t/audit"; sed -n 2p "$t/audit"; } > "$t/bad-audit"
+refuses "an audit with two engine digests" "needs one digest line for engine_guest.elf" pack "$t/loader" "$t/bad-audit"
+sed "s/^\\(bootstrap_guest.elf sha256=\\).*/\\1$(printf '0%.0s' {1..64})/" "$t/audit" > "$t/bad-audit"
+refuses "a wrong bootstrap digest" "bootstrap_guest.elf is not the file that was audited" pack "$t/loader" "$t/bad-audit"
+cp "$t/engine" "$t/engine.audited"
+echo changed >> "$t/engine"
+refuses "an engine changed after the audit" "engine_guest.elf is not the file that was audited" pack "$t/loader"
+mv "$t/engine.audited" "$t/engine"
+[[ ! -e $packaging/guest-dsp.lock && ! -e $t/inputs ]] || fail "a refused pack left files"
 pack "$t/loader" > /dev/null
 commit
 [[ $(prepare --check v0.1.0) == guest-dsp-* ]] || fail "no draft release name"
@@ -71,6 +98,29 @@ refuses "a bad tag" "is not vX.Y.Z" prepare --check v1
 refuses "a tag for another version" "is not version 0.1.0" prepare --check v0.2.0-beta.1
 refuses "a placeholder daemon" "not an AArch64 program" prepare v0.1.0 "$t/loader-license" "$(inputs)" "$t/none"
 refuses "the wrong DSP archive" "do not match guest-dsp.lock" prepare v0.1.0 "$t/daemon" "$t/loader" "$t/none"
+# Archives with a matching lock but without a usable audit, such as those from the older pack_guest_dsp.sh.
+cp "$packaging/guest-dsp.lock" "$t/lock"
+mkdir "$t/unpacked"
+tar -C "$t/unpacked" -xzf "$(inputs)"
+repacked() { # FILE...
+    tar -C "$t/unpacked" -czf "$t/repacked.tar.gz" "$@"
+    sed "s/^sha256=.*/sha256=$(sha256sum < "$t/repacked.tar.gz" | cut -d' ' -f1)/" "$t/lock" > "$packaging/guest-dsp.lock"
+}
+images=(qd_loader.elf engine_guest.elf bootstrap_guest.elf)
+cp "$t/loader-license" "$t/unpacked/HEXAGON_RUNTIME_LICENSE"
+repacked "${images[@]}" LOADER_LICENSE HEXAGON_RUNTIME_LICENSE
+refuses "an archive without an audit" "have no GUEST_LINK_AUDIT" prepare v0.1.0 "$t/daemon" "$t/repacked.tar.gz" "$t/none"
+repacked "${images[@]}" GUEST_LINK_AUDIT
+refuses "an archive without loader terms" "have no LOADER_LICENSE" prepare v0.1.0 "$t/daemon" "$t/repacked.tar.gz" "$t/none"
+echo changed >> "$t/unpacked/engine_guest.elf"
+repacked "${images[@]}" LOADER_LICENSE GUEST_LINK_AUDIT
+refuses "an archive with a changed engine" "not the file that was audited" prepare v0.1.0 "$t/daemon" "$t/repacked.tar.gz" "$t/none"
+cp "$t/lock" "$packaging/guest-dsp.lock"
+for file in NOTICE musl/COPYRIGHT llvm/LICENSE.TXT; do
+    mv "$repo/hexecutor/native/runtime/$file" "$t/licence-text"
+    refuses "a release without $file" "missing runtime licence text" prepare v0.1.0 "$t/daemon" "$(inputs)" "$t/none"
+    mv "$t/licence-text" "$repo/hexecutor/native/runtime/$file"
+done
 [[ ! -e $t/none ]] || fail "a blocked release left files"
 prepare v0.1.0 "$t/daemon" "$(inputs)" "$t/releases/v0.1.0" > /dev/null
 source_version 0.2.0
@@ -81,6 +131,13 @@ refuses "a placeholder loader" "not a Hexagon program" prepare v0.3.0 "$t/daemon
 elf 01 a4 "new loader" > "$t/loader2"
 pack "$t/loader2" > /dev/null
 prepare v0.3.0 "$t/daemon" "$(inputs)" "$t/releases/v0.3.0" > /dev/null
+echo '// new power sequence' >> "$power"
+refuses "packing an edited HMX header" "commit the DSP sources" pack "$t/loader2"
+commit
+refuses "stale HMX header" "DSP sources changed" prepare --check v0.3.0
+echo '// power' > "$power"
+commit
+prepare --check v0.3.0 > /dev/null
 echo '// later edit' >> "$repo/hexecutor/native/engine.c"
 commit
 refuses "stale DSP images" "DSP sources changed" prepare --check v0.3.0
@@ -150,6 +207,10 @@ latest "$page/tag/v0.1.0"
 hexecutor > /dev/null
 [[ $(version) == v0.1.0 && -x $opt/bin/hexecutord && -x $opt/install.sh && -e $socket ]] || fail "install is incomplete"
 cmp "$t/engine" "$opt/dsp/engine_guest.elf"
+for file in NOTICE musl/COPYRIGHT llvm/LICENSE.TXT; do
+    text=$(cat "$src/hexecutor/native/runtime/$file")
+    [[ -n $text && $(cat "$opt/RUNTIME_LICENSES") == *"$text"* ]] || fail "RUNTIME_LICENSES lacks $file"
+done
 cmp "$src/hexecutor/packaging/hexecutord-guest.service" "$unit"
 while read -r file; do # every file the unit starts with is installed
     [[ -f $root$file ]] || fail "the unit needs $file"

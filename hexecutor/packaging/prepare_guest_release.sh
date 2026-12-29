@@ -19,6 +19,7 @@ check() {
     [[ $(lock_value release) =~ ^guest-dsp-[0-9a-f]{12}$ && $(lock_value sha256) =~ ^[0-9a-f]{64}$ ]] ||
         die "guest-dsp.lock is malformed"
     [[ $(lock_value native_tree) == "$(git -C "$root" rev-parse --verify HEAD:hexecutor/native)" &&
+        $(lock_value hmx_power) == "$(git -C "$root" rev-parse --verify HEAD:hexecutor/benchmarks/hmx_power.h)" &&
         $(lock_value build_script) == "$(git -C "$root" rev-parse --verify HEAD:hexecutor/build-scripts/build_guest.sh)" ]] ||
         die "the DSP sources changed after the images in guest-dsp.lock were built; rebuild and repack them"
 }
@@ -43,13 +44,16 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/dsp" "$stage/out"
 tar -C "$stage/dsp" -xzf "$inputs" --no-same-owner
+[[ -f $stage/dsp/GUEST_LINK_AUDIT ]] ||
+    die "the DSP inputs have no GUEST_LINK_AUDIT, so an older pack_guest_dsp.sh made them; rebuild and repack the images"
+[[ -s $stage/dsp/LOADER_LICENSE ]] || die "the DSP inputs have no LOADER_LICENSE"
 for name in qd_loader engine_guest bootstrap_guest; do
     [[ -f $stage/dsp/$name.elf && $(elf "$stage/dsp/$name.elf") == 7f454c460101a400 ]] || die "$name.elf is not a Hexagon program"
 done
 bundle=hexecutord-guest-$tag-linux-aarch64.tar.gz
 HEXECUTOR_VERSION=$tag "$script_dir/build_guest_bundle.sh" "$stage/out/$bundle" "$daemon" \
     "$stage/dsp/qd_loader.elf" "$stage/dsp/engine_guest.elf" "$stage/dsp/bootstrap_guest.elf" \
-    "$stage/dsp/LOADER_LICENSE" "$stage/dsp/HEXAGON_RUNTIME_LICENSE"
+    "$stage/dsp/LOADER_LICENSE" "$stage/dsp/GUEST_LINK_AUDIT"
 # The fixed name is what get.sh --guest downloads from releases/latest.
 alias=hexecutord-guest-linux-aarch64.tar.gz
 cp "$stage/out/$bundle" "$stage/out/$alias"

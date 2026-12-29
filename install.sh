@@ -85,7 +85,7 @@ download() { # TAG; leaves the checked files in $TMP/package
     tar -C "$TMP/package" -xzf "$TMP/$bundle" --no-same-owner
     (cd "$TMP/package" && sha256sum -c SHA256SUMS >/dev/null) || die "the bundle is damaged; try again"
     for file in bin/hexecutord dsp/qd_loader.elf dsp/engine_guest.elf dsp/bootstrap_guest.elf \
-        hexecutord-guest.service COPYING COPYING.LESSER LOADER_LICENSE HEXAGON_RUNTIME_LICENSE NOTICE \
+        hexecutord-guest.service COPYING COPYING.LESSER LOADER_LICENSE RUNTIME_LICENSES NOTICE \
         VERSION FIRMWARE_SHA256 install.sh; do
         [[ -f $TMP/package/$file ]] || die "the bundle is missing $file"
     done
@@ -104,7 +104,7 @@ opt=$dest/opt/hexecutor
 unit=$dest/etc/systemd/system/hexecutord.service
 socket=$dest/run/hexecutor/hexecutord.sock
 files=(bin/hexecutord dsp/qd_loader.elf dsp/engine_guest.elf dsp/bootstrap_guest.elf COPYING COPYING.LESSER
-    LOADER_LICENSE HEXAGON_RUNTIME_LICENSE NOTICE VERSION install.sh)
+    LOADER_LICENSE RUNTIME_LICENSES NOTICE VERSION install.sh)
 install -d -m 0755 "$opt/bin" "$opt/dsp" "${unit%/*}" || {
     echo "hexecutor: cannot write to $opt; the system partition may be read-only" >&2; exit 1; }
 backup=$(mktemp -d)
@@ -217,7 +217,7 @@ fi
 for file in bin/hexecutord dsp/qd_loader.elf dsp/engine_guest.elf dsp/bootstrap_guest.elf dsp/engine.elf \
     dsp/bootstrap.elf dsp/chunk_probe.elf module-source/Kbuild module-source/cdsp_mem.c \
     module-source/cdsp_mem_core.c module-source/cdsp_mem_core.h COPYING COPYING.LESSER LOADER_LICENSE \
-    HEXAGON_RUNTIME_LICENSE NOTICE VERSION install.sh; do
+    RUNTIME_LICENSES HEXAGON_RUNTIME_LICENSE NOTICE VERSION install.sh; do
     rm -f "$opt/$file"
 done
 for dir in "$opt/bin" "$opt/dsp" "$opt/module-source" "$opt"; do

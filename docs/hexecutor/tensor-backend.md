@@ -21,7 +21,7 @@ To lower a layer with real scales `s_in`, `s_w`, `s_out`, zero points `zp_in`, `
 
 The CPU reference defines the result, and the HMX path in [u8.c](../../hexecutor/native/tensor/u8.c) matches it byte for byte, including padding channels. There is no portable fallback on the DSP: a session with HMX disabled, or an engine without the `HXCNVU81` feature, refuses the graph. In every engine the arena plus the largest operator's workspace (`hx_u8_workspace()`) must fit 7 MiB.
 
-Checks: `hexecutor/tests/test_u8_graph.cpp` in `make check`, and `hexecutor/build-scripts/test_tensor_u8_sim.sh` for HMX against the reference on the simulator. The kernels have not run on a Frame yet.
+Checks: `hexecutor/tests/test_u8_graph.cpp` in `make check`, and `hexecutor/build-scripts/test_tensor_u8_sim.sh` for HMX against the reference on the simulator. A nine-layer INT8 graph matched the CPU reference [on a Frame](broker.md#frame-results-2026-12-29) with the guest images of that date.
 
 ## Lowering and coverage
 
